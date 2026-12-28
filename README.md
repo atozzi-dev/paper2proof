@@ -67,12 +67,12 @@ flowchart LR
     A["arXiv ID"] --> I["Ingest<br/>LaTeX / PDF"]
     I --> C["Extract claims<br/>Super VL"]
     C --> D["Find the code<br/>HF Papers + Tavily + Lightning"]
-    D --> P["Plan<br/>Ultra"]
+    D --> P["Plan<br/>Super VL, reasoning"]
     P --> PR["Provision<br/>locked-down container"]
     PR --> S["Write and smoke-test<br/>Super VL, Sandbox offline"]
     S --> E["Run 3+ seeds<br/>Sandbox offline, CPU"]
     E --> V["Verdict<br/>pure function"]
-    V --> J["Explain<br/>Ultra"]
+    V --> J["Explain<br/>Super VL, reasoning"]
     J --> B["Signed Proof Bundle"]
 ```
 
@@ -174,14 +174,13 @@ where it pays off.
 | Reader | Nemotron 3.5 Super VL | Extracting claims from the full paper text (up to 1M tokens of context) |
 | Vision | Nemotron 3.5 Super VL | Reading tables and figures from PDF pages |
 | Utility | Nemotron 3.5 Lightning | Ranking repository candidates, repairing invalid JSON |
-| Planner | Nemotron 3 Ultra 550B-A55B, reasoning on | Planning the experiment within the budget |
+| Planner | Nemotron 3.5 Super VL, reasoning on | Planning the experiment within the budget |
 | Coder | Nemotron 3.5 Super VL | Writing and fixing the experiment through tool calls |
-| Judge | Nemotron 3 Ultra 550B-A55B, reasoning on | Explaining the verdict (never deciding it) |
+| Judge | Nemotron 3.5 Super VL, reasoning on | Explaining the verdict (never deciding it) |
 
-Token Factory retires Nemotron 3 Super and Nemotron 3 Nano on 2026-11-09, so on 2026-10-30 the
-Reader and the Coder moved from Nemotron 3 Super to Nemotron 3.5 Super VL and the Utility role from
-Nemotron 3 Nano to Nemotron 3.5 Lightning, the replacements Token Factory recommends, at the same
-prices.
+Token Factory retired Nemotron 3 Super, Ultra and Nano on 2026-12-21. The Reader, the Coder, the
+Planner and the Judge moved to Nemotron 3.5 Super VL, and the Utility role to Nemotron 3.5
+Lightning: the replacements Token Factory recommends. The Planner and the Judge keep reasoning on.
 
 Model IDs are not hardcoded: [`config/models.yaml`](config/models.yaml) maps roles to models,
 resolved against `GET /v1/models` at startup, and the process refuses to start if a role is
@@ -189,7 +188,7 @@ ambiguous or missing.
 
 **Where Token Factory accelerated the work**
 
-- **One API for every model size.** Switching a role from Ultra to Super VL or Lightning is a one-line
+- **One API for every model size.** Switching a role from one model to another is a one-line
   config change, which is how we tuned cost against quality per role.
 - **OpenAI compatibility.** The standard `openai` SDK, tool calling and the reasoning switch
   (`chat_template_kwargs`) worked unchanged, so the client is a thin layer with retries,

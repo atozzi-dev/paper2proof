@@ -8,9 +8,9 @@ import type { Stats, VerdictKind } from '../types/api'
 const ROLES: { role: string; family: string; job: string }[] = [
   { role: 'Reader', family: 'Nemotron 3.5 Super VL', job: 'Reads the paper and extracts the quantitative claims with their source (table, section).' },
   { role: 'Vision', family: 'Nemotron 3.5 Super VL', job: 'Reads tables and figures the text extraction cannot (PDF papers).' },
-  { role: 'Planner', family: 'Nemotron Ultra', job: "Turns the claims into an experiment plan: scale, seeds, packages, datasets, compute minutes and the paper's setup to check." },
+  { role: 'Planner', family: 'Nemotron 3.5 Super VL', job: "Turns the claims into an experiment plan: scale, seeds, packages, datasets, compute minutes and the paper's setup to check." },
   { role: 'Coder', family: 'Nemotron 3.5 Super VL', job: 'Writes and fixes the experiment code, smoke-tested in an isolated sandbox with no network.' },
-  { role: 'Judge', family: 'Nemotron Ultra', job: 'Explains the verdict in plain words. It cannot change the verdict.' },
+  { role: 'Judge', family: 'Nemotron 3.5 Super VL', job: 'Explains the verdict in plain words. It cannot change the verdict.' },
   { role: 'Utility', family: 'Nemotron 3.5 Lightning', job: 'Small classification and summarization tasks.' },
 ]
 

@@ -45,7 +45,7 @@ paid for, hashed and signed so that anyone can check it and run it again.
 ```mermaid
 flowchart LR
     U["User / judge<br/>(browser)"] -->|HTTPS| P2P["Paper2Proof<br/>(Nebius AI Cloud, eu-north1)"]
-    P2P -->|"OpenAI-compatible API"| TF["Nebius Token Factory<br/>Nemotron 3 Ultra<br/>Nemotron 3.5 Super VL / Lightning · Batch · Sandboxes"]
+    P2P -->|"OpenAI-compatible API"| TF["Nebius Token Factory<br/>Nemotron 3.5 Super VL / Lightning · Batch · Sandboxes"]
     P2P -->|"search / extract"| TAV["Tavily API"]
     P2P -->|"metadata, LaTeX / PDF source"| ARX["arXiv"]
     P2P -->|"paper → models, datasets"| HF["Hugging Face Hub"]
@@ -88,13 +88,13 @@ stateDiagram-v2
 | `INGESTING` | Download the LaTeX source (or the PDF) from arXiv, hash it, parse the text, rasterize pages with tables or figures | Code (in the process pool) |
 | `EXTRACTING_CLAIMS` | Reader extracts claims with metric, dataset, setting, value, std and source reference. Vision reads tables and figures from PDF pages | Super VL |
 | `DISCOVERING` | Find the official repository: GitHub URLs in the HF Papers summary and the abstract, then Tavily search; candidates ranked by Utility | Code, Tavily, Lightning |
-| `PLANNING` | Plan the experiment for the selected claim: dataset, packages, seeds, scale, GPU minutes, cost estimate, and the conditions the paper states (the setup). Code then corrects the plan against the limits and derives the scale: full only when every listed condition is planned at the paper's value | Ultra, code |
+| `PLANNING` | Plan the experiment for the selected claim: dataset, packages, seeds, scale, GPU minutes, cost estimate, and the conditions the paper states (the setup). Code then corrects the plan against the limits and derives the scale: full only when every listed condition is planned at the paper's value | Super VL, code |
 | `AWAITING_APPROVAL` | Plans estimated above $0.60 wait for the user's approval (30 minutes) | User |
 | `PROVISIONING` | CPU job: validated wheels, datasets and the repository are packed into the run's bucket | Code only |
 | `SMOKE_TESTING` | The Coder writes the experiment and runs it on a tiny data subset, offline, until it passes; at `finish` it declares what the script uses for each condition of the setup, and code checks it and records every difference from the paper | Super (tools), code |
 | `EXECUTING` | GPU job runs the experiment over k seeds, offline | Code |
 | `ANALYZING` | `results.json` is validated against its schema and turned into measurements | Code |
-| `VERDICT` | `decide()` returns the verdict; Judge writes the explanation; the Proof Bundle is built and signed | Code, Ultra |
+| `VERDICT` | `decide()` returns the verdict; Judge writes the explanation; the Proof Bundle is built and signed | Code, Super VL |
 
 ### 4.1 Happy path
 
@@ -115,7 +115,7 @@ sequenceDiagram
     ORC->>TF: Super: extract claims (full text)
     ORC->>TF: Super VL: read tables / figures
     ORC->>TAV: search official code
-    ORC->>TF: Ultra: experiment plan (tool call)
+    ORC->>TF: Super VL: experiment plan (tool call)
     ORC-->>User: SSE plan + cost estimate
     User->>API: approve plan (above the threshold only)
     ORC->>JOB: CPU job (provision subnet)
@@ -128,7 +128,7 @@ sequenceDiagram
     ORC->>JOB: GPU job (exec subnet, k seeds)
     JOB->>S3: results.json + logs
     ORC->>ORC: deterministic verdict
-    ORC->>TF: Ultra: explanation
+    ORC->>TF: Super VL: explanation
     ORC->>S3: Proof Bundle + KMS signature
     ORC-->>User: SSE verdict
 ```
@@ -229,9 +229,9 @@ resolves to no model, or to more than one. No model ID is hardcoded.
 | Reader | `nvidia/Nemotron-3.5-Super-VL` | Claim extraction from the full paper text | off |
 | Vision | `nvidia/Nemotron-3.5-Super-VL` | Tables and figures from PDF pages | off |
 | Utility | `nvidia/Nemotron-3_5-Lightning` | Ranking repository candidates, repairing invalid JSON, small classification | off |
-| Planner | `nvidia/Nemotron-3-Ultra-550b-a55b` | Planning the experiment | on |
+| Planner | `nvidia/Nemotron-3.5-Super-VL` | Planning the experiment | on |
 | Coder | `nvidia/Nemotron-3.5-Super-VL` | Writing and fixing the experiment with tools | off |
-| Judge | `nvidia/Nemotron-3-Ultra-550b-a55b` | Explaining the verdict | on |
+| Judge | `nvidia/Nemotron-3.5-Super-VL` | Explaining the verdict | on |
 
 - **Structured output** goes through forced tool calls for every role. Super returns empty
   content for `response_format: json_schema`, and tool calls work on all three models.

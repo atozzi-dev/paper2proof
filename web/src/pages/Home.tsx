@@ -21,7 +21,7 @@ const STEPS = [
   {
     title: 'Re-run',
     body: 'The experiment is planned, written from the paper, smoke-tested and run over several seeds in an isolated Nebius Token Factory sandbox, without internet.',
-    chip: 'Planner · Nemotron Ultra · Coder · Nemotron 3.5 Super VL',
+    chip: 'Planner and Coder · Nemotron 3.5 Super VL',
     figure: <RerunFigure />,
   },
   {
