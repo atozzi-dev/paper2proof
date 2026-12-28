@@ -24,7 +24,6 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "llm"
 BASE = "https://tf.test/v1/"
 SUPER = "nvidia/Nemotron-3.5-Super-VL"  # reader and coder since the Nov 2026 retirement
-ULTRA = "nvidia/Nemotron-3-Ultra-550b-a55b"
 NANO = "nvidia/Nemotron-3_5-Lightning"
 
 

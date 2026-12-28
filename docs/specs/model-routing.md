@@ -10,10 +10,12 @@ Source: architecture §5, §6 (v0.2). Normative. Model IDs, context windows and 
 |---|---|---|
 | `READER` | `nemotron-3.5-super-vl` | Full-paper claim extraction |
 | `CODER` | `nemotron-3.5-super-vl` | Smoke loop (tool calling) |
-| `PLANNER` | `nemotron-3-ultra` | Experiment plan |
-| `JUDGE` | `nemotron-3-ultra` | Verdict explanation, caveats |
+| `PLANNER` | `nemotron-3.5-super-vl`, reasoning on | Experiment plan |
+| `JUDGE` | `nemotron-3.5-super-vl`, reasoning on | Verdict explanation, caveats |
 | `VISION` | `nemotron-3.5-super-vl` | Numbers from rasterized tables and figures |
 | `UTILITY` | `nemotron-3_5-lightning` | Normalization, ranking, log parsing, UI summaries, JSON repair |
+
+Token Factory retired Nemotron 3 Super, Ultra and Nano on 2026-12-21 and recommends Super VL for Super and Ultra, and Lightning for Nano. Super VL takes `reasoning: on` through `chat_template_kwargs` (checked on 2026-12-28, A-55).
 
 ## Resolution at startup
 
@@ -45,7 +47,7 @@ class ModelClient(Protocol):
 - Built on `openai.AsyncOpenAI(base_url=..., api_key=...)`.
 - **Before every call:** reserve with `budget.check_and_reserve(run_id, SpendKind.INFERENCE_USD, est_cost)`, where `est_cost` is computed from `pricing.yaml` with `est_tokens_in` (token count of the messages) and `max_output`. It raises `BudgetExceeded` or `KillSwitchActive`.
 - **After every call:** `budget.commit(reservation, actual_cost)`, then `store.record_model_call(...)` with the real usage and cost; emit the SSE `model.call` event.
-- **Retries:** `tenacity`, up to 4 attempts on 429/5xx/timeouts, exponential backoff with jitter, honoring `x-ratelimit-reset-*` when present. After that, the role's fallback from `config/models.yaml` is tried once. Record `x-ratelimit-remaining-tokens` as a metric.
+- **Retries:** `tenacity`, up to 4 attempts on 429/5xx/timeouts, exponential backoff with jitter, honoring `x-ratelimit-reset-*` when present. After that, the role's fallback from `config/models.yaml` is tried once. A fallback is a different model: a role whose only capable model is the one that failed has none (`null`), and fails with `MODEL_UNAVAILABLE`. Record `x-ratelimit-remaining-tokens` as a metric.
 - **Timeouts:** 120 s default; 300 s for `PLANNER` and `JUDGE`.
 
 ## Structured output (`structured()`)
