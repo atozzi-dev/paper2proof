@@ -1910,3 +1910,41 @@ async def test_a_result_in_between_resets_the_disk_count(store: Store, tmp_path:
     result = await step.run(ctx)  # full, a failing run, full again: never twice in a row
     assert result.next is StepName.EXECUTING
     assert smoke.calls == 4
+
+
+async def test_the_same_failing_patch_is_refused_and_a_rewrite_is_forced(
+    store: Store, tmp_path: Path
+) -> None:
+    """Super VL (local Set A, 2026-12-28) sent the same patch 34 times, its lines in the wrong
+    order, and every time got "context not found" until the turns ran out (A-56). A call identical
+    to the one that just failed is refused unrun, and after a repeated patch the next turn must
+    rewrite the file with write_file."""
+    ctx, artifacts = await _setup(store, tmp_path)
+    smoke = FakeSmokeExecutor([FAIL, PASS])
+    step, models = _step("patch_repeated", artifacts, smoke, FakeRunStorage())
+    result = await step.run(ctx)
+    assert result.next is StepName.EXECUTING
+    results = _tool_results(models)
+    first, repeat = results[2], results[3]
+    assert first.startswith("ERROR:") and "context not found" in first
+    assert repeat.startswith("ERROR:") and "just failed" in repeat and "write_file" in repeat
+    forced = {"type": "function", "function": {"name": "write_file"}}
+    assert models.tool_choices[4] == forced  # the turn after the repeated patch
+    assert models.tool_choices[5] == "auto"  # free again once the file is rewritten
+    assert len(smoke.runs) == 2
+
+
+async def test_a_call_that_failed_once_is_not_refused_after_a_change(
+    store: Store, tmp_path: Path
+) -> None:
+    """Only an exact repeat of the call that failed last is refused: the same read of a missing
+    file after a write that created it runs normally."""
+    ctx, artifacts = await _setup(store, tmp_path)
+    step, models = _step(
+        "read_missing_then_write", artifacts, FakeSmokeExecutor([PASS]), FakeRunStorage()
+    )
+    result = await step.run(ctx)
+    assert result.next is StepName.EXECUTING
+    results = _tool_results(models)
+    assert results[0].startswith("ERROR:")  # the file does not exist yet
+    assert not results[2].startswith("ERROR:")  # same read, after the write: it runs

@@ -99,6 +99,12 @@ TURNS_PER_RUN = 5  # model turns allowed per smoke run in the budget
 # read_file calls in a row without a write, patch or smoke run. Past KEEP_FULL_MESSAGES the
 # older reads are trimmed, and Ultra and Super VL re-read them until the turns ran out.
 READS_PER_CHANGE = 8
+# Super VL sent the same failing patch 34 times in a row (local Set A, 2026-12-28, A-56): a call
+# identical to the one that just failed is refused unrun, and a repeated patch forces a rewrite.
+# Only edits and reads: on an unchanged workspace they fail the same way every time, while a
+# repeated finish (after a hint) or run_smoke (after a full disk) is part of the protocol.
+REWRITE: ToolChoice = {"type": "function", "function": {"name": "write_file"}}
+DETERMINISTIC = frozenset({"apply_patch", "write_file", "read_file"})
 DISK_FULL_STOP = 2  # A-51: a full sandbox disk this many times in a row stops the step
 TOOL_RESULT_CHARS = 8_000
 
@@ -498,6 +504,7 @@ class SmokeTestingStep:
             await self._put(state_key, state.dump(ws))
 
         reads = 0  # read_file calls since the last change or smoke run
+        failed: tuple[str, str] | None = None  # the last call, if it failed
         choice: ToolChoice = "auto"
         for _ in range(max_runs * TURNS_PER_RUN):
             messages = compact_history(messages)
@@ -522,7 +529,16 @@ class SmokeTestingStep:
             choice = "auto"
             messages.append(Message.tool_request(completion.content, completion.tool_calls))
             for call in completion.tool_calls:
+                signature = (call.name, call.arguments)
                 try:
+                    if signature == failed:
+                        if call.name == "apply_patch":
+                            choice = REWRITE
+                        raise ToolError(
+                            "this is the exact call that just failed, and it fails the same way "
+                            "again: do not send it again. Copy the lines exactly from the file "
+                            "shown above, or rewrite the whole file with write_file"
+                        )
                     args = parse_args(call.name, call.arguments)
                     if isinstance(args, ReadFile):
                         if reads >= READS_PER_CHANGE:
@@ -587,8 +603,10 @@ class SmokeTestingStep:
                         return await self._finish(ctx, ws, state, claims, args, given, plan.setup)
                     else:  # pragma: no cover - parse_args only returns the types above
                         raise ToolError(f"unsupported tool {call.name}")
+                    failed = None
                 except ToolError as err:
                     result = f"ERROR: {err}"
+                    failed = signature if call.name in DETERMINISTIC else None
                 messages.append(Message(role="tool", tool_call_id=call.id, content=result))
         raise P2PError(ErrorCode.SMOKE_EXHAUSTED, "the Coder did not finish within its turns")
 
