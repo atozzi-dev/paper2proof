@@ -41,6 +41,20 @@ def test_names_are_deterministic_and_have_no_underscores() -> None:
     assert job_name(JobKind.EXEC, RUN, 1) == job_name(JobKind.EXEC, RUN, 1)
 
 
+def test_a_shard_of_an_exec_job_has_its_own_name() -> None:
+    """A-67: one attempt's seeds on several Sandboxes, one deterministic name per job."""
+    assert job_name(JobKind.EXEC, RUN, 1, shard=2) == "p2p-exec-01jb7z00000000000000000000-1-2"
+    assert job_name(JobKind.EXEC, RUN, 1, shard=None) == job_name(JobKind.EXEC, RUN, 1)
+
+
+@pytest.mark.parametrize(
+    ("kind", "shard"), [(JobKind.EXEC, 0), (JobKind.EXEC, 10), (JobKind.SMOKE, 1)]
+)
+def test_only_an_exec_job_has_shards_from_1_to_9(kind: JobKind, shard: int) -> None:
+    with pytest.raises(ValueError):
+        job_name(kind, RUN, 1, shard=shard)
+
+
 def test_attempt_must_be_positive() -> None:
     with pytest.raises(ValueError):
         job_name(JobKind.EXEC, RUN, 0)

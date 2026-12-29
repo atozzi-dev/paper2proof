@@ -75,7 +75,11 @@ class VolumeMount(BaseModel):
 class JobSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    name: str = Field(pattern=r"^p2p-(prov|fetch|exec|smoke)-[0-9a-z]{26}-[0-9]{1,4}$")
+    # an exec attempt split over several jobs adds `-<k>` (A-67)
+    name: str = Field(
+        pattern=r"^p2p-((prov|fetch|exec|smoke)-[0-9a-z]{26}-[0-9]{1,4}"
+        r"|exec-[0-9a-z]{26}-[0-9]{1,4}-[1-9])$"
+    )
     kind: JobKind
     image_digest_ref: str = Field(pattern=r"^[a-z0-9.\-/:]+@sha256:[0-9a-f]{64}$")  # invariant 8
     platform: str

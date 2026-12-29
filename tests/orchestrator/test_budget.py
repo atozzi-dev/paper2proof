@@ -85,6 +85,49 @@ def test_a_gpu_policy_out_of_range_is_refused(change: dict[str, float]) -> None:
     assert [e["type"] for e in refused.value.errors()] != ["extra_forbidden"]  # a known key
 
 
+def test_parallel_seeds_ship_off_with_a_cap_on_instance_minutes() -> None:
+    """A-67: three Sandboxes at once count three times; off until the invoice is checked."""
+    per_run = _limits().per_run
+    assert (per_run.cpu_parallel, per_run.cpu_instance_minutes) == (1, 90)
+    assert per_run.model_copy(update={"cpu_parallel": 3}).cpu_total_minutes == 90
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"cpu_parallel": 0},
+        {"cpu_parallel": 6},
+        {"cpu_parallel": 4},  # 4 x 30 minutes are over the 90 instance minutes
+        {"cpu_instance_minutes": 29},  # not even one job
+    ],
+)
+def test_parallel_seeds_must_fit_their_instance_minutes(change: dict[str, int]) -> None:
+    raw = _limits().model_dump(by_alias=True)
+    raw["per_run"].update(change)
+    with pytest.raises(ValidationError) as refused:
+        BudgetLimits.model_validate(raw)
+    assert [e["type"] for e in refused.value.errors()] != ["extra_forbidden"]
+
+
+async def test_cpu_instance_minutes_have_their_own_run_cap(store: Store) -> None:
+    await _runs(store)
+    budget = _budget(store)
+    for _ in range(3):
+        await budget.check_and_reserve(RUN, SpendKind.CPU_INSTANCE_MINUTES, 30)
+    with pytest.raises(BudgetExceeded) as err:
+        await budget.check_and_reserve(RUN, SpendKind.CPU_INSTANCE_MINUTES, 1)
+    assert err.value.limit_name == "cpu_instance_minutes"
+    await budget.check_and_reserve(RUN, SpendKind.GPU_MINUTES, 1)  # GPU minutes are separate
+
+
+async def test_the_kill_switch_stops_cpu_instances_too(store: Store) -> None:
+    await _runs(store)
+    budget = _budget(store)
+    await budget.set_kill_switch(True)
+    with pytest.raises(KillSwitchActive):
+        await budget.check_and_reserve(RUN, SpendKind.CPU_INSTANCE_MINUTES, 1)
+
+
 async def test_reservation_over_the_run_inference_cap_raises(store: Store) -> None:
     await _runs(store)
     budget = _budget(store)

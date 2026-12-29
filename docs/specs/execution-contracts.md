@@ -21,6 +21,7 @@ Source: architecture §7, §8, §9 (v0.2). Normative. Anything marked **[S-n]** 
 | Provision job | `p2p-prov-<slug>-<attempt>` | Packages only: the one job that writes `p2p-cache` |
 | Fetch job | `p2p-fetch-<slug>-<attempt>` | Repository and datasets; never mounts `p2p-cache` |
 | Exec job | `p2p-exec-<slug>-<attempt>` | |
+| Parallel exec job (A-67) | `p2p-exec-<slug>-<attempt>-<k>` | `k` from 1, one per slice of the seeds |
 | CPU smoke job (fallback) | `p2p-smoke-<slug>-<iteration>` | |
 
 Before creating, call get-by-name. If the resource exists and is not terminal, reuse it. If it's terminal and failed, increment `attempt`.
@@ -53,6 +54,7 @@ results/<attempt>/
                                # packages_truncated; code vendored in the repository or
                                # the workspace is not listed)
   seeds/<seed>/metrics.json    # produced by the experiment script
+  shard-<k>/                   # seeds in parallel (§7.2): the same files, one set per job
 ```
 
 Shared cache bucket `p2p-cache` (read-write only for the provision job, never mounted by the
@@ -312,6 +314,37 @@ reason `NOT_MEASURED`, decided by code.
 - The analysis is per claim: `{exit_reason, claims: {claim_ref: {measurements, used_seeds}}, wall_clock_s, gpu, seeds_not_started}`. A RELATIVE claim uses only the seeds where both values are present.
 - `seeds_cut` (A-65) must be absent or `[]` unless the manifest has `seed_seconds`, and every seed in it must be in `manifest.seeds` and not in `seeds_not_started`; anything else is a contract error.
 - `Measurements.scale` and `higher_is_better` come from the manifest and the stored `Claim`, never from `results.json`, with one exception that can only lower it: a claim with a used seed in `seeds_cut` is measured at REDUCED scale, whatever the manifest says. A script that rewrote the file could drop the list, as it could forge values (see `seeds_not_started` above).
+
+### 7.2 Seeds in parallel (A-67)
+
+With `per_run.cpu_parallel` over 1 (config/budgets.yaml; it ships at 1), a CPU attempt splits
+its seeds over that many Sandboxes, never more than it has seeds. A GPU attempt never splits.
+With 1, everything below is as in §5-7: one job, the same names and files.
+
+- **Slices.** Job `k` (from 1) of `n` gets `seeds[k-1::n]`, so the first seeds, the ones the
+  verdict needs, all start at once. Its manifest is the attempt's with its own `seeds`,
+  `min_seeds` (its part of the run's minimum, at least 1), `seed_seconds` (the A-65 share of
+  `budget_seconds` for that minimum: 1400 s of 1500 for one seed) and `paths.results`
+  (`results/<attempt>/shard-<k>`). `attempt` is the same: the runner needs no change.
+- **Records.** `runs/<run_id>/exec_shards_<attempt>.json` keeps every slice's manifest, written
+  before the attempt's own `exec_manifest_<attempt>.json` and before any submission. A resumed
+  step re-attaches each job by its name. The attempt's manifest lists every seed and is what
+  the verdict's conditions show; no job receives it.
+- **Endings.** The attempt ends when every job has ended. A job without results (it died, or
+  the namespace had no room for it) leaves its seeds without values; the others still count. An
+  error that stops one job's supervision stops the others before the run fails.
+- **Merge (ANALYZING).** Each `results.json` is checked against its own slice's manifest with
+  the rules of §7.1, unchanged; one broken contract fails the run, as for a single job. The
+  measurements are then joined by seed. `exit_reason` is the worst of the jobs' (contract,
+  experiment, budget, capacity, completed) and `wall_clock_s` the longest. The joined
+  `p2p.results/v2` document is kept as `runs/<run_id>/merged_results_<attempt>.json`.
+- **Money.** Every job reserves its own watchdog in `cloud_usd` and `cpu_instance_minutes`
+  before it is created (three jobs of 30 minutes: 90), and pays what it ran.
+  `cpu_parallel × cpu_minutes` over `cpu_instance_minutes` is refused at startup. A run whose
+  jobs are re-attached after more than one restart may count minutes twice and reach the cap:
+  the budget errs high, as for a single job.
+- **Planning.** The Planner may use `cpu_parallel × cpu_minutes` in all, no seed over
+  `cpu_minutes`, and the threshold that asks for a GPU grows with it.
 
 ## 8. Job specs
 

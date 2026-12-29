@@ -9,6 +9,12 @@ per_run:
   # a GPU job that is not running within gpu_wait_s falls back to the CPU plan.
   gpu_minutes: 60
   cpu_minutes: 30
+  # Seeds in parallel (A-67): a CPU experiment's seeds are split over cpu_parallel Sandboxes,
+  # each with its own cpu_minutes. Every Sandbox's minutes count against cpu_instance_minutes.
+  # Keep 1 (one Sandbox, one seed after another) until the Sandboxes invoice shows what
+  # parallel instances cost.
+  cpu_parallel: 1
+  cpu_instance_minutes: 90
   gpu_wait_s: 600
   gpu_when_cpu_estimate_over: 0.5
   fix_iterations: 8
