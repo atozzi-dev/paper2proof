@@ -81,4 +81,12 @@ describe('Privacy notice', () => {
     render(<App />)
     expect(screen.getByRole('main')).toHaveTextContent('we know whom we gave each invite code to')
   })
+
+  it('does not describe a theme setting the site no longer has', () => {
+    window.location.hash = '#/privacy'
+    render(<App />)
+    const main = screen.getByRole('main')
+    expect(main).not.toHaveTextContent('p2p-theme')
+    expect(main).toHaveTextContent('The site stores nothing in your browser’s local storage.')
+  })
 })

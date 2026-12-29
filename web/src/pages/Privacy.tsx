@@ -49,11 +49,7 @@ export function PrivacyPage() {
             No analytics, no advertising, no third-party scripts, fonts or
             embeds, and no profiling. The fonts are served from our own server.
           </li>
-          <li>
-            If you choose the light or dark theme, your browser remembers the
-            choice in its local storage (<code>p2p-theme</code>). It never
-            leaves your browser.
-          </li>
+          <li>The site stores nothing in your browser&rsquo;s local storage.</li>
         </ul>
       </section>
 
