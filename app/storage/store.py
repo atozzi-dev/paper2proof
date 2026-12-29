@@ -882,16 +882,26 @@ class Store:
     async def consume_gpu_run(self, run_id: str, now: datetime) -> bool:
         """Count one GPU run against the daily GPU quota of the run's invite (A-47); False when
         the run has no invite (created before A-47), the invite expired or has no GPU run left
-        today. The same two conditional UPDATEs as consume_invite: no read-modify-write race."""
+        today. Checked at the first grant only: a run that holds its grant keeps it. The grant is
+        claimed first, then the same two conditional UPDATEs as consume_invite (A-60)."""
         today = now.astimezone(UTC).date()
         async with self._session() as s, s.begin():
+            # The grant is claimed first, by a write: SQLite then serializes two tries of one
+            # run, and the second sees the first one's grant (A-60: reading it first let both
+            # see none and take two GPU runs).
+            claimed = await self._cas(
+                s,
+                update(Run)
+                .where(Run.id == run_id, Run.invite_hash.is_not(None), Run.gpu_granted.is_(False))
+                .values(gpu_granted=True),
+            )
             row = (
                 await s.execute(select(Run.invite_hash, Run.gpu_granted).where(Run.id == run_id))
             ).first()
             if row is None or row.invite_hash is None:
                 return False
-            if row.gpu_granted:  # taken before (a resumed PLANNING): never a second one
-                return True
+            if not claimed:  # taken before (a resumed PLANNING): never a second one
+                return bool(row.gpu_granted)
             code_hash = row.invite_hash
             valid = InviteRow.expires_at.is_(None) | (InviteRow.expires_at > now)
             taken = await self._cas(
@@ -915,8 +925,8 @@ class Store:
                 )
                 .values(gpu_used_today=InviteRow.gpu_used_today + 1),
             )
-            if taken:  # in the same transaction: the grant and its count go together
-                await s.execute(update(Run).where(Run.id == run_id).values(gpu_granted=True))
+            if not taken:  # in the same transaction: no count, no grant
+                await s.execute(update(Run).where(Run.id == run_id).values(gpu_granted=False))
             return taken
 
     async def gpu_quota(self, run_id: str) -> int:
