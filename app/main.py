@@ -61,6 +61,7 @@ from app.ingestion.canaries import PaperRouter, load_canary_papers
 from app.models.client import (
     Completion,
     ModelClient,
+    ModelsConfig,
     StoreCallRecorder,
     TokenFactoryClient,
     load_models_config,
@@ -92,6 +93,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CANARIES_DIR = ROOT / "eval" / "canaries"  # paper.tex + truth.yaml, also in the api image
 PLACEHOLDER = "local/{}@sha256:" + "0" * 64  # dev/test only: no job ever runs these
 PUBLIC_KEY = ROOT / "docs" / "bundle-public-key.pem"
+MODELS_RECHECK_S = 3600.0  # GET /v1/models costs no tokens (A-58)
 
 
 class ConfigError(RuntimeError):
@@ -545,6 +547,8 @@ class Runtime:
     reaper: Reaper | None = None
     pinned_key: bytes | None = None  # the published signing key (docs/bundle-public-key.pem)
     _reaper_task: "asyncio.Task[None] | None" = None
+    _models_task: "asyncio.Task[None] | None" = None
+    _models_config: ModelsConfig | None = None  # read once at startup, re-used by the re-check
 
     async def probe_signing(self) -> None:
         """Sign once at startup and check it under the published key: a wrong key ID, a
@@ -571,6 +575,7 @@ class Runtime:
             log.warning("no NEBIUS_API_KEY: model calls fail with MODEL_UNAVAILABLE")
             return
         config = load_models_config(self.settings.config_dir / "models.yaml")
+        self._models_config = config
         try:
             listed = await fetch_models(self.http, config.provider.base_url, key)
             resolved = resolve_roles(listed, config)
@@ -591,10 +596,51 @@ class Runtime:
         self.models = self.late.client
         self.state.models_ready = True
 
+    async def recheck_models(self) -> None:
+        """Resolve every role again (A-58): a model retired while the service runs (Token
+        Factory, 2026-12-21) turns /readyz false. The client keeps the IDs resolved at
+        startup, so a role resolving to another ID is not ready either, until a restart. An
+        unreadable list says nothing about the models and leaves readiness as it is."""
+        client, key, config = self.late.client, self.settings.nebius_api_key, self._models_config
+        if not isinstance(client, TokenFactoryClient) or key is None or config is None:
+            return  # no routed models to re-check (dev without a key, or tests)
+        try:
+            listed = await fetch_models(self.http, config.provider.base_url, key)
+        except (httpx.HTTPError, ValueError, AttributeError, KeyError, TypeError) as err:
+            log.warning("model re-check: the list could not be read (%s)", type(err).__name__)
+            return
+        try:
+            resolved = resolve_roles(listed, config)
+        except RouterError as err:
+            log.error("model re-check: %s", err)
+            self.state.models_ready = False
+            return
+        moved = sorted(
+            role.value
+            for role, model in client.resolved.items()
+            if role not in resolved or resolved[role].model_id != model.model_id
+        )
+        if moved:
+            log.error("model re-check: roles resolve to other models now: %s", moved)
+        self.state.models_ready = not moved
+
+    async def watch_models(self, every_s: float = MODELS_RECHECK_S) -> None:
+        while True:
+            await asyncio.sleep(every_s)
+            try:
+                await self.recheck_models()
+            except Exception:  # the watch never dies; the next round tries again
+                log.exception("model re-check failed")
+
+    def start_model_watch(self) -> None:
+        if isinstance(self.late.client, TokenFactoryClient) and self._models_task is None:
+            self._models_task = asyncio.create_task(self.watch_models(), name="models-watch")
+
     async def close(self) -> None:
-        if self._reaper_task is not None:
-            self._reaper_task.cancel()
-            await asyncio.gather(self._reaper_task, return_exceptions=True)
+        for task in (self._reaper_task, self._models_task):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         await self.orchestrator.shutdown()
         await self.http.aclose()
         if self.cpu_pool is not None:
@@ -761,6 +807,7 @@ def create(runtime: Runtime) -> FastAPI:
             await runtime.probe_signing()
             resumed = await runtime.orchestrator.resume_all()
             runtime.start_reaper()
+            runtime.start_model_watch()
         except BaseException:
             await runtime.close()  # runs already resumed stop; nothing serves half-started
             raise
