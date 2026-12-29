@@ -890,3 +890,31 @@ async def test_the_model_watch_runs_while_serving(tmp_path: Path) -> None:
         names = {t.get_name() for t in asyncio.all_tasks()}
         assert "models-watch" in names
     assert "models-watch" not in {t.get_name() for t in asyncio.all_tasks() if not t.done()}
+
+
+@respx.mock
+async def test_a_malformed_model_list_keeps_readiness_and_the_watch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A 200 that is not a model list says nothing about the models either, and the watch
+    goes on; nothing logged carries the API key."""
+    key = "k" * 20
+    route = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr(key)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        route.mock(return_value=httpx.Response(200, content=b"<html>maintenance</html>"))
+        watch = asyncio.create_task(runtime.watch_models(every_s=0.01))
+        await asyncio.sleep(0.1)
+        assert not watch.done() and runtime.state.models_ready
+        watch.cancel()
+        route.mock(return_value=httpx.Response(401))
+        await runtime.recheck_models()
+        route.mock(return_value=httpx.Response(200, json={"data": []}))
+        await runtime.recheck_models()
+    assert not any(
+        "Traceback" in r.getMessage() or r.exc_info
+        for r in caplog.records
+        if "re-check" in r.getMessage()
+    )
+    assert key not in caplog.text

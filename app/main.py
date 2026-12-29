@@ -61,6 +61,7 @@ from app.ingestion.canaries import PaperRouter, load_canary_papers
 from app.models.client import (
     Completion,
     ModelClient,
+    ModelsConfig,
     StoreCallRecorder,
     TokenFactoryClient,
     load_models_config,
@@ -547,6 +548,7 @@ class Runtime:
     pinned_key: bytes | None = None  # the published signing key (docs/bundle-public-key.pem)
     _reaper_task: "asyncio.Task[None] | None" = None
     _models_task: "asyncio.Task[None] | None" = None
+    _models_config: ModelsConfig | None = None  # read once at startup, re-used by the re-check
 
     async def probe_signing(self) -> None:
         """Sign once at startup and check it under the published key: a wrong key ID, a
@@ -573,6 +575,7 @@ class Runtime:
             log.warning("no NEBIUS_API_KEY: model calls fail with MODEL_UNAVAILABLE")
             return
         config = load_models_config(self.settings.config_dir / "models.yaml")
+        self._models_config = config
         try:
             listed = await fetch_models(self.http, config.provider.base_url, key)
             resolved = resolve_roles(listed, config)
@@ -598,13 +601,12 @@ class Runtime:
         Factory, 2026-12-21) turns /readyz false. The client keeps the IDs resolved at
         startup, so a role resolving to another ID is not ready either, until a restart. An
         unreadable list says nothing about the models and leaves readiness as it is."""
-        client, key = self.late.client, self.settings.nebius_api_key
-        if not isinstance(client, TokenFactoryClient) or key is None:
+        client, key, config = self.late.client, self.settings.nebius_api_key, self._models_config
+        if not isinstance(client, TokenFactoryClient) or key is None or config is None:
             return  # no routed models to re-check (dev without a key, or tests)
-        config = load_models_config(self.settings.config_dir / "models.yaml")
         try:
             listed = await fetch_models(self.http, config.provider.base_url, key)
-        except httpx.HTTPError as err:
+        except (httpx.HTTPError, ValueError, AttributeError, KeyError, TypeError) as err:
             log.warning("model re-check: the list could not be read (%s)", type(err).__name__)
             return
         try:
