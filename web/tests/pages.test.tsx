@@ -241,6 +241,8 @@ describe('About', () => {
     expect(rule).not.toHaveTextContent('whole interval lies inside') // not the rule (verdict-engine.md, ABSOLUTE)
     const stats = await screen.findByRole('table', { name: 'Verdicts across all runs' })
     expect(within(stats).getByRole('row', { name: /Not reproduced under our conditions/ })).toHaveTextContent('2')
+    // Most "not reproduced" counts are our own test papers' planted false claims (A-63).
+    expect(results).toHaveTextContent('These include our test papers, whose planted false claims should come out not reproduced.')
   })
 
   it('credits the bundled typefaces and links their licenses', async () => {

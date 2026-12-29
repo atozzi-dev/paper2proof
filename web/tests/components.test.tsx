@@ -7,6 +7,7 @@ import { GalleryList } from '../src/components/GalleryList'
 import { JobsList } from '../src/components/JobsList'
 import { LogPanel } from '../src/components/LogPanel'
 import { SafeMarkdown } from '../src/components/SafeMarkdown'
+import { SetupTable } from '../src/components/SetupTable'
 import { StatusTimeline } from '../src/components/StatusTimeline'
 import { VerdictCard } from '../src/components/VerdictCard'
 import type { StepEntry } from '../src/run/state'
@@ -543,5 +544,20 @@ describe('StatusTimeline', () => {
     render(<StatusTimeline steps={failed} status="FAILED" mode="closed" replay={false} />)
     expect(row(/Verdict/)).toHaveTextContent('skipped')
     expect(row(/Extracting claims/)).toHaveTextContent('failed')
+  })
+})
+
+describe('SetupTable', () => {
+  it('says the setup comes later while the run is going', () => {
+    render(<SetupTable setup={[]} finished={false} />)
+    expect(document.body).toHaveTextContent('The setup is recorded once the results are analyzed.')
+  })
+
+  it('does not promise a setup a finished run never recorded', () => {
+    // Runs from before the setup check (30 Oct 2026) still said "recorded once the results are
+    // analyzed" (browser review, 2026-12-29, A-63).
+    render(<SetupTable setup={[]} finished />)
+    expect(document.body).toHaveTextContent('This run did not record the paper’s setup.')
+    expect(document.body).not.toHaveTextContent('once the results are analyzed')
   })
 })

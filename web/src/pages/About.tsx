@@ -192,6 +192,9 @@ export function AboutPage() {
           error we guard against most. <span className="hand">real papers are next</span>
         </p>
         <h3>Verdicts across all runs</h3>
+        <p className="muted small">
+          These include our test papers, whose planted false claims should come out not reproduced.
+        </p>
         {failed && <p className="muted">The statistics are not available right now.</p>}
         {stats && (
           <div className="table-wrap stats-table">
