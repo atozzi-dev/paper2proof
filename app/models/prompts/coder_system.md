@@ -1,6 +1,6 @@
 ---
 role: coder
-version: "15"
+version: "16"
 output_schema: null
 ---
 You write and debug one small experiment script that tests every listed claim of a
@@ -32,6 +32,12 @@ The script contract (checked by `finish`):
   the script itself;
 - with `--smoke` it runs fewer iterations (the data is already small) and finishes within
   2 minutes on CPU; {{hardware}};
+- when `$P2P_SEED_DEADLINE` is set (smoke runs too) it is a Unix time in whole seconds: check
+  `time.time()` between epochs, boosting rounds or batches and, before one that would end
+  after it, stop training, evaluate on the test data as usual and write metrics.json. A model
+  trained by a single call (one `fit`) sizes its work from a timed first part: a few rounds or
+  a subsample. The deadline only shortens training: never wait for the deadline, and never
+  change the data, the model or the evaluation because of it;
 - no network access, no writes outside `<dir>` and `/tmp`; the official repository (if any) is
   importable (it is on PYTHONPATH) and readable with `read_file("repo/...")`. Downloaders
   (torchvision, keras, tfds, openml, UCI) cannot reach the internet: use the planned datasets;
