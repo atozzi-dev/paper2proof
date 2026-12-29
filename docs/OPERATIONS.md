@@ -43,8 +43,9 @@ A refused request exits with status 1 and prints the HTTP status and the server'
   recovered; create a new one and revoke the old one by its id.
 - Give every invite an expiry. For the judges: one code in the Devpost testing instructions,
   `invite create --expires 2026-12-24T00:00:00Z` (the day after judging ends). For
-  `smoke-cron`: a separate code with `--quota 1` and the same expiry, stored only as the
-  `P2P_SMOKE_INVITE` secret of the GitHub environment `smoke`.
+  `smoke-cron`, which runs every day (A-57): a separate code with `--quota 1` and an expiry of
+  at most 90 days, stored only as the `P2P_SMOKE_INVITE` secret of the GitHub environment
+  `smoke`. Rotate it before it expires.
 - One invite per person or group, so one leaked code can be revoked alone.
 - **Revoking** (`invite revoke`) makes the invite expire now: no new session and no new run,
   for existing sessions too. Runs already started continue; cancel one with the owner's
@@ -190,10 +191,11 @@ public key and say which bundles the old one signed.
 
 - [ ] `P2P_ADMIN_TOKEN` (environment `prod`): `gh secret set P2P_ADMIN_TOKEN --env prod` with
       the new `ADMIN_TOKEN` (it reads the value from stdin).
-- [ ] `P2P_SMOKE_INVITE` (environment `smoke`): `smoke-cron` stops after 2026-12-23. Revoke
-      the invite (`invite revoke --code-stdin`) and delete the secret
-      (`gh secret delete P2P_SMOKE_INVITE --env smoke`); create a new one only if the demo stays
-      up.
+- [ ] `P2P_SMOKE_INVITE` (environment `smoke`): create a new invite with `--quota 1` and an
+      expiry of at most 90 days, set it with `gh secret set P2P_SMOKE_INVITE --env smoke`, then
+      revoke the old one (`invite revoke --code-stdin`). `smoke-cron` runs every day (A-57).
+      GitHub disables a scheduled workflow after 60 days without activity in the repository:
+      check it with `gh workflow view smoke-cron`.
 - [ ] `TFSTATE_ACCESS_KEY_ID`, `TFSTATE_SECRET_ACCESS_KEY` (S3 key of sa-tfstate, for the
       Terraform state): create a new access key as in `infra/README.md` (bootstrap step 2, with
       `--expires-at`), set both secrets with `gh secret set ... --env prod`, run a plan, then
