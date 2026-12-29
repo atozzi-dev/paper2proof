@@ -77,6 +77,7 @@ log = logging.getLogger(__name__)
 
 EXEC_MARGIN_S = 300  # watchdog = budget_seconds + margin (execution-contracts §8)
 MIN_BUDGET_S = 60  # schemas/manifest.schema.json
+MIN_SEED_SECONDS = 60  # schemas/manifest.schema.json seed_seconds (A-65)
 MAX_BUDGET_S = 3600  # the schema's bound: an hour on the GPU; on CPU, cpu_minutes (A-47)
 MAX_ATTEMPTS = 2  # the first job and one on-demand retry after a preemption
 FALLBACK_ATTEMPT = MAX_ATTEMPTS + 1  # the CPU plan's job after a GPU fallback (A-47)
@@ -396,6 +397,11 @@ class ExecutingStep:
         smoke = await self._json(await output_of(ctx, StepName.SMOKE_TESTING))
         claims = _claim_specs(await planned_claims(ctx, plan), smoke)
         archives = await self._archives(ctx, plan)
+        min_seeds = min(MIN_SEEDS, len(plan.seeds))
+        # A-65: in Sandboxes (CPU) each of the minimum seeds gets an equal share of the budget,
+        # so one heavy seed cannot spend it all; on GPUs the budget is planned per run
+        share = budget // min_seeds
+        seed_seconds = share if not where.gpu and share >= MIN_SEED_SECONDS else None
         manifest = ExecManifest(
             schema_="p2p.manifest/v2",
             run_id=ctx.run_id,
@@ -407,8 +413,9 @@ class ExecutingStep:
             budget_seconds=budget,
             # after the verdict's minimum, a seed starts only while it should end in time
             # (A-46); a plan approved before A-46 lists three seeds: nothing more to start
-            min_seeds=min(MIN_SEEDS, len(plan.seeds)),
+            min_seeds=min_seeds,
             target_seconds=ctx.limits.per_run.seed_target_s,
+            seed_seconds=seed_seconds,
             paths=ManifestPaths(
                 overlay="/mnt/run/staging/overlay.tar.zst",
                 repo="/mnt/run/staging/repo.tar.zst" if archives.repo else None,

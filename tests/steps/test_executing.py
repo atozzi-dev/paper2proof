@@ -338,6 +338,28 @@ async def test_in_sandboxes_the_experiment_gets_the_runs_whole_budget(
     assert budget == (whole if sandbox else 8 * 60)
 
 
+async def test_a_cpu_manifest_gives_each_seed_its_share_of_the_budget(
+    store: Store, tmp_path: Path
+) -> None:
+    """A-65 (set B, 2026-12-29): three heavy papers spent the whole 1500 s on their first
+    seed. In Sandboxes each of the minimum seeds gets an equal share, with a deadline."""
+    ctx, artifacts, storage = await _setup(store, tmp_path, gpu_minutes=8)
+    backend = ScriptedBackend({1: [JobState.SUCCEEDED]})
+    await _step(artifacts, storage, FakeClock(), sandbox=True).run(_with(ctx, backend))
+    manifest = _manifest_of(backend.specs[0])
+    assert manifest.min_seeds == 3
+    assert manifest.seed_seconds == manifest.budget_seconds // 3 == 500
+
+
+async def test_a_gpu_manifest_has_no_seed_deadline(store: Store, tmp_path: Path) -> None:
+    ctx, artifacts, storage = await _setup(store, tmp_path)
+    backend = ScriptedBackend({1: [JobState.SUCCEEDED]})
+    await _step(artifacts, storage, FakeClock()).run(_with(ctx, backend))
+    assert _manifest_of(backend.specs[0]).seed_seconds is None
+    injected = json.loads(backend.specs[0].inject_files["/etc/p2p/manifest.json"])
+    assert "seed_seconds" not in injected  # an older runner image refuses the key
+
+
 async def test_a_demo_configuration_never_uses_preemptible_gpus(
     store: Store, tmp_path: Path
 ) -> None:
