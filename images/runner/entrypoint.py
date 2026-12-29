@@ -66,7 +66,7 @@ TIME_KEYS = {"min_seeds", "target_seconds"}  # optional, both or neither (A-46)
 DEADLINE_KEY = "seed_seconds"  # optional, only with TIME_KEYS (A-65)
 # A-65: the script's deadline is this long before the seed's limit (time to evaluate and write
 # metrics.json). A script that sizes its training to the deadline ends before it: a seed that
-# used CUT_FRACTION of that time, or reports under SCHEDULE_KEY that it ran less than its whole
+# used CUT_FRACTION of that time, or does not report under SCHEDULE_KEY that it ran its whole
 # schedule, counts as cut. Both can only lower the scale its claims are judged at.
 DEADLINE_MARGIN_S = 60.0
 CUT_FRACTION = 0.75
@@ -596,9 +596,9 @@ def _metric(metrics: dict[str, Any] | None, key: str) -> float | None:
 
 
 def _shortened(metrics: dict[str, Any] | None) -> bool:
-    """Whether the script reports that it ran less than its whole schedule (A-65). An unusable
-    report counts as shortened: it can only lower the scale."""
-    if metrics is None or SCHEDULE_KEY not in metrics:
+    """Whether a measured seed does not report its whole schedule (A-65). A missing or unusable
+    report counts as shortened: the script may cap its own training. It only lowers the scale."""
+    if metrics is None:  # no value either: nothing to judge
         return False
     share = _metric(metrics, SCHEDULE_KEY)
     return share is None or share < 1 - 1e-6

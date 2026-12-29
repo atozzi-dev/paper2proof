@@ -60,6 +60,8 @@ if a.mode == "devzero":  # an endless "file": the runner must not read it
 if a.mode == "fifo":  # a read that would block until the watchdog
     os.mkfifo(os.path.join(a.out, "metrics.json")); raise SystemExit(0)
 metrics = {"top1_accuracy": 0.90 + a.seed / 100, "baseline/top1_accuracy": 0.88 + a.seed / 100}
+if a.mode != "noshare":
+    metrics["p2p/schedule_fraction"] = 1.0
 if a.mode == "nan":
     metrics["top1_accuracy"] = float("nan")
 if a.mode == "huge":
@@ -855,6 +857,14 @@ def test_a_seed_that_reports_a_shortened_schedule_is_cut(tmp_path: Path) -> None
     manifest, results = _setup(tmp_path, mode="shares", **DEADLINE)
     assert _run(manifest, tmp_path) == 0
     assert _results(results)["seeds_cut"] == [0, 1]
+
+
+def test_a_seed_that_does_not_report_its_schedule_is_cut(tmp_path: Path) -> None:
+    """A script can shorten its training on its own (a hard-coded time cap): without a report
+    its schedule is unknown, so its claims are never judged at full scale."""
+    manifest, results = _setup(tmp_path, mode="noshare", **DEADLINE)
+    assert _run(manifest, tmp_path) == 0
+    assert _results(results)["seeds_cut"] == [0, 1, 2]
 
 
 def test_a_killed_seed_and_the_time_rule_make_a_result_the_control_plane_reads(

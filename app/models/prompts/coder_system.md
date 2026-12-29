@@ -37,10 +37,10 @@ The script contract (checked by `finish`):
   after it, stop training, evaluate on the test data as usual and write metrics.json. A model
   trained by a single call (one `fit`) sizes its work from a timed first part: a few rounds or
   a subsample. The deadline only shortens training: never wait for the deadline, and never
-  change the data, the model or the evaluation because of it. A script that reads it also
-  writes `p2p/schedule_fraction` in metrics.json: the share of the full run's schedule that was
-  trained (epochs or rounds done / planned, the smallest over the models), 1.0 when nothing was
-  shortened;
+  change the data, the model or the evaluation because of it;
+- metrics.json also always holds `p2p/schedule_fraction`: the share of the full run's schedule
+  that was trained (epochs or rounds done / planned, the smallest over the models), 1.0 when
+  neither the deadline nor a time cap of your own shortened it. It is never a claim's key;
 - no network access, no writes outside `<dir>` and `/tmp`; the official repository (if any) is
   importable (it is on PYTHONPATH) and readable with `read_file("repo/...")`. Downloaders
   (torchvision, keras, tfds, openml, UCI) cannot reach the internet: use the planned datasets;

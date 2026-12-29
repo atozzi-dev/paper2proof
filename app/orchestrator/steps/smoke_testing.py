@@ -972,12 +972,11 @@ class SmokeTestingStep:
             raise ToolError("finish args must match the last passing smoke run's args")
         metrics = last.get("metrics") or {}
         _check_measures(claims, args, metrics, state.difference_warned, state.swap_hints)
-        if args.measures and SCHEDULE_KEY not in metrics and reads_deadline(ws.files):
+        if SCHEDULE_KEY not in metrics:  # without it the runner counts every seed as reduced
             raise ToolError(
-                "the script reads P2P_SEED_DEADLINE, so it must say how much of its schedule "
-                f"ran: write `{SCHEDULE_KEY}` in metrics.json (1.0 for the whole schedule, less "
-                "when the deadline shortened it; the smallest share over the models it trains), "
-                "then run_smoke again"
+                f"metrics.json lacks `{SCHEDULE_KEY}`: the share of the full run's schedule that "
+                "was trained (1.0 for all of it, less when the deadline or a time cap shortened "
+                "it; the smallest over the models). Write it, then run_smoke again"
             )
         records = await self._setup_records(ctx, ws, state, setup, args)
         try:
@@ -1345,15 +1344,6 @@ def not_the_experiment(files: dict[str, bytes], script: str) -> str | None:
     return None if metrics else "write metrics.json"
 
 
-SCHEDULE_KEY = "p2p/schedule_fraction"  # images/runner/entrypoint.py reads it (A-65)
-
-
-def reads_deadline(files: dict[str, bytes]) -> bool:
-    """Whether the Coder's code names the seed deadline, so it may shorten its training. A
-    mention in a comment counts too: reporting the share costs nothing."""
-    return any(b"P2P_SEED_DEADLINE" in body for path, body in files.items() if path.endswith(".py"))
-
-
 def stand_in(files: dict[str, bytes]) -> tuple[str, int, str] | None:
     """The first line of the Coder's files that says it uses a stand-in, as (path, line, text)."""
     for path in sorted(files):
@@ -1395,6 +1385,7 @@ def _data_layout(plan: Plan) -> list[str]:
 
 
 MAX_COMPARED = 1000  # metrics.json keys; real experiments write tens
+SCHEDULE_KEY = "p2p/schedule_fraction"  # images/runner/entrypoint.py reads it (A-65)
 _DIFFERENCE_WORDS = {"diff", "difference", "delta", "improvement", "vs"}  # "gap" is a metric
 
 
@@ -1541,6 +1532,10 @@ def _check_measures(
         if measure.baseline_key == measure.key:  # the delta would be 0 by construction
             raise ToolError(f"{measure.claim_id}: baseline_key must differ from key")
         keys = [measure.key] + ([measure.baseline_key] if measure.baseline_key else [])
+        if SCHEDULE_KEY in keys:
+            raise ToolError(
+                f"{measure.claim_id}: `{SCHEDULE_KEY}` is reserved, never a claim's value"
+            )
         missing = [k for k in keys if k not in metrics]
         if missing:
             raise ToolError(f"metrics.json lacks {', '.join(missing)} ({measure.claim_id})")
