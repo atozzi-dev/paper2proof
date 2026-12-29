@@ -199,6 +199,22 @@ which worked on the first call.
 - **Suggestion:** a capacity hint per platform and preset in the API or console.
 - **Severity:** major
 
+### 2026-12-29 — A digest-pinned registry image is refused: "label value length (131) exceeds maximum value (64)"
+- **Context:** H-14 / A-47, spike S5 `--mode isolated` with our own runner image as the probe.
+- **What happened:** `nebius ai job create --image cr.eu-north1.nebius.cloud/<registry>/p2p-runner-cpu@sha256:<64 hex> ...` failed with `InvalidArgument: metadata.labels is invalid ... service compute, violations: metadata.labels: label value length (131) exceeds maximum value (64)`. 131 is the length of the image reference. The same image under a 53-character tag was accepted.
+- **Expected:** a job can use any valid image reference, above all one pinned by digest in the project's own registry. Pinning by digest is the usual supply-chain practice.
+- **Impact:** every GPU job of ours is refused at create. We reference images by digest only, so the GPU path cannot run.
+- **Suggestion:** do not copy the full image reference into a compute label, or truncate or hash it there; document the limit until then.
+- **Severity:** blocker
+
+### 2026-12-29 — A GPU job in a subnet without internet stays in STARTING forever, with no error
+- **Context:** H-14 / A-47, spike S5 `--mode isolated`: exec subnet whose default route points at an allocation nobody holds, so jobs have no egress.
+- **What happened:** the job's VM started (RUNNING, private IP only), and the job stayed in STARTING with "Provisioning resources for the workload" for 12 to 15 minutes, until we cancelled it. This happened both with a public Docker Hub image and with an image from the project's own Container Registry. `nebius ai job create` blocked the whole time. In October the same setup failed at once with a bare `code=13`.
+- **Expected:** either the registry is reachable from a private subnet (a private endpoint), or the job fails fast with "image pull failed: no route to <registry>".
+- **Impact:** network-isolated GPU jobs, which our design requires for running untrusted code, cannot run. We paid for about 30 minutes of idle L40S time to find out.
+- **Suggestion:** document how a job in a subnet without internet egress pulls its image (a private registry endpoint, or a NAT only for Nebius services), and surface image pull errors in the job status.
+- **Severity:** blocker
+
 ## Networking, IAM, Storage, KMS
 
 ### 2026-10-15 — No guide for GitHub Actions OIDC → Nebius access token (federated credentials)
