@@ -636,4 +636,4 @@ async def test_a_full_run_whose_seed_was_cut_is_judged_at_reduced_scale(
     assert verdict is not None and verdict.kind is VerdictKind.INCONCLUSIVE
     assert verdict.reason is ReasonCode.REDUCED_SCALE_CONTRADICTS
     ready = next(p for p in events if isinstance(p, VerdictReadyPayload))
-    assert "1 of the 3 seeds used stopped training at their time limit" in ready.explanation_md
+    assert "1 of the 3 seeds used ran into or close to the time limit" in ready.explanation_md

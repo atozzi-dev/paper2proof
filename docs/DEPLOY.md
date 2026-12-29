@@ -441,6 +441,8 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
   refused). Let in-flight runs finish before you roll back. Finished A-46 runs then show no
   conditions panel, so a NOT_REPRODUCED would lose the conditions shown next to it (invariant
   10): roll back that far only in an emergency, and roll forward as soon as you can.
+- A run that has a CPU manifest with `seed_seconds` (A-65) but no job yet ends in a contract error
+  under a runner-cpu from before A-65: let in-flight runs finish before you roll back that far.
 - Keep old runner digests in the registry: old Proof Bundles' `reproduce.sh` pulls them.
 
 **Expect slower first runs.** The runner digest is part of the provision `cache_salt`, so every

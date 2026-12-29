@@ -61,13 +61,14 @@ def limitations(
     `measurements` are the claim's decided values, one per used seed (None: not measured)."""
     lines: list[str] = []
     differ = [record for record in setup if not record.matches_paper]
-    stopped = len(set(cut) & set(used_seeds))  # A-65: seeds the runner's clock cut
-    clock = "(the runner decides by its clock and never reads a value to do so)"
+    stopped = len(set(cut) & set(used_seeds))  # A-65: seeds cut by their deadline
+    shortened = (
+        f"{stopped} of the {len(used_seeds)} seeds used ran into or close to the time limit per "
+        "seed, or shortened the training to fit it (decided by the runner's clock and the share "
+        "of the schedule the script reports, never by a result)."
+    )
     if scale.full and stopped:  # analyze_results judged these claims at reduced scale
-        lines.append(
-            f"Run at reduced scale: the paper's setup was planned, but {stopped} of the "
-            f"{len(used_seeds)} seeds used stopped training at their time limit {clock}."
-        )
+        lines.append(f"Run at reduced scale: the paper's setup was planned, but {shortened}")
     elif scale.full and setup:  # EXECUTING made it full because every record matches
         lines.append(f"Run at full scale: {matched_text(setup)}.")
     elif scale.full:  # a run from before the setup was listed
@@ -84,11 +85,7 @@ def limitations(
         detail = f": {', '.join(parts)}" if parts else ""
         lines.append(f"Run at reduced scale{detail}.")
         if stopped:
-            its = "its" if stopped == 1 else "their"
-            lines.append(
-                f"{stopped} of the {len(used_seeds)} seeds used stopped training at {its} "
-                f"time limit {clock}."
-            )
+            lines.append(shortened)
     if unmeasured_reason is not None:  # the Coder's reason is model text: plain, bounded
         why = _plain(unmeasured_reason)
         lines.append(

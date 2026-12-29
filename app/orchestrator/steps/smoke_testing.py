@@ -972,6 +972,13 @@ class SmokeTestingStep:
             raise ToolError("finish args must match the last passing smoke run's args")
         metrics = last.get("metrics") or {}
         _check_measures(claims, args, metrics, state.difference_warned, state.swap_hints)
+        if args.measures and SCHEDULE_KEY not in metrics and reads_deadline(ws.files):
+            raise ToolError(
+                "the script reads P2P_SEED_DEADLINE, so it must say how much of its schedule "
+                f"ran: write `{SCHEDULE_KEY}` in metrics.json (1.0 for the whole schedule, less "
+                "when the deadline shortened it; the smallest share over the models it trains), "
+                "then run_smoke again"
+            )
         records = await self._setup_records(ctx, ws, state, setup, args)
         try:
             options = await ctx.run_cpu(extra_generator_options, ws.files, paper_text, timeout_s=10)
@@ -1336,6 +1343,15 @@ def not_the_experiment(files: dict[str, bytes], script: str) -> str | None:
     if lacks:
         return f"read {' and '.join(lacks)}"
     return None if metrics else "write metrics.json"
+
+
+SCHEDULE_KEY = "p2p/schedule_fraction"  # images/runner/entrypoint.py reads it (A-65)
+
+
+def reads_deadline(files: dict[str, bytes]) -> bool:
+    """Whether the Coder's code names the seed deadline, so it may shorten its training. A
+    mention in a comment counts too: reporting the share costs nothing."""
+    return any(b"P2P_SEED_DEADLINE" in body for path, body in files.items() if path.endswith(".py"))
 
 
 def stand_in(files: dict[str, bytes]) -> tuple[str, int, str] | None:

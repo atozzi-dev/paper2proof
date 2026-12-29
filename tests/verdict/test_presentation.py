@@ -106,9 +106,10 @@ def test_seeds_cut_by_their_deadline_lower_a_full_run_to_reduced_scale() -> None
     lines = text.splitlines()
     assert "Run at full scale" not in text
     assert (
-        "- Run at reduced scale: the paper's setup was planned, but 2 of the 3 seeds used "
-        "stopped training at their time limit (the runner decides by its clock and never reads "
-        "a value to do so)."
+        "- Run at reduced scale: the paper's setup was planned, but 2 of the 3 seeds used ran "
+        "into or close to the time limit per seed, or shortened the training to fit it (decided "
+        "by the runner's clock and the share of the schedule the script reports, never by a "
+        "result)."
     ) in lines
 
 
@@ -119,8 +120,9 @@ def test_a_reduced_run_names_the_seeds_cut_too() -> None:
     )  # fmt: skip
     assert "- Run at reduced scale: 5 epochs." in text.splitlines()
     assert (
-        "- 1 of the 2 seeds used stopped training at its time limit (the runner decides by its "
-        "clock and never reads a value to do so)."
+        "- 1 of the 2 seeds used ran into or close to the time limit per seed, or shortened "
+        "the training to fit it (decided by the runner's clock and the share of the schedule "
+        "the script reports, never by a result)."
     ) in text.splitlines()
 
 

@@ -90,7 +90,10 @@ def _not_started_problem(data: dict[str, Any], manifest: ExecManifest) -> str | 
         return "results.json lists more seeds not started than the time rule allows"
     if seeds != manifest.seeds[-len(seeds) :]:
         return "results.json seeds not started are not the tail of the manifest's seeds"
-    if data["exit_reason"] not in ("completed", "experiment_error"):
+    endings = {"completed", "experiment_error"}
+    if manifest.seed_seconds is not None and data.get("seeds_cut"):
+        endings.add("budget_timeout")  # a seed killed at its own limit, then the rule (A-65)
+    if data["exit_reason"] not in endings:
         return "results.json lists seeds not started in a job that did not end"
     # At the stop, elapsed + 1.25 * longest + 10 > limit, and the longest seed is part of
     # the elapsed time: a shorter job cannot have been stopped by the rule.

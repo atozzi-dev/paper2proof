@@ -65,9 +65,12 @@ MANIFEST_KEYS = {
 TIME_KEYS = {"min_seeds", "target_seconds"}  # optional, both or neither (A-46)
 DEADLINE_KEY = "seed_seconds"  # optional, only with TIME_KEYS (A-65)
 # A-65: the script's deadline is this long before the seed's limit (time to evaluate and write
-# metrics.json); a seed that ran until CUT_TOLERANCE_S before its deadline was cut by the clock.
+# metrics.json). A script that sizes its training to the deadline ends before it: a seed that
+# used CUT_FRACTION of that time, or reports under SCHEDULE_KEY that it ran less than its whole
+# schedule, counts as cut. Both can only lower the scale its claims are judged at.
 DEADLINE_MARGIN_S = 60.0
-CUT_TOLERANCE_S = 5.0
+CUT_FRACTION = 0.75
+SCHEDULE_KEY = "p2p/schedule_fraction"
 # The next seed may run a little longer than the longest so far; the margin covers starting
 # the process, reading its metrics and writing results.json.
 SEED_TIME_FACTOR = 1.25
@@ -592,6 +595,15 @@ def _metric(metrics: dict[str, Any] | None, key: str) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _shortened(metrics: dict[str, Any] | None) -> bool:
+    """Whether the script reports that it ran less than its whole schedule (A-65). An unusable
+    report counts as shortened: it can only lower the scale."""
+    if metrics is None or SCHEDULE_KEY not in metrics:
+        return False
+    share = _metric(metrics, SCHEDULE_KEY)
+    return share is None or share < 1 - 1e-6
+
+
 def _child_env(
     work: Path, overlay: Path, repo: Path, workspace: Path, data: Path
 ) -> dict[str, str]:
@@ -629,7 +641,6 @@ def run(
     log_cap_chars: int = LOG_CAP_CHARS,
     seed_override_s: float | None = None,
     deadline_margin_s: float = DEADLINE_MARGIN_S,
-    cut_tolerance_s: float = CUT_TOLERANCE_S,
 ) -> int:
     """`only_seeds` (a replay, `--seeds`): exactly those seeds, a prefix of the manifest's,
     without the time rule."""
@@ -775,7 +786,8 @@ def run(
                 ):
                     not_started[:0] = to_run[index:]  # before a replay's tail (none here)
                     break
-                if remaining <= 0:
+                # with a seed deadline, no seed starts without the time to train and evaluate
+                if remaining <= 0 or (seed_limit is not None and remaining < deadline_margin_s):
                     status = EXIT_BUDGET
                     break
                 _clear(seed_dir)  # only this seed's own output counts
@@ -783,14 +795,12 @@ def run(
                     sys.executable, str(script), "--seed", str(seed), "--out", str(seed_dir),
                     *manifest["args"],
                 ]  # fmt: skip
-                limit, seed_env, deadline_at, tolerance = remaining, env, 0, 0.0
+                limit, seed_env, offset = remaining, env, 0.0
                 if seed_limit is not None and seed_limit < remaining:
                     limit = seed_limit
                 if seed_limit is not None:  # the script stops by this Unix time (A-65)
                     offset = max(limit - deadline_margin_s, limit / 2)
-                    deadline_at = int(time.time() + offset)  # never later than the offset
-                    tolerance = min(cut_tolerance_s, offset / 10)
-                    seed_env = {**env, "P2P_SEED_DEADLINE": str(deadline_at)}
+                    seed_env = {**env, "P2P_SEED_DEADLINE": str(int(time.time() + offset))}
                 seed_started = time.monotonic()
                 code, timed_out = run_seed(
                     argv, env=seed_env, cwd=run_dir, budget_s=limit, kill_grace_s=kill_grace_s,
@@ -798,12 +808,14 @@ def run(
                 )  # fmt: skip
                 took = time.monotonic() - seed_started
                 longest = max(longest, took)
-                # only the clock decides (A-65): killed at its own limit, or ran into its deadline
-                if seed_limit is not None and (timed_out or time.time() >= deadline_at - tolerance):
-                    cut.append(seed)
                 # a seed killed at its own limit leaves the rest of the budget to the next one
                 own_limit = timed_out and limit < remaining
                 metrics = _read_metrics(seed_dir / "metrics.json") if code == 0 else None
+                # monotonic, unlike the script's deadline: a clock step cuts no seed (A-65)
+                if seed_limit is not None and (
+                    timed_out or took >= CUT_FRACTION * offset or _shortened(metrics)
+                ):
+                    cut.append(seed)
                 measured = False
                 for claim in claims:
                     ref = claim["claim_ref"]

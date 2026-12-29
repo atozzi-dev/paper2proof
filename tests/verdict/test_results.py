@@ -302,6 +302,18 @@ def test_seeds_cut_outside_the_run_are_a_contract_error(seeds_cut: list[int]) ->
     assert analyze_results(_cut(manifest, seeds_cut), manifest).exit_reason == "contract_error"
 
 
+@pytest.mark.parametrize(("seeds_cut", "accepted"), [([1], True), ([], False)])
+def test_a_timed_out_job_can_leave_seeds_out_only_if_a_seed_was_cut(
+    seeds_cut: list[int], accepted: bool
+) -> None:
+    """A seed killed at its own limit makes the job a timeout, yet the time rule still ends it."""
+    raw, manifest = _timed(3, exit_reason="budget_timeout", seeds_cut=seeds_cut)
+    manifest = manifest.model_copy(update={"seed_seconds": 440})
+    analysis = analyze_results(raw, manifest)
+    assert (analysis.exit_reason == "budget_timeout") is accepted
+    assert bool(analysis.claims) is accepted
+
+
 def test_an_analysis_from_before_the_deadline_still_loads() -> None:
     old = no_results(_manifest(), "budget_timeout").model_dump(mode="json")
     old.pop("seeds_cut")

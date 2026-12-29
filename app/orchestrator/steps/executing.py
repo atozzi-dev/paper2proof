@@ -78,6 +78,8 @@ log = logging.getLogger(__name__)
 EXEC_MARGIN_S = 300  # watchdog = budget_seconds + margin (execution-contracts §8)
 MIN_BUDGET_S = 60  # schemas/manifest.schema.json
 MIN_SEED_SECONDS = 60  # schemas/manifest.schema.json seed_seconds (A-65)
+SETUP_ALLOWANCE_S = 60  # the runner's setup (extraction, inventory) spends the same budget
+SEED_KILL_S = 40  # a killed seed's grace (30 s) and log joins (2 x 5 s), in the runner
 MAX_BUDGET_S = 3600  # the schema's bound: an hour on the GPU; on CPU, cpu_minutes (A-47)
 MAX_ATTEMPTS = 2  # the first job and one on-demand retry after a preemption
 FALLBACK_ATTEMPT = MAX_ATTEMPTS + 1  # the CPU plan's job after a GPU fallback (A-47)
@@ -399,8 +401,9 @@ class ExecutingStep:
         archives = await self._archives(ctx, plan)
         min_seeds = min(MIN_SEEDS, len(plan.seeds))
         # A-65: in Sandboxes (CPU) each of the minimum seeds gets an equal share of the budget,
-        # so one heavy seed cannot spend it all; on GPUs the budget is planned per run
-        share = budget // min_seeds
+        # so one heavy seed cannot spend it all, even if every one is killed at its limit; on
+        # GPUs the budget is planned per run
+        share = (budget - SETUP_ALLOWANCE_S) // min_seeds - SEED_KILL_S
         seed_seconds = share if not where.gpu and share >= MIN_SEED_SECONDS else None
         manifest = ExecManifest(
             schema_="p2p.manifest/v2",

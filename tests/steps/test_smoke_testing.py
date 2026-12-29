@@ -1813,6 +1813,23 @@ async def test_a_broadcasting_loss_is_shown_and_stops_finish_once(
     assert result.next is StepName.EXECUTING  # the same finish then passes
 
 
+async def test_a_script_that_reads_the_deadline_must_report_its_share_of_the_schedule(
+    store: Store, tmp_path: Path
+) -> None:
+    """A-65: a script that shortens its training ends before the deadline, so the runner's
+    clock may miss it, and a negative result at "full" scale would accuse the paper."""
+    ctx, artifacts = await _setup(store, tmp_path)
+    metrics = {"top1_accuracy": 0.9, "baseline/top1_accuracy": 0.89}
+    silent = PASS.model_copy(update={"metrics": metrics})
+    reported = PASS.model_copy(update={"metrics": {**metrics, "p2p/schedule_fraction": 1.0}})
+    smoke = FakeSmokeExecutor([silent, reported])
+    step, models = _step("finish_deadline_share", artifacts, smoke, FakeRunStorage())
+    result = await step.run(ctx)
+    assert result.next is StepName.EXECUTING
+    errors = [r for r in _tool_results(models) if r.startswith("ERROR:")]
+    assert len(errors) == 1 and "p2p/schedule_fraction" in errors[0]
+
+
 @pytest.mark.parametrize("call", ["Path(", "join("])
 def test_a_hostile_line_is_scanned_quickly(call: str) -> None:
     """Security review of A-50: an unbounded scan was quadratic (16 s on a 100 KB line)."""
