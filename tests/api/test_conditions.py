@@ -287,3 +287,39 @@ async def test_the_conditions_say_why_a_gpu_run_ran_on_its_cpu_plan(
     assert conditions["gpu_fallback"] == message
     assert conditions["deviations"] == ["Smaller model than the paper."]
     assert conditions["hardware"]["platform"] == "sandbox"
+
+
+async def test_a_repository_left_out_as_too_large_shows_code_written_from_the_paper(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    """The CatBoost report of 2026-10-30 said "Adapted from the authors' repository" next to
+    the notice that the repository was too large and the experiment was written without it
+    (A-59): a plan that meant to use the repository, but never got it, ran from the paper."""
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU)
+    plan = _plan()
+    plan["plan"]["mode"] = "REPO_FIRST"
+    artifacts.put_json(f"runs/{run_id}/plan.json", plan)
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["code"] == "REPO_FIRST"  # no check stored: the repository was used
+    artifacts.put_json(
+        f"runs/{run_id}/repo_check.json",
+        {"url": "https://github.com/catboost/catboost", "size_kib": 1738752, "skip": True},
+    )
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["code"] == "FROM_SCRATCH"
+
+
+async def test_a_repo_first_plan_with_no_repository_found_shows_code_written_from_the_paper(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    """The mode is the Planner's word: when discovery found no repository, nothing was fetched
+    and the experiment was written from the paper, whatever the plan says (A-59 review)."""
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU)
+    plan = _plan()
+    plan["plan"]["mode"] = "REPO_FIRST"
+    artifacts.put_json(f"runs/{run_id}/plan.json", plan)
+    artifacts.put_json(f"runs/{run_id}/discovery.json", {"repo": None, "datasets": []})
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["code"] == "FROM_SCRATCH"
