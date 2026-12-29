@@ -39,6 +39,7 @@ from app.ingestion.title import display_title
 from app.models.prompt_files import PROMPTS_DIR, load_prompt
 from app.orchestrator.budget import SpendKind
 from app.orchestrator.context import RunContext
+from app.orchestrator.shards import shard_leaf
 from app.storage.artifacts import ArtifactStore
 from app.verdict.results import MAX_RESULTS_BYTES, Analysis
 
@@ -188,23 +189,40 @@ def pack(files: Mapping[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
+def _replay(file: str, image: str, manifest: ExecManifest, seeds: list[int] | None) -> str:
+    """The script's line that runs one job: its manifest, its image, the seeds it ran."""
+    flags = ""
+    if seeds is not None and manifest.min_seeds is not None:
+        if not seeds or seeds != manifest.seeds[: len(seeds)]:
+            raise ValueError("the replay seeds must be a prefix of the manifest's seeds")
+        flags = " --seeds " + ",".join(str(int(s)) for s in seeds)
+    return f"run_job {file} {image}{flags} || status=$?"
+
+
 def render_reproduce(
-    manifest: ExecManifest, runner_image: str, *, run_id: str, seeds: list[int] | None = None
+    manifest: ExecManifest,
+    runner_image: str,
+    *,
+    run_id: str,
+    seeds: list[int] | None = None,
+    shards: Sequence[tuple[int, ExecManifest, list[int] | None]] = (),
 ) -> bytes:
-    """reproduce.sh for one exec manifest. Every value is validated against its pattern: the
+    """reproduce.sh for one exec attempt. Every value is validated against its pattern: the
     script is generated code that people run. `seeds`: the ones the judged job ran, so a
     replay on a slower machine runs the same ones, not fewer by the time rule (A-46). Passed
-    only to a runner that knows the flag: one whose manifest has the time rule."""
+    only to a runner that knows the flag: one whose manifest has the time rule. `shards`: the
+    attempt's parallel jobs (A-67) as (k, manifest, seeds it ran), replayed one by one."""
     if not re.fullmatch(DIGEST_REF, runner_image):
         raise ValueError("the runner image must be a digest reference")
     if not re.fullmatch(RUN_ID_PATTERN, run_id):
         raise ValueError("invalid run id")
-    runner_args = ""
-    if seeds is not None and manifest.min_seeds is not None:
-        if not seeds or seeds != manifest.seeds[: len(seeds)]:
-            raise ValueError("the replay seeds must be a prefix of the manifest's seeds")
-        runner_args = " --seeds " + ",".join(str(int(s)) for s in seeds)
-    image = f"{runner_image.rsplit('@', 1)[0]}@{manifest.image_digest}"
+    repository = runner_image.rsplit("@", 1)[0]
+    image = f"{repository}@{manifest.image_digest}"
+    attempt = int(manifest.attempt)
+    jobs = [
+        _replay(f"exec_manifest_{attempt}_{int(k)}.json", f"{repository}@{m.image_digest}", m, ran)
+        for k, m, ran in shards
+    ] or [_replay(f"exec_manifest_{attempt}.json", '"$RUNNER_IMAGE"', manifest, seeds)]
     archives = manifest.archives
     sums = [f"{archives.overlay}  overlay.tar.zst"]
     if archives.repo is not None:
@@ -216,10 +234,10 @@ def render_reproduce(
     sums.append(f"{manifest.workspace_sha256}  workspace.tar")
     values = {
         "run_id": run_id,
-        "attempt": str(int(manifest.attempt)),
+        "attempt": str(attempt),
         "runner_image": image,
         "checksums": "\n".join(sums),
-        "runner_args": runner_args,
+        "jobs": "\n".join(jobs),
     }
     template = TEMPLATE.read_text(encoding="utf-8")
     names = set(_PLACEHOLDER.findall(template))
@@ -342,6 +360,12 @@ class Bundler:
             },
         )
 
+    async def _shards(self, prefix: str, attempt: int) -> list[dict[str, Any]]:
+        """How each of the attempt's parallel jobs ended (A-67); none for a single job."""
+        execution = await self._artifact(f"{prefix}/execution_{attempt}.json")
+        shards = execution.get("shards") if isinstance(execution, dict) else None
+        return shards if isinstance(shards, list) else []
+
     async def _attempts(self, ctx: RunContext, out: _Collector, prefix: str) -> None:
         for n in range(1, MAX_ATTEMPTS + 1):
             manifest = await self._artifact(f"{prefix}/exec_manifest_{n}.json")
@@ -357,15 +381,25 @@ class Bundler:
             else:
                 out.add_json(f"results/{n}/execution.json", execution)
             await self._copy(out, f"{prefix}/analysis_{n}.json", f"results/{n}/analysis.json")
-            for leaf, cap, is_json in (
-                ("results.json", MAX_JSON_BYTES, True),
-                ("stdout.log", MAX_LOG_BYTES, False),
-                ("stderr.log", MAX_LOG_BYTES, False),
-                ("env.json", MAX_JSON_BYTES, True),
-            ):
-                await self._bucket(
-                    ctx, out, f"results/{n}/{leaf}", f"results/{n}/{leaf}", cap, json=is_json
-                )
+            shards = await self._shards(prefix, n)
+            if not shards:
+                await self._job_files(ctx, out, shard_leaf(n, None))
+                continue
+            await self._copy(out, f"{prefix}/merged_results_{n}.json", f"results/{n}/results.json")
+            for k, shard in enumerate(shards, start=1):
+                out.add_json(f"code/exec_manifest_{n}_{k}.json", shard["manifest"])
+                if shard["job_state"] is not None:  # it had a job
+                    await self._job_files(ctx, out, shard_leaf(n, k))
+
+    async def _job_files(self, ctx: RunContext, out: _Collector, where: str) -> None:
+        """What one job wrote, at the same path in the bundle as in the run bucket."""
+        for leaf, cap, is_json in (
+            ("results.json", MAX_JSON_BYTES, True),
+            ("stdout.log", MAX_LOG_BYTES, False),
+            ("stderr.log", MAX_LOG_BYTES, False),
+            ("env.json", MAX_JSON_BYTES, True),
+        ):
+            await self._bucket(ctx, out, f"{where}/{leaf}", f"{where}/{leaf}", cap, json=is_json)
 
     async def _runner(self, prefix: str, attempt: int) -> str:
         """The image the judged job ran: runner-cpu when it ran in a Sandbox and the deploy
@@ -392,12 +426,23 @@ class Bundler:
         except ValidationError:
             return None
 
+    async def _parallel_jobs(
+        self, prefix: str, attempt: int
+    ) -> list[tuple[int, ExecManifest, list[int] | None]]:
+        """The judged attempt's parallel jobs that ran, with the seeds each one ran (A-67)."""
+        jobs = []
+        for k, shard in enumerate(await self._shards(prefix, attempt), start=1):
+            if shard["job_state"] is not None:
+                manifest = ExecManifest.model_validate(shard["manifest"])
+                jobs.append((k, manifest, await self._seeds_ran(prefix, attempt, manifest)))
+        return jobs
+
     async def _seeds_ran(
         self, prefix: str, attempt: int, manifest: ExecManifest
     ) -> list[int] | None:
         """The seeds the judged job ran: the manifest's minus the tail the time rule left out
         (checked at ANALYZING). None when the analysis cannot be read: the replay then applies
-        the time rule itself."""
+        the time rule itself. The attempt's list also names other parallel jobs' seeds (A-67)."""
         raw = await self._artifact(f"{prefix}/analysis_{attempt}.json")
         try:
             analysis = Analysis.model_validate(
@@ -405,7 +450,7 @@ class Bundler:
             )
         except ValidationError:
             return None
-        skipped = analysis.seeds_not_started
+        skipped = [s for s in analysis.seeds_not_started if s in manifest.seeds]
         ran = manifest.seeds[: len(manifest.seeds) - len(skipped)]
         return ran if ran and ran + skipped == manifest.seeds else None
 
@@ -503,9 +548,10 @@ class Bundler:
         else:
             out.omit("code/workspace.tar", Reason.MISSING)
         if judged is not None:
-            seeds = await self._seeds_ran(prefix, attempt, judged)
+            jobs = await self._parallel_jobs(prefix, attempt)
+            seeds = None if jobs else await self._seeds_ran(prefix, attempt, judged)
             script = await asyncio.to_thread(
-                render_reproduce, judged, runner, run_id=run_id, seeds=seeds
+                render_reproduce, judged, runner, run_id=run_id, seeds=seeds, shards=jobs
             )
             out.files.append(BundleFile("reproduce.sh", script, Origin.CONTROL_PLANE))
         out.add_json(

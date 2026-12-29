@@ -1049,18 +1049,39 @@ def test_the_control_plane_checks_the_same_time_rule() -> None:
 
 
 def test_the_bundles_replay_flag_is_one_the_runner_accepts() -> None:
-    """Round trip: reproduce.sh's --seeds, with the largest seed a plan can hold."""
+    """Round trip: reproduce.sh's --seeds, with the largest seed a plan can hold, for one job
+    and for each parallel job (A-67), whose manifests the runner also takes."""
     from app.bundle.build import render_reproduce
     from app.domain.contracts import ExecManifest
+    from app.orchestrator.shards import shard_manifests
 
     seeds = [2**31 - 1, *range(9)]
     manifest = ExecManifest.model_validate(
         {**_fixture("manifest_valid.json"), "seeds": seeds, "min_seeds": 3, "target_seconds": 600}
     )
     runner = "cr.example/p2p-runner@sha256:" + "0" * 64
-    script = render_reproduce(manifest, runner, run_id=manifest.run_id, seeds=seeds[:7]).decode()
-    line = next(x for x in script.splitlines() if x.startswith('  "$RUNNER_IMAGE" --seeds '))
-    assert entrypoint.parse_seeds(line.split()[-1]) == seeds[:7]
+
+    def replayed(script: bytes) -> list[list[int]]:
+        jobs = [x for x in script.decode().splitlines() if x.startswith("run_job ")]
+        return [
+            entrypoint.parse_seeds(x.split(" --seeds ")[1].removesuffix(" || status=$?"))
+            for x in jobs
+        ]
+
+    one = render_reproduce(manifest, runner, run_id=manifest.run_id, seeds=seeds[:7])
+    assert replayed(one) == [seeds[:7]]
+    parts = shard_manifests(manifest, 3)
+    for part in parts:
+        entrypoint.validate(
+            json.loads(part.model_dump_json(by_alias=True))
+        )  # as EXECUTING sends it
+    several = render_reproduce(
+        manifest,
+        runner,
+        run_id=manifest.run_id,
+        shards=[(k, part, part.seeds) for k, part in enumerate(parts, start=1)],
+    )
+    assert replayed(several) == [part.seeds for part in parts]
 
 
 def test_the_runner_takes_the_largest_budget_the_control_plane_sends() -> None:

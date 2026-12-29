@@ -2,7 +2,8 @@
 # Re-runs attempt {{attempt}} of Paper2Proof run {{run_id}} on this machine, with the same
 # runner image (by digest), workspace and exec manifest as the experiment job that was judged.
 # A judged job that stopped adding seeds at its time target is replayed with exactly the seeds
-# it ran (the runner flag below), however fast or slow this machine is.
+# it ran (the runner flag below), however fast or slow this machine is. An attempt that ran
+# its seeds on several machines at once is replayed here one job after another.
 #
 #   ./reproduce.sh <staging dir>
 #
@@ -48,17 +49,27 @@ echo "checking archive digests in $STAGING"
 SHA256SUMS
 )
 
+# <manifest in code/> <image> [runner flags]
+run_job() {
+  local manifest="$HERE/code/$1" image="$2"
+  shift 2
+  echo "running $image with $(basename "$manifest") (no network, ${gpus[*]:-CPU only})"
+  docker run --rm "${gpus[@]}" --network none \
+    --cap-drop ALL --security-opt no-new-privileges --pids-limit 4096 \
+    --volume "$manifest:/etc/p2p/manifest.json:ro" \
+    --volume "$STAGING:/mnt/run/staging:ro" \
+    --volume "$STAGING/results:/mnt/run/results" \
+    --tmpfs /mnt/cache \
+    "$image" "$@"
+}
+
 mkdir -p "$STAGING/results"
 chmod 0777 "$STAGING/results"  # the container has no CAP_DAC_OVERRIDE
 gpus=()
 if command -v nvidia-smi > /dev/null 2>&1; then gpus=(--gpus all); fi
-echo "running $RUNNER_IMAGE (no network, ${gpus[*]:-CPU only})"
-docker run --rm "${gpus[@]}" --network none \
-  --cap-drop ALL --security-opt no-new-privileges --pids-limit 4096 \
-  --volume "$MANIFEST:/etc/p2p/manifest.json:ro" \
-  --volume "$STAGING:/mnt/run/staging:ro" \
-  --volume "$STAGING/results:/mnt/run/results" \
-  --tmpfs /mnt/cache \
-  "$RUNNER_IMAGE"{{runner_args}}
+echo "runner: $RUNNER_IMAGE"
+status=0
+{{jobs}}
 
-echo "results: $STAGING/results/$ATTEMPT/results.json (compare with verdict.json)"
+echo "results: under $STAGING/results/$ATTEMPT (compare with verdict.json)"
+exit "$status"

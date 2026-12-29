@@ -14,6 +14,7 @@ from app.bundle.sign import FakeSigner, SigningError
 from app.bundle.store import bundle_key
 from app.bundle.verify import read_archive, verify_files
 from app.domain.contracts import ExecManifest
+from app.orchestrator.shards import shard_manifests
 from app.settings import Settings
 from tests.bundle.conftest import (
     KNOWN_SECRET,
@@ -276,7 +277,7 @@ def test_a_replay_runs_the_seeds_that_ran() -> None:
     """A-46: on a slower machine the time rule would run fewer seeds than the judged job."""
     manifest = ExecManifest.model_validate({**exec_manifest("e" * 64), **TIMED})
     script = render_reproduce(manifest, RUNNER, run_id=RUN, seeds=list(range(7))).decode()
-    assert '  "$RUNNER_IMAGE" --seeds 0,1,2,3,4,5,6\n' in script
+    assert '\nrun_job exec_manifest_1.json "$RUNNER_IMAGE" --seeds 0,1,2,3,4,5,6 || ' in script
     assert "{{" not in script
 
 
@@ -285,7 +286,8 @@ def test_a_manifest_from_before_the_time_rule_replays_without_the_flag() -> None
     manifest = ExecManifest.model_validate(exec_manifest("e" * 64))
     for seeds in (None, [0, 1, 2]):
         script = render_reproduce(manifest, RUNNER, run_id=RUN, seeds=seeds).decode()
-        assert "--seeds" not in script and '  "$RUNNER_IMAGE"\n' in script
+        assert "--seeds" not in script
+        assert '\nrun_job exec_manifest_1.json "$RUNNER_IMAGE" || ' in script
 
 
 @pytest.mark.parametrize("seeds", [[], [1], [0, 0], [0, 2], list(range(11))])
@@ -489,3 +491,89 @@ async def test_the_bundle_carries_the_paper_s_title_cleaned(run: Run) -> None:
     shown = json.loads(files["paper/metadata.json"])["title"]
     assert shown == display_title(paper["title"], None)
     assert "\u202e" not in shown and "textbf" not in shown
+
+
+# --- seeds in parallel (A-67) -------------------------------------------------------------------
+
+
+def _split(run: Run, *, without: int | None = None) -> list[dict[str, Any]]:
+    """The judged attempt as three parallel jobs; job `without` found no room."""
+    prefix = f"runs/{RUN}"
+    raw = {**run.artifacts.get_json(f"{prefix}/exec_manifest_1.json"), **TIMED}
+    run.artifacts.put_json(f"{prefix}/exec_manifest_1.json", raw)
+    shards = []
+    for k, part in enumerate(shard_manifests(ExecManifest.model_validate(raw), 3), start=1):
+        ran = k != without
+        key = f"results/1/shard-{k}"
+        shards.append(
+            {
+                "manifest": part.model_dump(mode="json", by_alias=True),
+                "results_key": f"{key}/results.json" if ran else None,
+                "exit_reason": None if ran else "capacity",
+                "job_state": "SUCCEEDED" if ran else None,
+            }
+        )
+        if ran:
+            run.put(f"{key}/results.json", b'{"exit_reason": "completed"}')
+            run.put(f"{key}/stdout.log", f"job {k}\n".encode())
+            run.put(f"{key}/stderr.log", b"")
+            run.put(f"{key}/env.json", b'{"gpu": "cpu"}')
+    execution = run.artifacts.get_json(f"{prefix}/execution_1.json")
+    execution.update(manifest=raw, results_key=None, shards=shards)
+    run.artifacts.put_json(f"{prefix}/execution_1.json", execution)
+    run.artifacts.put_json(f"{prefix}/merged_results_1.json", {"exit_reason": "completed"})
+    analysis = run.artifacts.get_json(f"{prefix}/analysis_1.json")
+    analysis["analysis"]["seeds_not_started"] = [8, 9]
+    run.artifacts.put_json(f"{prefix}/analysis_1.json", analysis)
+    return shards
+
+
+async def test_the_bundle_keeps_every_parallel_job(run: Run) -> None:
+    shards = _split(run)
+    files = await _built(run)
+    for k, shard in enumerate(shards, start=1):
+        assert json.loads(files[f"code/exec_manifest_1_{k}.json"]) == shard["manifest"]
+        assert files[f"results/1/shard-{k}/stdout.log"] == f"job {k}\n".encode()
+        assert f"results/1/shard-{k}/results.json" in files
+    listed = _manifest(files)
+    # the joined results are the control plane's, never read back from the run bucket
+    assert listed["files"]["results/1/results.json"]["origin"] == "control_plane"
+    assert listed["omitted"] == []
+    assert "results/1/stdout.log" not in files
+
+
+async def test_parallel_jobs_are_replayed_one_by_one_with_their_own_manifests(run: Run) -> None:
+    _split(run)
+    script = (await _built(run))["reproduce.sh"].decode()
+    image = RUNNER.split("@")[0] + "@sha256:" + "0" * 64
+    jobs = [line for line in script.splitlines() if line.startswith("run_job ")]
+    assert jobs == [
+        f"run_job exec_manifest_1_1.json {image} --seeds 0,3,6 || status=$?",
+        f"run_job exec_manifest_1_2.json {image} --seeds 1,4,7 || status=$?",
+        f"run_job exec_manifest_1_3.json {image} --seeds 2,5 || status=$?",
+    ]
+
+
+async def test_a_job_that_never_ran_is_not_replayed(run: Run) -> None:
+    _split(run, without=2)
+    files = await _built(run)
+    script = files["reproduce.sh"].decode()
+    assert "exec_manifest_1_2.json" not in script and "exec_manifest_1_3.json" in script
+    assert "code/exec_manifest_1_2.json" in files
+    assert not any("shard-2" in o["path"] for o in _manifest(files)["omitted"])
+
+
+def test_the_replay_script_is_valid_bash() -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not installed")
+    manifest = ExecManifest.model_validate({**exec_manifest("e" * 64), **TIMED})
+    jobs = [(1, m, None) for m in shard_manifests(manifest, 3)]
+    for script in (
+        render_reproduce(manifest, RUNNER, run_id=RUN),
+        render_reproduce(manifest, RUNNER, run_id=RUN, shards=jobs),
+    ):
+        done = subprocess.run(  # noqa: S603 (syntax check only, script from our template)
+            [bash, "-n"], input=script, capture_output=True, check=False
+        )
+        assert done.returncode == 0, done.stderr.decode()
