@@ -34,6 +34,12 @@ def has_smoke_folder(path: Path, image: str) -> bool:
     return _listed(path, "smoke_folder", image)
 
 
+def has_seed_deadline(path: Path, image: str) -> bool:
+    """Whether this runner-cpu image's digest is listed as built from A-65 or later: it accepts
+    the manifest's seed_seconds (config/runner_images.yaml)."""
+    return _listed(path, "seed_deadline", image)
+
+
 class ExecutionConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
