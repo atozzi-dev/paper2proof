@@ -308,3 +308,18 @@ async def test_a_repository_left_out_as_too_large_shows_code_written_from_the_pa
     )
     body = (await client.get(f"/api/runs/{run_id}")).json()
     assert body["conditions"]["code"] == "FROM_SCRATCH"
+
+
+async def test_a_repo_first_plan_with_no_repository_found_shows_code_written_from_the_paper(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    """The mode is the Planner's word: when discovery found no repository, nothing was fetched
+    and the experiment was written from the paper, whatever the plan says (A-59 review)."""
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU)
+    plan = _plan()
+    plan["plan"]["mode"] = "REPO_FIRST"
+    artifacts.put_json(f"runs/{run_id}/plan.json", plan)
+    artifacts.put_json(f"runs/{run_id}/discovery.json", {"repo": None, "datasets": []})
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["code"] == "FROM_SCRATCH"

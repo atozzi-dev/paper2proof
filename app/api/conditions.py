@@ -200,10 +200,14 @@ async def _plan(artifacts: ArtifactStore, key: str | None, *, fell_back: bool) -
 async def _code(artifacts: ArtifactStore, run_id: str, mode: PlanMode) -> PlanMode:
     """Where the code came from (A-59): a plan that meant to adapt the authors' repository but
     left it out as too large (PROVISIONING's repo_check.json) had its experiment written from
-    the paper."""
+    the paper. So did one whose discovery found no repository: the mode is the Planner's word,
+    and nothing was fetched."""
     if mode is PlanMode.REPO_FIRST:
         check = await _read(artifacts, f"runs/{run_id}/repo_check.json")
         if check is not None and check.get("skip") is True:
+            return PlanMode.FROM_SCRATCH
+        discovery = await _read(artifacts, f"runs/{run_id}/discovery.json")
+        if discovery is not None and discovery.get("repo") is None:
             return PlanMode.FROM_SCRATCH
     return mode
 
