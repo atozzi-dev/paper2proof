@@ -124,6 +124,9 @@ class ExecManifest(_Strict):
     # runner image never sees an unknown key.
     min_seeds: int | None = Field(default=None, ge=1, le=20)
     target_seconds: int | None = Field(default=None, ge=60, le=1800)
+    # A-65, only with min_seeds: each seed runs at most this long and the script is told a
+    # deadline before it; a seed the clock cut is listed in results.json `seeds_cut`.
+    seed_seconds: int | None = Field(default=None, ge=60, le=3600, strict=True)
     paths: ManifestPaths
     claims: list[ClaimSpec] = Field(min_length=1, max_length=MAX_CLAIMS_PER_JOB)
     scale: ScaleSpec
@@ -164,12 +167,14 @@ class ExecManifest(_Strict):
             raise ValueError("min_seeds and target_seconds go together")
         if self.min_seeds is not None and self.min_seeds > len(self.seeds):
             raise ValueError("min_seeds must not exceed the seeds")
+        if self.seed_seconds is not None and self.min_seeds is None:
+            raise ValueError("seed_seconds needs min_seeds")
         return self
 
     @model_serializer(mode="wrap")
     def _omit_no_target(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        for key in ("min_seeds", "target_seconds"):
+        for key in ("min_seeds", "target_seconds", "seed_seconds"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -221,15 +226,17 @@ class Results(_Strict):
     exit_reason: Literal["completed", "experiment_error", "budget_timeout", "contract_error"]
     # The manifest's tail the time target left out (A-46): never run, so never failed.
     seeds_not_started: list[int] = Field(default_factory=list, max_length=20)
+    # Seeds the clock cut at their deadline (A-65): their claims are judged at reduced scale.
+    seeds_cut: list[int] = Field(default_factory=list, max_length=20)
 
     @model_validator(mode="after")
     def _one_result_per_claim(self) -> Self:
         _unique_refs([c.claim_ref for c in self.claims])
         return self
 
-    @field_validator("seeds_not_started")
+    @field_validator("seeds_not_started", "seeds_cut")
     @classmethod
-    def _unique_not_started(cls, seeds: list[int]) -> list[int]:
+    def _unique_seed_list(cls, seeds: list[int]) -> list[int]:
         if len(set(seeds)) != len(seeds) or any(s < 0 for s in seeds):
-            raise ValueError("seeds_not_started must be unique non-negative integers")
+            raise ValueError("seed lists must hold unique non-negative integers")
         return seeds

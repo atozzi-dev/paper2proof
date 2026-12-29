@@ -211,6 +211,16 @@
       "maxItems": 20,
       "uniqueItems": true,
       "description": "the manifest's tail of seeds the time target left out (A-46): never run"
+    },
+    "seeds_cut": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "maxItems": 20,
+      "uniqueItems": true,
+      "description": "seeds the clock stopped at their deadline (A-65): judged at reduced scale"
     }
   }
 }

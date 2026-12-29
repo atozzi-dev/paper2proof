@@ -798,6 +798,16 @@ def test_the_stdlib_validator_accepts_a_time_target() -> None:
     entrypoint.validate({**_fixture("manifest_valid.json"), **TARGET})
 
 
+def test_the_stdlib_validator_accepts_a_seed_deadline() -> None:
+    entrypoint.validate({**_fixture("manifest_valid.json"), **TARGET, "seed_seconds": 500})
+
+
+@pytest.mark.parametrize("seconds", [59, 3601, 500.0, True])
+def test_an_invalid_seed_deadline_is_a_contract_error(tmp_path: Path, seconds: Any) -> None:
+    manifest, _ = _setup(tmp_path, min_seeds=3, target_seconds=600, seed_seconds=seconds)
+    assert _run(manifest, tmp_path) == 30
+
+
 @pytest.mark.parametrize(
     "extra",
     [

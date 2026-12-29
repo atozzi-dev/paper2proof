@@ -149,6 +149,19 @@ MANIFEST_MUTATIONS: list[tuple[str, Any]] = [
     ("min seeds not an integer", lambda d: d.update(min_seeds=2.5, target_seconds=600)),
     ("target under a minute", lambda d: d.update(min_seeds=1, target_seconds=59)),
     ("target over 30 min", lambda d: d.update(min_seeds=1, target_seconds=1801)),
+    ("a seed deadline without min seeds", lambda d: d.update(seed_seconds=500)),
+    (
+        "a seed deadline under a minute",
+        lambda d: d.update(min_seeds=3, target_seconds=600, seed_seconds=59),
+    ),
+    (
+        "a seed deadline over an hour",
+        lambda d: d.update(min_seeds=3, target_seconds=600, seed_seconds=3601),
+    ),
+    (
+        "a seed deadline not an integer",
+        lambda d: d.update(min_seeds=3, target_seconds=600, seed_seconds=500.5),
+    ),
 ]
 
 
@@ -248,6 +261,45 @@ def test_results_list_the_seeds_not_started() -> None:
     data["seeds_not_started"] = [3, 4]
     assert _schema_ok(_schema("results.schema.json"), data)
     assert Results.model_validate(data).seeds_not_started == [3, 4]
+
+
+# --- seed deadline (A-65) ----------------------------------------------------------------
+
+
+def test_a_manifest_with_a_seed_deadline_is_valid() -> None:
+    data = copy.deepcopy(_fixture("manifest_valid.json"))
+    data.update(min_seeds=3, target_seconds=600, seed_seconds=500)
+    assert _schema_ok(_schema("manifest.schema.json"), data)
+    manifest = ExecManifest.model_validate(data)
+    assert manifest.seed_seconds == 500
+    injected = json.loads(manifest.model_dump_json(by_alias=True))
+    assert injected["seed_seconds"] == 500
+    assert _schema_ok(_schema("manifest.schema.json"), injected)
+
+
+def test_a_manifest_without_a_seed_deadline_dumps_no_key() -> None:
+    """An older runner image refuses an unknown key: a manifest without the deadline never
+    gains it."""
+    data = copy.deepcopy(_fixture("manifest_valid.json"))
+    data.update(min_seeds=3, target_seconds=600)
+    manifest = ExecManifest.model_validate(data)
+    assert manifest.seed_seconds is None
+    for dumped in (
+        manifest.model_dump(mode="json", by_alias=True),
+        json.loads(manifest.model_dump_json(by_alias=True)),
+    ):
+        assert "seed_seconds" not in dumped
+
+
+def test_results_list_the_seeds_cut_by_their_deadline() -> None:
+    data = copy.deepcopy(_fixture("results_valid.json"))
+    assert Results.model_validate(data).seeds_cut == []  # results from before A-65
+    data["seeds_cut"] = [0, 2]
+    assert _schema_ok(_schema("results.schema.json"), data)
+    assert Results.model_validate(data).seeds_cut == [0, 2]
+    data["seeds_cut"] = [0, 0]
+    assert not _schema_ok(_schema("results.schema.json"), data)
+    assert not _model_ok(Results, data)
 
 
 # --- events.schema.json ------------------------------------------------------------------

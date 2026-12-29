@@ -63,6 +63,7 @@ MANIFEST_KEYS = {
     "paths", "claims", "scale", "archives", "workspace_sha256",
 }  # fmt: skip
 TIME_KEYS = {"min_seeds", "target_seconds"}  # optional, both or neither (A-46)
+DEADLINE_KEY = "seed_seconds"  # optional, only with TIME_KEYS (A-65)
 # The next seed may run a little longer than the longest so far; the margin covers starting
 # the process, reading its metrics and writing results.json.
 SEED_TIME_FACTOR = 1.25
@@ -137,7 +138,8 @@ def _validate(manifest: Any) -> dict[str, Any]:
             raise ContractError(f"invalid manifest: {what}")
 
     need(
-        isinstance(manifest, dict) and MANIFEST_KEYS <= set(manifest) <= MANIFEST_KEYS | TIME_KEYS,
+        isinstance(manifest, dict)
+        and MANIFEST_KEYS <= set(manifest) <= MANIFEST_KEYS | TIME_KEYS | {DEADLINE_KEY},
         "keys",
     )
     m: dict[str, Any] = manifest
@@ -176,6 +178,9 @@ def _validate(manifest: Any) -> dict[str, Any]:
             type(m["target_seconds"]) is int and 60 <= m["target_seconds"] <= 1800,
             "target_seconds",
         )
+    if DEADLINE_KEY in m:
+        need(bool(timed), "seed_seconds needs min_seeds")
+        need(type(m[DEADLINE_KEY]) is int and 60 <= m[DEADLINE_KEY] <= 3600, "seed_seconds")
     paths = m["paths"]
     need(isinstance(paths, dict) and set(paths) == PATH_KEYS, "paths")
     need(all(isinstance(paths[k], str) for k in PATH_KEYS - {"repo"}), "paths")
