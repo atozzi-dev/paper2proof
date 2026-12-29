@@ -408,6 +408,43 @@ async def test_files_the_namespace_has_are_not_uploaded_again(
     assert api.uploads == uploads + 1  # only the new manifest (its iteration differs)
 
 
+def _shard_spec(k: int) -> JobSpec:
+    manifest = _exec_manifest()
+    manifest["paths"]["results"] = f"/mnt/run/results/1/shard-{k}"
+    manifest["seeds"] = [k]
+    body = json.dumps(manifest).encode()
+    return _spec().model_copy(
+        update={
+            "name": f"p2p-exec-{SLUG}-1-{k}",
+            "inject_files": {"/etc/p2p/manifest.json": body},
+        }
+    )
+
+
+async def test_parallel_jobs_send_each_shared_input_once(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    """A-67: three jobs of one attempt start together; an overlay can be gigabytes."""
+    api.upload_delay_s = 0.02
+    backend = _backend(tmp_path, local, storage)
+    handles = await asyncio.gather(*(backend.submit(_shard_spec(k)) for k in (1, 2, 3)))
+    assert len({h.nebius_id for h in handles}) == 3 and len(api.spawns) == 3
+    assert api.uploads == 4 + 3  # overlay, repo, data and workspace once; three manifests
+
+
+async def test_a_parallel_job_is_known_and_leaves_its_results_in_its_own_directory(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    backend = _backend(tmp_path, local, storage)
+    handle = await backend.submit(_shard_spec(2))
+    assert await backend.knows(handle.name)
+    assert [h for h, _, _ in await backend.list_jobs(f"p2p-exec-{SLUG}-")] == [handle]
+    api.finish(handle.nebius_id, outputs={"results.json": b"{}"})
+    assert await backend.status(handle) is JobState.SUCCEEDED
+    assert storage.objects[(RUN, "results/1/shard-2/results.json")] == b"{}"
+    assert (RUN, "results/1/results.json") not in storage.objects
+
+
 async def test_submit_is_get_by_name_first(
     tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
 ) -> None:

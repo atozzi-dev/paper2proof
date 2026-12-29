@@ -331,8 +331,9 @@ With 1, everything below is as in §5-7: one job, the same names and files.
   step re-attaches each job by its name. The attempt's manifest lists every seed and is what
   the verdict's conditions show; no job receives it.
 - **Endings.** The attempt ends when every job has ended. A job without results (it died, or
-  the namespace had no room for it) leaves its seeds without values; the others still count. An
-  error that stops one job's supervision stops the others before the run fails.
+  the namespace had no room for it) leaves its seeds without values; the others still count. A
+  job past its watchdog, or out of disk, fails the run, as a single job does. An error that
+  stops one job's supervision stops the others before the run fails.
 - **Merge (ANALYZING).** Each `results.json` is checked against its own slice's manifest with
   the rules of §7.1, unchanged; one broken contract fails the run, as for a single job. The
   measurements are then joined by seed. `exit_reason` is the worst of the jobs' (contract,

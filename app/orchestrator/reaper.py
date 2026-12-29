@@ -19,6 +19,7 @@ from app.execution.backend import JobBackend, JobHandle, JobKind, JobState
 from app.execution.job_smoke import SMOKE_PLATFORM, SMOKE_PRESET
 from app.execution.naming import bucket_name
 from app.execution.nebius_backend import platform_timeout
+from app.execution.sandbox_jobs import SANDBOX_PLATFORM
 from app.models.pricing import CloudPrices
 from app.observability import metrics
 from app.orchestrator.budget import Budget, SpendKind
@@ -44,7 +45,8 @@ BUCKET_MAX_AGE = timedelta(hours=24)
 GATEWAY_IDLE_MINUTES = 30
 GATEWAY_STEPS = frozenset({StepName.PROVISIONING, StepName.SMOKE_TESTING, StepName.EXECUTING})
 METRIC = "p2p_reaper_actions_total"
-_OUR_JOB = re.compile(r"^p2p-(prov|fetch|exec|smoke)-([0-9a-z]{26})-[0-9]{1,4}$")
+# `-<k>`: one of an exec attempt's parallel jobs (A-67)
+_OUR_JOB = re.compile(r"^p2p-(prov|fetch|exec|smoke)-([0-9a-z]{26})-[0-9]{1,4}(?:-[1-9])?$")
 _RUN_BUCKET = re.compile(r"^p2p-run-([0-9a-z]{26})$")
 
 
@@ -238,7 +240,9 @@ class Reaper:
             (record.run_id, day, SpendKind.CLOUD_USD.value, cost)
         ]
         if gpu:
-            ledger.append((record.run_id, day, SpendKind.GPU_MINUTES.value, elapsed_s / 60))
+            cpu = record.platform == SANDBOX_PLATFORM
+            minutes = SpendKind.CPU_INSTANCE_MINUTES if cpu else SpendKind.GPU_MINUTES
+            ledger.append((record.run_id, day, minutes.value, elapsed_s / 60))
         settled = await self._store.settle_job(
             record.name,
             state.value,

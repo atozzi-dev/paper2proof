@@ -192,11 +192,13 @@ class _State:
         }
 
 
-def coder_system_prompt(max_runs: int, target: ExecTarget) -> str:
+def coder_system_prompt(max_runs: int, target: ExecTarget, cpu_parallel: int = 1) -> str:
     """The Coder's system prompt, told where the full run executes (A-47): on one GPU it puts
-    its tensors on `cuda` when there is one; the smoke run stays on CPU either way."""
+    its tensors on `cuda` when there is one; the smoke run stays on CPU either way. On CPU,
+    whether the seeds share one budget or run on machines of their own (A-67)."""
+    on_cpu = "coder_hardware_cpu_parallel" if cpu_parallel > 1 else "coder_hardware_cpu"
     hardware = load_prompt(
-        "coder_hardware_gpu" if target is ExecTarget.GPU else "coder_hardware_cpu"
+        "coder_hardware_gpu" if target is ExecTarget.GPU else on_cpu
     ).body.strip()
     return load_prompt("coder_system").render(
         max_runs=str(max_runs), untrusted_notice=UNTRUSTED_NOTICE, hardware=hardware
@@ -360,8 +362,9 @@ class SmokeTestingStep:
         excerpt: str = "",
         target: ExecTarget = ExecTarget.CPU,
         fallback: bool = False,
+        cpu_parallel: int = 1,
     ) -> list[Message]:
-        system = coder_system_prompt(runs, target)
+        system = coder_system_prompt(runs, target, cpu_parallel)
         listed = [
             {**claim.model_dump(mode="json"), "planned_type": kind.value} for claim, kind in claims
         ]
@@ -495,6 +498,7 @@ class SmokeTestingStep:
             excerpt,
             active.target,
             fallback,
+            cpu_parallel=ctx.limits.per_run.cpu_parallel,
         )
         given = "\n".join(  # what the paper gives the experiment, for extra_generator_options
             [excerpt, *(f"{c.text}\n{c.dataset}\n{c.setting}" for c, _ in claims)]

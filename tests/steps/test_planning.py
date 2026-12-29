@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypeVar
@@ -106,6 +107,7 @@ async def _plan(
     dataset: str = "CIFAR-10",
     popular: frozenset[str] = frozenset({"b"}),
     runs: int = 1,
+    cpu_parallel: int = 1,
 ) -> tuple[Plan, StepName | RunStatus, list[object]]:
     artifacts = LocalArtifactStore(tmp_path)
     discovery = Discovery(repo=repo)
@@ -122,6 +124,8 @@ async def _plan(
             (StepName.DISCOVERING, DISCOVERY),
         ],
     )
+    per_run = ctx.limits.per_run.model_copy(update={"cpu_parallel": cpu_parallel})
+    ctx = replace(ctx, limits=ctx.limits.model_copy(update={"per_run": per_run}))
     claims = [_claim("c1", ClaimType.RELATIVE, dataset), _claim("c2", ClaimType.ABSOLUTE, dataset)]
     await store.save_claims(RUN, claims, selected={"c1", "c2"})
     step = PlanningStep(
@@ -159,6 +163,31 @@ async def test_in_sandboxes_the_planner_plans_for_a_cpu(store: Store, tmp_path: 
     prompt = _prompt(models)
     assert cpu_hardware(LIMITS.cpu_minutes) in prompt and "L40S" not in prompt
     assert f'"experiment_minutes": {json.dumps(LIMITS.cpu_minutes)}' in prompt
+
+
+def test_the_planner_is_told_about_seeds_in_parallel() -> None:
+    """A-67: with three Sandboxes it may plan three times the minutes, one share per seed."""
+    text = cpu_hardware(30, parallel=3)
+    assert "at most 90 minutes in all" in text
+    assert "the first 3 seeds run at the same time, each on its own such microVM" in text
+    assert "no seed over 30 minutes" in text
+    assert "at the same time" not in cpu_hardware(30)
+
+
+async def test_with_seeds_in_parallel_the_plan_may_use_every_sandbox(
+    store: Store, tmp_path: Path
+) -> None:
+    models = FakeModelClient(LLM_FIXTURES, case="two_seeds")
+    await _plan(store, tmp_path, "two_seeds", models=models, targets=CPU_ONLY, cpu_parallel=3)
+    prompt = _prompt(models)
+    assert cpu_hardware(30, parallel=3) in prompt
+    assert '"experiment_minutes": 90' in prompt
+
+
+def test_the_gpu_threshold_grows_with_the_parallel_sandboxes() -> None:
+    three = LIMITS.model_copy(update={"cpu_parallel": 3})
+    assert not needs_gpu(_base_plan(gpu_minutes_est=45), three)
+    assert needs_gpu(_base_plan(gpu_minutes_est=45.1), three)
 
 
 async def test_the_plan_lists_up_to_max_seeds_seeds(store: Store, tmp_path: Path) -> None:

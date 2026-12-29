@@ -82,7 +82,7 @@ def needs_gpu(plan: Plan, limits: PerRunLimits) -> bool:
     minutes (its estimate is a guess: a margin before the CPU's limit)."""
     return (
         plan.scale is Scale.REDUCED
-        or plan.gpu_minutes_est > limits.gpu_when_cpu_estimate_over * limits.cpu_minutes
+        or plan.gpu_minutes_est > limits.gpu_when_cpu_estimate_over * limits.cpu_total_minutes
     )
 
 
@@ -116,12 +116,20 @@ def planning_targets(execution: ExecutionConfig) -> PlanTargets:
 
 
 # the hybrid deploy without GPU capacity (docs/specs/hybrid-deploy.md)
-def cpu_hardware(minutes: float) -> str:
-    """What a CPU target runs on, as the Planner reads it (the hybrid deploy's Sandboxes)."""
+def cpu_hardware(minutes: float, parallel: int = 1) -> str:
+    """What a CPU target runs on, as the Planner reads it (the hybrid deploy's Sandboxes):
+    `minutes` for each of the `parallel` microVMs the seeds are split over (A-67)."""
+    seeds = (
+        f" (the first {parallel} seeds run at the same time, each on its own such microVM: "
+        f"no seed over {minutes:g} minutes)"
+        if parallel > 1
+        else ""
+    )
     return (
         "a CPU only (no GPU): one Token Factory Sandboxes microVM with 4 vCPUs and 4 GB of RAM, "
         "offline while the experiment runs (provisioning fetches packages, the repository and "
-        f"data before), the experiment at most {minutes:g} minutes in all; scale down only "
+        f"data before), the experiment at most {minutes * parallel:g} minutes in all{seeds}; "
+        "scale down only "
         "GPU-sized training that this CPU and memory cannot finish in that time"
     )
 
@@ -335,9 +343,8 @@ class PlanningStep:
             )
             artifact = await self._priced(ctx, plan, ExecTarget.GPU, targets.gpu)
         else:
-            plan = await self._plan_for(
-                ctx, inputs, cpu_hardware(limits.cpu_minutes), limits.cpu_minutes
-            )
+            hardware = cpu_hardware(limits.cpu_minutes, limits.cpu_parallel)
+            plan = await self._plan_for(ctx, inputs, hardware, limits.cpu_total_minutes)
             artifact = await self._priced(ctx, plan, ExecTarget.CPU, targets.cpu)
             if targets.gpu is not None and needs_gpu(plan, limits):
                 artifact = await self._with_gpu(ctx, inputs, artifact, targets.gpu)

@@ -146,6 +146,7 @@ async def run_job(
     clock: Callable[[], datetime] = utcnow,
     sleep: Callable[[float], Awaitable[None]],
     gpu: bool = False,
+    minutes_kind: SpendKind = SpendKind.GPU_MINUTES,
     started: datetime | None = None,
     on_poll: Callable[[], Awaitable[None]] | None = None,
     queue_cap_s: float = QUEUE_CAP_S,
@@ -154,8 +155,9 @@ async def run_job(
     """Submit (get-by-name first, so a resumed step finds its job) and wait for the job.
     `started` anchors a new job's watchdog when the caller already put a deadline derived from
     it into the job (a recorded job keeps its first submission time, or the time it left the
-    queue once recorded). `on_poll` runs while the job is still running, before each wait
-    (display only: it must not raise)."""
+    queue once recorded). With `gpu` the job's minutes are reserved and paid too, as
+    `minutes_kind` (a Sandboxes exec job's count as CPU instance minutes, A-67). `on_poll`
+    runs while the job is still running, before each wait (display only: it must not raise)."""
     watchdog = timedelta(seconds=spec.watchdog_s)
     queue_cap = timedelta(seconds=queue_cap_s)
     fixed = started is not None
@@ -194,7 +196,7 @@ async def run_job(
     if gpu:
         try:
             minutes = await ctx.budget.check_and_reserve(
-                ctx.run_id, SpendKind.GPU_MINUTES, gpu_reserve_s / 60
+                ctx.run_id, minutes_kind, gpu_reserve_s / 60
             )
         except BaseException as err:
             await ctx.budget.commit(cost, 0)
