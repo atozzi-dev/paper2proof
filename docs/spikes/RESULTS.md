@@ -18,6 +18,7 @@
 | S12 | PASS | pytorch 2.5.1 CUDA image: create → start 3 min 38 s (under 240 s); CUDA available |
 | S13 | pending | — |
 | S14 | **PASS** (2026-10-29, on the imported runner-cpu) | Sandboxes can run an exec job: files API, root-owned read-only mounts, `setpriv` to uid 10001, 8 MiB of stdout, cancel, env echoed. Instances are **4 vCPU, ~3.8 GiB RAM** (`SANDBOX_PRESET = 4vcpu-4gb`). Phase 5 (the job command on the imported runner-cpu) runs after the import |
+| S15 | PASS (2026-11-20) | A sandbox's `/tmp` took 48 GiB (the spike's cap) with no error: the root is a virtiofs reporting ~46 TiB free, so no input-size check against a disk size (A-51's C) is needed; `resources.cost` follows CPU time (about 0.01 per CPU-second) but is **not** what is billed: the bill is a small fraction of it |
 
 ## S1 — Token Factory account and credits can be activated from Italy
 
@@ -296,3 +297,31 @@
   - The Sandboxes importer fails on the image referenced by digest: `HTTP 404 NAME_UNKNOWN ... Entity Folder not found for registry`. It imports the same image by tag (about 1-2 minutes). Before recording, `docker buildx imagetools inspect <registry>/p2p-runner-cpu:cf50c98` showed `Digest: sha256:4f4c1deb...`, so the UUID is the digest's image (invariant 8). `scripts/sandbox_import.py --pull-tag` does this.
   - Registry credentials for the import: a CONTAINER_REGISTRY static key (7 days) of `sa-registry-pull`, in a group with `viewer` on the p2p-sandbox registry only. That is enough to pull (`docker manifest inspect` works with it).
 - **Decision:** the gate passes: `P2P_EXEC_BACKEND=sandboxes` may run. The mapping is in `config/sandbox_images.yaml`.
+
+## S15 — How much disk does a Sandboxes instance give a job?
+
+- **Question:** the 2026-10-30 eval lost InterpretML to "No space left on device" in a sandbox (A-51). How much can a job write, and does A-51's follow-up C (compare the inputs' size with the disk before starting) need a number?
+- **Command:** `uv run python spikes/s15_sandbox_disk.py`, then `--cap-gib 0 --sleep 90` and `--cap-gib 0 --burn 5` (Windows, 2026-11-20, image `de30e883-94c8-380f-b9d7-b39c2c64a361`, the last one in `config/sandbox_images.yaml`).
+- **Output (key facts):**
+  ```
+  status SUCCESS in 128.2 s
+  df -PkT: rootfs virtiofs 50000000000 KiB, 48782395272 KiB available, mounted on /
+           /dev devtmpfs 2014808 KiB, /dev/shm tmpfs 2017372 KiB
+  /tmp, /work, /mnt/run, /root: all on / (48782395272 KiB available)
+  dd 64 MiB blocks into /tmp, conv=fsync: exit 0, 51539607552 bytes (48 GiB, the --cap-gib) in 85 s, 610 MB/s
+  resources.cost 0.10733749
+  VERDICT: PASS
+  ```
+- **Facts:**
+  - Every path a job writes sits on a shared virtiofs root that reports about 46 TiB free; 48 GiB went in without an error. The only small filesystems are `/dev/shm` (about 1.9 GiB, tmpfs, so counted against the ~3.8 GiB of RAM) and `/dev`.
+  - The run printed `exit_code None` because the spike read `result.exit_code`; the exit code lives in `result.state.exit_code` (where `SandboxesJobBackend` reads it). The spike is fixed; the measurement does not depend on it.
+  - The per-operation `cost` was **0.107 USD** for about 93 s of instance time, 10.7 s of CPU (`resources.elapsed_time`, which is CPU time) and 48 GiB written. Two control runs on the same day separate the causes:
+
+    | Run | Wall time | CPU time | Written | `cost` (USD) |
+    |---|---|---|---|---|
+    | `--cap-gib 48` (fill /tmp) | 93 s | 10.7 s | 48 GiB | 0.1073 |
+    | `--cap-gib 0 --sleep 90` (idle) | 90 s | 0.03 s | 0 | 0.0003 |
+    | `--cap-gib 0 --burn 5` (one busy CPU) | 5 s | 5.03 s | 0 | 0.0503 |
+
+    The cost follows CPU time, at about **0.01 USD per CPU-second** (about 36 USD per CPU-hour). Wall time and bytes written cost next to nothing. `config/pricing.yaml` prices a sandbox like cpu-d3 (`vcpu: 0.015` per hour, about 0.078 USD per hour for the instance), so a CPU-bound 30-minute exec on 4 vCPU would be estimated at about 0.04 USD and reported at about 72 USD. Checked against the billing pages on 2026-11-20: it is **not** what is billed. Every Sandboxes operation of the project since 2026-10-01 reports 125.90 USD in `cost` (22.89 on 2026-10-29, 102.86 on 2026-10-30), while the whole Token Factory bill, model tokens included, was 3.2 and 7.2 USD on those days and 13.04 USD for October (VAT included). The operations' own `duration` sums to 2124 s and 4857 s on those days: at the `config/pricing.yaml` sandbox price that is 0.05 and 0.11 USD.
+- **Decision:** A-51's C (an input-size check before starting) is dropped: there is no small disk to compare with. The October ENOSPC was not `/tmp` running out. It may have been `/dev/shm` or the platform's own staging; A-51 classifies it either way. `resources.cost` is not a price: never read it into the ledger. The October cost breakdown (Token Factory, 10.69 USD net) has only model-token lines and **no Sandboxes line**: Sandboxes was not billed during the beta. The `config/pricing.yaml` sandbox price (priced like cpu-d3) stays as a conservative estimate, so the budget check errs on the safe side; reconcile it if Sandboxes starts to be billed (A-53, closed 2026-11-20).
