@@ -256,3 +256,65 @@ def test_an_analysis_from_before_the_time_rule_still_loads() -> None:
     old = no_results(_manifest(), "budget_timeout").model_dump(mode="json")
     old.pop("seeds_not_started")
     assert Analysis.model_validate(old).seeds_not_started == []
+
+
+# --- seeds cut by their deadline (A-65) ----------------------------------------------------
+
+
+def _deadline(full: bool = True) -> ExecManifest:
+    raw = json.loads((FIXTURES / "manifest_valid.json").read_text(encoding="utf-8"))
+    scale = {"full": True} if full else raw["scale"]
+    return ExecManifest.model_validate(
+        {**raw, "scale": scale, "min_seeds": 3, "target_seconds": 600, "seed_seconds": 500}
+    )
+
+
+def _cut(manifest: ExecManifest, seeds_cut: list[int]) -> bytes:
+    data = _results(scale=manifest.scale.model_dump(exclude_none=True), seeds_cut=seeds_cut)
+    data["seeds_not_started"] = []
+    return _raw(data)
+
+
+def test_a_cut_seed_makes_the_claim_reduced() -> None:
+    manifest = _deadline()
+    analysis = analyze_results(_cut(manifest, [1]), manifest)
+    assert analysis.seeds_cut == [1]
+    assert {c.measurements.scale for c in analysis.claims.values()} == {Scale.REDUCED}
+
+
+def test_cut_seeds_no_claim_used_keep_it_full() -> None:
+    manifest = _deadline()  # seed 2 failed in the fixture: no claim uses it
+    analysis = analyze_results(_cut(manifest, [2]), manifest)
+    assert {c.measurements.scale for c in analysis.claims.values()} == {Scale.FULL}
+    assert analyze_results(_cut(manifest, []), manifest).claims["c1"].measurements.scale is (
+        Scale.FULL
+    )
+
+
+def test_seeds_cut_without_a_seed_deadline_is_a_contract_error() -> None:
+    data = _results(seeds_cut=[0])
+    assert analyze_results(_raw(data), _manifest()).exit_reason == "contract_error"
+
+
+@pytest.mark.parametrize("seeds_cut", [[7], [2, 9]])
+def test_seeds_cut_outside_the_run_are_a_contract_error(seeds_cut: list[int]) -> None:
+    manifest = _deadline()
+    assert analyze_results(_cut(manifest, seeds_cut), manifest).exit_reason == "contract_error"
+
+
+@pytest.mark.parametrize(("seeds_cut", "accepted"), [([1], True), ([], False)])
+def test_a_timed_out_job_can_leave_seeds_out_only_if_a_seed_was_cut(
+    seeds_cut: list[int], accepted: bool
+) -> None:
+    """A seed killed at its own limit makes the job a timeout, yet the time rule still ends it."""
+    raw, manifest = _timed(3, exit_reason="budget_timeout", seeds_cut=seeds_cut)
+    manifest = manifest.model_copy(update={"seed_seconds": 440})
+    analysis = analyze_results(raw, manifest)
+    assert (analysis.exit_reason == "budget_timeout") is accepted
+    assert bool(analysis.claims) is accepted
+
+
+def test_an_analysis_from_before_the_deadline_still_loads() -> None:
+    old = no_results(_manifest(), "budget_timeout").model_dump(mode="json")
+    old.pop("seeds_cut")
+    assert Analysis.model_validate(old).seeds_cut == []

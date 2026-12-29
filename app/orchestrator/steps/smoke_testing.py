@@ -972,6 +972,12 @@ class SmokeTestingStep:
             raise ToolError("finish args must match the last passing smoke run's args")
         metrics = last.get("metrics") or {}
         _check_measures(claims, args, metrics, state.difference_warned, state.swap_hints)
+        if SCHEDULE_KEY not in metrics:  # without it the runner counts every seed as reduced
+            raise ToolError(
+                f"metrics.json lacks `{SCHEDULE_KEY}`: the share of the full run's schedule that "
+                "was trained (1.0 for all of it, less when the deadline or a time cap shortened "
+                "it; the smallest over the models). Write it, then run_smoke again"
+            )
         records = await self._setup_records(ctx, ws, state, setup, args)
         try:
             options = await ctx.run_cpu(extra_generator_options, ws.files, paper_text, timeout_s=10)
@@ -1379,6 +1385,7 @@ def _data_layout(plan: Plan) -> list[str]:
 
 
 MAX_COMPARED = 1000  # metrics.json keys; real experiments write tens
+SCHEDULE_KEY = "p2p/schedule_fraction"  # images/runner/entrypoint.py reads it (A-65)
 _DIFFERENCE_WORDS = {"diff", "difference", "delta", "improvement", "vs"}  # "gap" is a metric
 
 
@@ -1525,6 +1532,10 @@ def _check_measures(
         if measure.baseline_key == measure.key:  # the delta would be 0 by construction
             raise ToolError(f"{measure.claim_id}: baseline_key must differ from key")
         keys = [measure.key] + ([measure.baseline_key] if measure.baseline_key else [])
+        if SCHEDULE_KEY in keys:
+            raise ToolError(
+                f"{measure.claim_id}: `{SCHEDULE_KEY}` is reserved, never a claim's value"
+            )
         missing = [k for k in keys if k not in metrics]
         if missing:
             raise ToolError(f"metrics.json lacks {', '.join(missing)} ({measure.claim_id})")

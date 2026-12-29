@@ -97,6 +97,43 @@ def test_seeds_not_started_are_not_failed_seeds(not_started: list[int], line: st
     assert "planned seeds" not in text
 
 
+def test_seeds_cut_by_their_deadline_lower_a_full_run_to_reduced_scale() -> None:
+    """A-65: the paper's setup was planned, but the clock stopped training on some seeds."""
+    text = limitations(
+        scale=ScaleSpec(full=True), planned_seeds=[0, 1, 2], used_seeds=[0, 1, 2],
+        gpu="cpu", exit_reason="completed", deviations=[], cut=[1, 2],
+    )  # fmt: skip
+    lines = text.splitlines()
+    assert "Run at full scale" not in text
+    assert (
+        "- Run at reduced scale: the paper's setup was planned, but 2 of the 3 seeds used ran "
+        "into or close to the time limit per seed, or shortened the training to fit it (decided "
+        "by the runner's clock and the share of the schedule the script reports, never by a "
+        "result)."
+    ) in lines
+
+
+def test_a_reduced_run_names_the_seeds_cut_too() -> None:
+    text = limitations(
+        scale=ScaleSpec(full=False, epochs=5), planned_seeds=[0, 1, 2], used_seeds=[0, 1],
+        gpu="cpu", exit_reason="completed", deviations=[], cut=[0, 2],
+    )  # fmt: skip
+    assert "- Run at reduced scale: 5 epochs." in text.splitlines()
+    assert (
+        "- 1 of the 2 seeds used ran into or close to the time limit per seed, or shortened "
+        "the training to fit it (decided by the runner's clock and the share of the schedule "
+        "the script reports, never by a result)."
+    ) in text.splitlines()
+
+
+def test_without_cut_seeds_the_scale_line_is_unchanged() -> None:
+    text = limitations(
+        scale=ScaleSpec(full=True), planned_seeds=[0, 1, 2], used_seeds=[0, 1, 2],
+        gpu="cpu", exit_reason="completed", deviations=[], cut=[],
+    )  # fmt: skip
+    assert "time limit" not in text and "Run at full scale" in text
+
+
 @pytest.mark.parametrize(
     ("kind", "text", "bad"),
     [

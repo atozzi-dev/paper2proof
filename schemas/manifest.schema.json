@@ -79,6 +79,12 @@
       "minimum": 60,
       "maximum": 1800
     },
+    "seed_seconds": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 3600,
+      "description": "with min_seeds (A-65): each seed runs at most this long; the script gets P2P_SEED_DEADLINE before it, and a seed the clock cut is listed in results.json seeds_cut"
+    },
     "paths": {
       "type": "object",
       "additionalProperties": false,
@@ -291,6 +297,9 @@
       "target_seconds"
     ],
     "target_seconds": [
+      "min_seeds"
+    ],
+    "seed_seconds": [
       "min_seeds"
     ]
   }

@@ -412,6 +412,11 @@ unless `P2P_RUNNER_CPU_IMAGE` is also listed under `smoke_folder` in `config/run
 Let the runs in SMOKE_TESTING finish before the switch: a resumed run whose script reads
 `data/smoke` is refused by the new checks.
 
+Since A-65 every CPU exec manifest carries `seed_seconds` (each seed's share of the budget),
+which a runner-cpu from before A-65 refuses (exit 30). `P2P_ENV=prod` refuses to start unless
+`P2P_RUNNER_CPU_IMAGE` is also listed under `seed_deadline` in `config/runner_images.yaml`. A
+run still in EXECUTING keeps the manifest it was given, without the key.
+
 Do these steps in order. Each one that changes the cloud or spends money is the human's.
 
 1. Rebuild `p2p-runner-cpu` from the commit to deploy, plus `p2p-runner` if
@@ -424,7 +429,8 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
 4. On the branch to deploy, commit the new `config/sandbox_images.yaml` entry and the new
    digests in `config/runner_images.yaml`. Never list a digest built before A-47 (an A-46
    runner takes the time target but refuses a GPU budget over 1800 s), and list a runner-cpu
-   digest under `smoke_folder` only when it was built from A-50 or later.
+   digest under `smoke_folder` only when it was built from A-50 or later, and under
+   `seed_deadline` only when it was built from A-65 or later.
 5. In `/etc/p2p/p2p.env`, update `P2P_RUNNER_CPU_IMAGE` (and `P2P_RUNNER_IMAGE`). Deploy the
    code in the same restart (host step 4).
 6. Run one canary paper end to end.
@@ -435,6 +441,8 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
   refused). Let in-flight runs finish before you roll back. Finished A-46 runs then show no
   conditions panel, so a NOT_REPRODUCED would lose the conditions shown next to it (invariant
   10): roll back that far only in an emergency, and roll forward as soon as you can.
+- A run that has a CPU manifest with `seed_seconds` (A-65) but no job yet ends in a contract error
+  under a runner-cpu from before A-65: let in-flight runs finish before you roll back that far.
 - Keep old runner digests in the registry: old Proof Bundles' `reproduce.sh` pulls them.
 
 **Expect slower first runs.** The runner digest is part of the provision `cache_salt`, so every

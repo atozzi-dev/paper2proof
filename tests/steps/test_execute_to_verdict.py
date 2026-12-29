@@ -619,3 +619,21 @@ async def test_the_setup_the_run_used_decides_the_scale_of_its_verdict(
     raw = _results([0.95, 0.96, 0.95], [0.90, 0.91, 0.90], **({"scale": FULL} if full else {}))
     verdict, _ = await _verdict(store, tmp_path, raw, full=full, unit="fraction", setup=[record])
     assert verdict is not None and verdict.kind is kind
+
+
+async def test_a_full_run_whose_seed_was_cut_is_judged_at_reduced_scale(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A-65: the runner's clock cut seed 1, so a negative result never accuses the paper (it
+    would be NOT_REPRODUCED at full scale, see the test above)."""
+    full_manifest = _manifest(full=True)
+    deadline = {"min_seeds": 3, "target_seconds": 600, "seed_seconds": 500}
+    monkeypatch.setitem(globals(), "_manifest", lambda *a, **k: {**full_manifest, **deadline})
+    raw = _results(
+        [0.90, 0.91, 0.90], [0.92, 0.93, 0.92], scale=FULL, seeds_not_started=[], seeds_cut=[1]
+    )
+    verdict, events = await _verdict(store, tmp_path, raw, full=True)
+    assert verdict is not None and verdict.kind is VerdictKind.INCONCLUSIVE
+    assert verdict.reason is ReasonCode.REDUCED_SCALE_CONTRADICTS
+    ready = next(p for p in events if isinstance(p, VerdictReadyPayload))
+    assert "1 of the 3 seeds used ran into or close to the time limit" in ready.explanation_md

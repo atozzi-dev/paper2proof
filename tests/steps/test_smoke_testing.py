@@ -44,12 +44,13 @@ FAIL = SmokeResult(
     duration_s=1.0,
     metrics=None,
 )
+WHOLE = {"p2p/schedule_fraction": 1.0}  # every experiment reports it (A-65)
 PASS = SmokeResult(
     exit_code=0,
     stdout="done",
     stderr="",
     duration_s=2.0,
-    metrics={"top1_accuracy": 0.9, "baseline/top1_accuracy": 0.89},
+    metrics={"top1_accuracy": 0.9, "baseline/top1_accuracy": 0.89, "p2p/schedule_fraction": 1.0},
 )
 
 
@@ -458,7 +459,7 @@ async def test_the_declared_metric_unit_must_fit_the_smoke_values(
     """94.0 is not a fraction: finish without a unit, then as "fraction", is refused."""
     ctx, artifacts = await _setup(store, tmp_path)
     in_percent = PASS.model_copy(
-        update={"metrics": {"top1_accuracy": 94.0, "baseline/top1_accuracy": 93.0}}
+        update={"metrics": {"top1_accuracy": 94.0, "baseline/top1_accuracy": 93.0, **WHOLE}}
     )
     step, models = _step(
         "unit_mismatch", artifacts, FakeSmokeExecutor([in_percent]), FakeRunStorage()
@@ -484,6 +485,7 @@ async def test_a_relative_claim_key_holding_a_difference_is_refused(
             "metrics": {
                 "top1_accuracy": 0.72,
                 "baseline/top1_accuracy": 0.68,
+                **WHOLE,
                 "method/vs_baseline/top1_accuracy_diff": 0.04,
                 "renamed": 0.04,
             }
@@ -513,7 +515,7 @@ async def test_a_value_only_looking_like_a_difference_is_a_hint_not_a_rule(
     store: Store, tmp_path: Path, metrics: dict[str, float], refusals: int
 ) -> None:
     ctx, artifacts = await _setup(store, tmp_path)
-    smoke = FakeSmokeExecutor([PASS.model_copy(update={"metrics": metrics})])
+    smoke = FakeSmokeExecutor([PASS.model_copy(update={"metrics": {**metrics, **WHOLE}})])
     step, models = _step("finish_repeated", artifacts, smoke, FakeRunStorage())
     result = await step.run(ctx)
     assert result.next is StepName.EXECUTING
@@ -531,7 +533,7 @@ async def test_a_method_and_baseline_swap_is_caught_before_the_verdict(
     """Super VL declared the baseline as `key` and the method as `baseline_key` (production,
     2026-10-30): a planted claim was accepted and a true one rejected."""
     ctx, artifacts = await _setup(store, tmp_path)
-    smoke = FakeSmokeExecutor([PASS.model_copy(update={"metrics": SWAPPED_METRICS})])
+    smoke = FakeSmokeExecutor([PASS.model_copy(update={"metrics": {**SWAPPED_METRICS, **WHOLE}})])
     step, models = _step("finish_swapped", artifacts, smoke, FakeRunStorage())
     result = await step.run(ctx)
     assert result.next is StepName.EXECUTING and result.output_ref is not None
@@ -553,7 +555,7 @@ async def test_a_method_and_baseline_swap_is_caught_before_the_verdict(
 async def test_a_swap_hint_is_given_once(store: Store, tmp_path: Path) -> None:
     """Names can mislead: the same finish sent again is accepted."""
     ctx, artifacts = await _setup(store, tmp_path)
-    smoke = FakeSmokeExecutor([PASS.model_copy(update={"metrics": SWAPPED_METRICS})])
+    smoke = FakeSmokeExecutor([PASS.model_copy(update={"metrics": {**SWAPPED_METRICS, **WHOLE}})])
     step, models = _step("finish_swapped_twice", artifacts, smoke, FakeRunStorage())
     result = await step.run(ctx)
     assert result.next is StepName.EXECUTING
@@ -1794,7 +1796,7 @@ BROADCAST = SmokeResult(
         "due to broadcasting. Please ensure they have the same size."
     ),
     duration_s=2.0,
-    metrics={"top1_accuracy": 0.0, "baseline/top1_accuracy": 0.0},
+    metrics={"top1_accuracy": 0.0, "baseline/top1_accuracy": 0.0, "p2p/schedule_fraction": 1.0},
 )
 
 
@@ -1811,6 +1813,44 @@ async def test_a_broadcasting_loss_is_shown_and_stops_finish_once(
     assert results[2].startswith("ERROR: warning: a loss got a target")
     assert "call finish again unchanged" in results[2]
     assert result.next is StepName.EXECUTING  # the same finish then passes
+
+
+async def test_the_experiment_must_report_its_share_of_the_schedule(
+    store: Store, tmp_path: Path
+) -> None:
+    """A-65: a script that shortens its training ends before the deadline, so the runner's
+    clock may miss it, and a negative result at "full" scale would accuse the paper. Without
+    the share the runner counts every seed as reduced: better told now, in the smoke test."""
+    ctx, artifacts = await _setup(store, tmp_path)
+    metrics = {"top1_accuracy": 0.9, "baseline/top1_accuracy": 0.89}
+    silent = PASS.model_copy(update={"metrics": metrics})
+    reported = PASS.model_copy(update={"metrics": {**metrics, "p2p/schedule_fraction": 1.0}})
+    smoke = FakeSmokeExecutor([silent, reported])
+    step, models = _step("finish_schedule_share", artifacts, smoke, FakeRunStorage())
+    result = await step.run(ctx)
+    assert result.next is StepName.EXECUTING
+    errors = [r for r in _tool_results(models) if r.startswith("ERROR:")]
+    assert len(errors) == 1 and "p2p/schedule_fraction" in errors[0]
+
+
+def test_the_schedule_share_is_never_a_claims_value() -> None:
+    from app.orchestrator.coder_tools import Finish, ToolError
+    from app.orchestrator.steps.smoke_testing import _check_measures
+
+    claim = Claim(
+        id="c1", text="t", claim_type=ClaimType.ABSOLUTE, metric="accuracy", setting="s",
+        reported_value=0.9, baseline_name=None, claimed_delta=None, dataset="d",
+        higher_is_better=True, source_ref="Table 1",
+    )  # fmt: skip
+    claims = [(claim, ClaimType.ABSOLUTE)]
+    args = Finish.model_validate(
+        {
+            "entrypoint": "workspace/train.py", "args": [], "expected_outputs": ["metrics.json"],
+            "measures": [{"claim_id": "c1", "key": "p2p/schedule_fraction", "unit": "raw"}],
+        }
+    )  # fmt: skip
+    with pytest.raises(ToolError, match="reserved"):
+        _check_measures(claims, args, {"p2p/schedule_fraction": 1.0}, set())
 
 
 @pytest.mark.parametrize("call", ["Path(", "join("])

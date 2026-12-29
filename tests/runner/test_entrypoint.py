@@ -40,6 +40,13 @@ if a.mode == "fail" and a.seed == 1:
     raise SystemExit("boom on seed 1")
 if a.mode == "slow":
     time.sleep(30)
+if a.mode == "hang1" and a.seed == 1:
+    time.sleep(30)
+if a.mode == "deadline":  # trains until the runner's deadline, then evaluates
+    deadline = os.environ.get("P2P_SEED_DEADLINE")
+    print(f"deadline {deadline}", flush=True)
+    while deadline is not None and time.time() < int(deadline):
+        time.sleep(0.05)
 if a.mode == "chatty":
     for i in range(8):
         print(f"step {i}", flush=True); time.sleep(0.1)
@@ -53,12 +60,16 @@ if a.mode == "devzero":  # an endless "file": the runner must not read it
 if a.mode == "fifo":  # a read that would block until the watchdog
     os.mkfifo(os.path.join(a.out, "metrics.json")); raise SystemExit(0)
 metrics = {"top1_accuracy": 0.90 + a.seed / 100, "baseline/top1_accuracy": 0.88 + a.seed / 100}
+if a.mode != "noshare":
+    metrics["p2p/schedule_fraction"] = 1.0
 if a.mode == "nan":
     metrics["top1_accuracy"] = float("nan")
 if a.mode == "huge":
     metrics = {"top1_accuracy": 10 ** 400, "baseline/top1_accuracy": 0.8}
 if a.mode == "silent":
     raise SystemExit(0)  # exits 0 without writing metrics.json
+if a.mode == "shares":  # what the script says it ran of its schedule, per seed
+    metrics["p2p/schedule_fraction"] = [0.3, "x", 1.0][a.seed]
 if a.mode == "typed":
     metrics = {"top1_accuracy": [True, "0.93", 0.9][a.seed], "baseline/top1_accuracy": 0.8}
 json.dump(metrics, open(os.path.join(a.out, "metrics.json"), "w"))
@@ -796,6 +807,140 @@ def _ran(data: dict[str, Any]) -> list[list[int]]:
 
 def test_the_stdlib_validator_accepts_a_time_target() -> None:
     entrypoint.validate({**_fixture("manifest_valid.json"), **TARGET})
+
+
+DEADLINE = {**TARGET, "seeds": [0, 1, 2], "seed_seconds": 60}
+FAST = {"deadline_margin_s": 1.0, "kill_grace_s": 0.5}
+
+
+def test_each_seed_gets_its_deadline_and_is_cut_when_it_uses_it(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, mode="deadline", **DEADLINE)
+    assert _run(manifest, tmp_path, seed_override_s=5.0, **FAST) == 0
+    data = _results(results)
+    assert data["seeds_cut"] == [0, 1, 2]
+    assert [s["ok"] for s in data["claims"][0]["per_seed"]] == [True, True, True]
+    out = (results / "stdout.log").read_text()
+    assert out.count("deadline 1") == 3  # a Unix time in whole seconds, every seed
+
+
+def test_a_seed_killed_at_its_limit_is_cut_and_the_next_seed_runs(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, mode="hang1", **DEADLINE)
+    started = time.monotonic()
+    code = _run(manifest, tmp_path, seed_override_s=5.0, **FAST)
+    assert time.monotonic() - started < 20
+    data = _results(results)
+    assert [s["ok"] for s in data["claims"][0]["per_seed"]] == [True, False, True]
+    assert data["seeds_cut"] == [1]
+    assert code == 20 and data["exit_reason"] == "budget_timeout"
+
+
+def test_a_fast_seed_is_not_cut(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, **DEADLINE)
+    assert _run(manifest, tmp_path) == 0
+    assert _results(results)["seeds_cut"] == []
+
+
+def test_a_seed_that_ran_close_to_its_deadline_is_cut(tmp_path: Path) -> None:
+    """A script that sizes its training to the deadline ends before it: from 75% of the time
+    it was given, the runner no longer takes the schedule for a full one."""
+    late = SCRIPT.replace("time.sleep(30)", "time.sleep(3.4)", 1)  # of 4 s
+    manifest, results = _setup(tmp_path, mode="slow", files={"train.py": late}, **DEADLINE)
+    assert _run(manifest, tmp_path, only_seeds=[0], seed_override_s=5.0, **FAST) in (0, 20)
+    data = _results(results)
+    assert data["claims"][0]["per_seed"][0]["ok"] is True
+    assert data["seeds_cut"] == [0]
+
+
+def test_a_seed_that_reports_a_shortened_schedule_is_cut(tmp_path: Path) -> None:
+    """However early it ends. The report can only lower the scale: an unusable one counts as
+    shortened, and 1.0 never clears a seed the clock cut."""
+    manifest, results = _setup(tmp_path, mode="shares", **DEADLINE)
+    assert _run(manifest, tmp_path) == 0
+    assert _results(results)["seeds_cut"] == [0, 1]
+
+
+def test_a_seed_that_does_not_report_its_schedule_is_cut(tmp_path: Path) -> None:
+    """A script can shorten its training on its own (a hard-coded time cap): without a report
+    its schedule is unknown, so its claims are never judged at full scale."""
+    manifest, results = _setup(tmp_path, mode="noshare", **DEADLINE)
+    assert _run(manifest, tmp_path) == 0
+    assert _results(results)["seeds_cut"] == [0, 1, 2]
+
+
+def test_a_killed_seed_and_the_time_rule_make_a_result_the_control_plane_reads(
+    tmp_path: Path,
+) -> None:
+    """Seed 1 is killed at its own limit, then the time rule leaves the other seeds out: the
+    measured seeds count (it was a contract error, and the whole run was lost)."""
+    from app.domain.contracts import ExecManifest
+    from app.verdict.results import analyze_results
+
+    manifest, results = _setup(tmp_path, mode="hang1", **{**DEADLINE, "seeds": TEN})
+    _run(manifest, tmp_path, seed_override_s=5.0, target_override_s=4.0, **FAST)
+    data = _results(results)
+    assert data["exit_reason"] == "budget_timeout"
+    assert data["seeds_cut"] == [1] and data["seeds_not_started"] == TEN[3:]
+    data["wall_clock_s"] = 300.0  # the overrides made the job shorter than its manifest says
+    analysis = analyze_results(
+        json.dumps(data).encode(), ExecManifest.model_validate_json(manifest.read_text())
+    )
+    assert analysis.problem is None
+    assert analysis.claims["c1"].used_seeds == [0, 2]
+
+
+def test_a_clock_step_during_a_seed_does_not_cut_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline is a Unix time for the script; the runner measures the seed with its
+    monotonic clock, so an NTP step in a fresh sandbox changes no claim's scale."""
+    manifest, results = _setup(tmp_path, **DEADLINE)
+    real, calls = time.time, []
+
+    def stepped() -> float:
+        calls.append(1)
+        return real() + (3600.0 if len(calls) > 1 else 0.0)
+
+    monkeypatch.setattr(entrypoint.time, "time", stepped)
+    assert _run(manifest, tmp_path) == 0
+    assert _results(results)["seeds_cut"] == []
+
+
+def test_no_seed_starts_with_less_time_than_the_deadline_margin(tmp_path: Path) -> None:
+    """Seed 0 is killed at its own limit and leaves about a second: too little to train and
+    evaluate, so seed 1 is not started only to be killed."""
+    manifest, results = _setup(tmp_path, mode="slow", **DEADLINE)
+    fast = {**FAST, "deadline_margin_s": 3.0}
+    code = _run(manifest, tmp_path, seed_override_s=4.0, budget_override_s=5.0, **fast)
+    data = _results(results)
+    assert code == 20 and data["exit_reason"] == "budget_timeout"
+    assert data["seeds_cut"] == [0]
+    assert (results / "stdout.log").read_text().count("training seed") == 1
+
+
+def test_without_a_seed_deadline_there_is_no_deadline_and_no_seeds_cut(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, mode="deadline", **{**TARGET, "seeds": [0, 1, 2]})
+    assert _run(manifest, tmp_path) == 0
+    data = _results(results)
+    assert "seeds_cut" not in data
+    assert (results / "stdout.log").read_text().count("deadline None") == 3
+
+
+def test_a_replay_keeps_the_seed_limit(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, mode="slow", **DEADLINE)
+    started = time.monotonic()
+    _run(manifest, tmp_path, only_seeds=[0], seed_override_s=1.5, **FAST)
+    assert time.monotonic() - started < 15
+    assert _results(results)["seeds_cut"] == [0]
+
+
+def test_the_stdlib_validator_accepts_a_seed_deadline() -> None:
+    entrypoint.validate({**_fixture("manifest_valid.json"), **TARGET, "seed_seconds": 500})
+
+
+@pytest.mark.parametrize("seconds", [59, 3601, 500.0, True])
+def test_an_invalid_seed_deadline_is_a_contract_error(tmp_path: Path, seconds: Any) -> None:
+    manifest, _ = _setup(tmp_path, min_seeds=3, target_seconds=600, seed_seconds=seconds)
+    assert _run(manifest, tmp_path) == 30
 
 
 @pytest.mark.parametrize(

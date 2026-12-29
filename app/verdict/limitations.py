@@ -54,13 +54,22 @@ def limitations(
     stand_in_flags: list[str] | None = None,
     setup: Sequence[SetupRecord] = (),
     not_started: Sequence[int] = (),
+    cut: Sequence[int] = (),
 ) -> str:
     """`gpu` is what the job reported (results.json: "cpu" without a GPU); `platform` and
     `preset` are where EXECUTING submitted it (None for runs recorded before they were kept).
     `measurements` are the claim's decided values, one per used seed (None: not measured)."""
     lines: list[str] = []
     differ = [record for record in setup if not record.matches_paper]
-    if scale.full and setup:  # EXECUTING made it full because every record matches
+    stopped = len(set(cut) & set(used_seeds))  # A-65: seeds cut by their deadline
+    shortened = (
+        f"{stopped} of the {len(used_seeds)} seeds used ran into or close to the time limit per "
+        "seed, or shortened the training to fit it (decided by the runner's clock and the share "
+        "of the schedule the script reports, never by a result)."
+    )
+    if scale.full and stopped:  # analyze_results judged these claims at reduced scale
+        lines.append(f"Run at reduced scale: the paper's setup was planned, but {shortened}")
+    elif scale.full and setup:  # EXECUTING made it full because every record matches
         lines.append(f"Run at full scale: {matched_text(setup)}.")
     elif scale.full:  # a run from before the setup was listed
         lines.append("Run at full scale (the paper's data and schedule).")
@@ -75,6 +84,8 @@ def limitations(
             parts.append(f"{len(differ)} of {len(setup)} listed conditions differ from the paper")
         detail = f": {', '.join(parts)}" if parts else ""
         lines.append(f"Run at reduced scale{detail}.")
+        if stopped:
+            lines.append(shortened)
     if unmeasured_reason is not None:  # the Coder's reason is model text: plain, bounded
         why = _plain(unmeasured_reason)
         lines.append(

@@ -32,6 +32,7 @@ p.add_argument("--out"); p.add_argument("--smoke", action="store_true")
 p.add_argument("--mode", default="ok")
 a = p.parse_args()
 print("data dir", os.environ["P2P_DATA_DIR"], flush=True)
+print("deadline", os.environ.get("P2P_SEED_DEADLINE"), flush=True)
 if a.mode == "crash":
     raise SystemExit("boom")
 if a.mode == "slow":
@@ -123,6 +124,20 @@ def test_a_passing_script_reports_its_metrics(tmp_path: Path) -> None:
     assert result["exit_code"] == 0
     assert result["metrics"] == {"acc": 0.5}  # flat numeric values only
     assert "data dir" in result["stdout"]
+
+
+def test_smoke_runs_get_a_deadline_before_their_timeout(tmp_path: Path) -> None:
+    """The script's deadline code path (A-65) runs in the smoke test too."""
+    import re
+    import time
+
+    path, mnt = _setup(tmp_path)
+    timeout = json.loads(path.read_text())["timeout_s"]
+    before = time.time()
+    result = _run(path, mnt, tmp_path)
+    found = re.search(r"deadline (\d+)", result["stdout"])
+    assert found is not None
+    assert before < int(found.group(1)) <= before + timeout - 30 + 1
 
 
 def test_a_crash_is_reported_not_raised(tmp_path: Path) -> None:

@@ -49,6 +49,8 @@ class Analysis(BaseModel):
     problem: str | None = None
     # the manifest's tail the time rule left out (A-46): never run, so never failed
     seeds_not_started: list[int] = []
+    # seeds the runner's clock stopped at their deadline (A-65): their claims are REDUCED
+    seeds_cut: list[int] = []
 
     @property
     def used_seeds(self) -> list[int]:
@@ -88,13 +90,31 @@ def _not_started_problem(data: dict[str, Any], manifest: ExecManifest) -> str | 
         return "results.json lists more seeds not started than the time rule allows"
     if seeds != manifest.seeds[-len(seeds) :]:
         return "results.json seeds not started are not the tail of the manifest's seeds"
-    if data["exit_reason"] not in ("completed", "experiment_error"):
+    endings = {"completed", "experiment_error"}
+    if manifest.seed_seconds is not None and data.get("seeds_cut"):
+        endings.add("budget_timeout")  # a seed killed at its own limit, then the rule (A-65)
+    if data["exit_reason"] not in endings:
         return "results.json lists seeds not started in a job that did not end"
     # At the stop, elapsed + 1.25 * longest + 10 > limit, and the longest seed is part of
     # the elapsed time: a shorter job cannot have been stopped by the rule.
     limit = min(manifest.target_seconds, manifest.budget_seconds)
     if data["wall_clock_s"] * (1 + SEED_TIME_FACTOR) + SEED_START_MARGIN_S <= limit:
         return "results.json lists seeds not started in a job too short for the time rule"
+    return None
+
+
+def _cut_problem(
+    data: dict[str, Any], manifest: ExecManifest, not_started: list[int]
+) -> str | None:
+    """Only a manifest with a seed deadline can have cut seeds, and only seeds that ran. A
+    forgery could drop the list (as it could forge values); it can never raise the scale."""
+    seeds: list[int] = data.get("seeds_cut", [])
+    if not seeds:
+        return None
+    if manifest.seed_seconds is None:
+        return "results.json lists seeds cut without a seed deadline"
+    if not set(seeds) <= set(manifest.seeds) - set(not_started):
+        return "results.json lists seeds cut that did not run"
     return None
 
 
@@ -117,13 +137,14 @@ def analyze_results(raw: bytes, manifest: ExecManifest) -> Analysis:
     if [c["claim_ref"] for c in data["claims"]] != [c.claim_ref for c in manifest.claims]:
         return _contract("results.json claims do not match the manifest")
     not_started: list[int] = data.get("seeds_not_started", [])
-    problem = _not_started_problem(data, manifest)
+    problem = _not_started_problem(data, manifest) or _cut_problem(data, manifest, not_started)
     if problem is not None:
         return _contract(problem)
+    cut: list[int] = sorted(data.get("seeds_cut", []))
     allowed = set(manifest.seeds) - set(not_started)  # a seed never started has no value
     claims: dict[str, ClaimAnalysis] = {}
     for spec, entry in zip(manifest.claims, data["claims"], strict=True):
-        analysed = _claim(spec, entry, allowed, manifest.scale.full)
+        analysed = _claim(spec, entry, allowed, manifest.scale.full, set(cut))
         if isinstance(analysed, str):
             return _contract(f"results.json claim {spec.claim_ref}: {analysed}")
         claims[spec.claim_ref] = analysed
@@ -133,11 +154,12 @@ def analyze_results(raw: bytes, manifest: ExecManifest) -> Analysis:
         wall_clock_s=float(data["wall_clock_s"]),
         gpu=data["gpu"] if _GPU.fullmatch(data["gpu"]) else "unknown",
         seeds_not_started=not_started,
+        seeds_cut=cut,
     )
 
 
 def _claim(
-    spec: ClaimSpec, entry: dict[str, Any], allowed: set[int], full: bool
+    spec: ClaimSpec, entry: dict[str, Any], allowed: set[int], full: bool, cut: set[int]
 ) -> ClaimAnalysis | str:
     """One claim's measurements, or what does not match its manifest entry."""
     expected = {
@@ -173,6 +195,7 @@ def _claim(
     except OverflowError:
         return "a value is out of range"
     used = sorted(s for s in values if not relative or s in base)
+    full = full and not cut & set(used)  # a seed the clock cut trained less than planned
     return ClaimAnalysis(
         measurements=Measurements(
             scale=Scale.FULL if full else Scale.REDUCED,
