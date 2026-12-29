@@ -248,6 +248,7 @@ class VerdictStep:
             stand_in_flags=flags,
             setup=setup,
             not_started=analysis.seeds_not_started,
+            cut=analysis.seeds_cut,
         )
         text = None  # unmeasured: nothing to explain beyond the code's own reason
         if measured is not None:

@@ -158,6 +158,25 @@ async def test_the_conditions_carry_the_seeds_the_time_rule_left_out(
     assert body["conditions"]["seeds_not_started"] == [2]
 
 
+async def test_a_full_run_with_seeds_cut_is_shown_at_reduced_scale(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    """A-65: the claims were judged at reduced scale, so the conditions say so too."""
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU)
+    key = f"runs/{run_id}/analysis_1.json"
+    stored = artifacts.get_json(key)
+    stored["manifest"]["scale"] = {"full": True}
+    artifacts.put_json(key, stored)
+    assert (await client.get(f"/api/runs/{run_id}")).json()["conditions"]["scale"]["scale"] == (
+        "FULL"
+    )
+    stored["analysis"]["seeds_cut"] = [1]  # checked against the manifest at ANALYZING
+    artifacts.put_json(key, stored)
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["scale"]["scale"] == "REDUCED"
+
+
 async def test_no_conditions_before_the_results_are_analyzed(
     client: httpx.AsyncClient, artifacts: LocalArtifactStore
 ) -> None:
