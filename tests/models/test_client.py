@@ -415,10 +415,10 @@ async def _fill_run_tokens_out(store: Store, leave: int) -> None:
 async def test_a_retry_is_reserved_before_it_is_sent(
     store: Store, client: TokenFactoryClient
 ) -> None:
-    """Invariant 7 holds for retries too: room for one Utility attempt (1500 out), a 503, and
+    """Invariant 7 holds for retries too: room for one Utility attempt (its max_output), a 503, and
     the retry is refused by the budget instead of going out unreserved."""
     await _run(store)
-    await _fill_run_tokens_out(store, leave=1500)
+    await _fill_run_tokens_out(store, leave=client.config.roles[Role.UTILITY].max_output)
     route = respx.post(f"{BASE}chat/completions").mock(
         side_effect=[httpx.Response(503, json={}), completion()]
     )
@@ -527,7 +527,9 @@ async def test_a_retry_refused_on_dollars_releases_its_token_reservations(
     from datetime import UTC, datetime
 
     await _run(store)
-    estimate = client.pricing.estimate(client.resolved[Role.UTILITY].model_id, 1, 1500)
+    estimate = client.pricing.estimate(
+        client.resolved[Role.UTILITY].model_id, 1, client.config.roles[Role.UTILITY].max_output
+    )
     await store.add_ledger_entry(  # room for one attempt's dollars, not two
         RUN, datetime.now(UTC).date(), "inference_usd", 1.00 - 1.5 * estimate
     )

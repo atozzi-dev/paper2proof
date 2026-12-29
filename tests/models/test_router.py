@@ -62,3 +62,13 @@ def test_shipped_config_resolves_against_the_december_2026_list() -> None:
     assert resolved[Role.PLANNER].model_id == "nvidia/Nemotron-3.5-Super-VL"
     assert resolved[Role.JUDGE].model_id == "nvidia/Nemotron-3.5-Super-VL"
     assert resolved[Role.UTILITY].model_id == "nvidia/Nemotron-3_5-Lightning"
+
+
+def test_reasoning_roles_leave_room_for_their_answer_after_thinking() -> None:
+    """Super VL counts its reasoning tokens as output: on 2026-12-29 the Planner hit its cap
+    of 8000 in 5 of 11 production calls, its JSON cut off, and runs failed with SCHEMA_ERROR
+    (A-61). The Judge reached 2142 of 3000, and one Utility call hit its 1500."""
+    roles = config().roles
+    assert roles[Role.PLANNER].max_output >= 24000
+    assert roles[Role.JUDGE].max_output >= 8000
+    assert roles[Role.UTILITY].max_output >= 4000
