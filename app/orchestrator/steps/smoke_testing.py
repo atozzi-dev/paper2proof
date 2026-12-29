@@ -29,6 +29,7 @@ from app.domain.models import (
     Claim,
     ClaimType,
     ErrorCode,
+    ExecTarget,
     PackageReq,
     Plan,
     SetupItem,
@@ -69,6 +70,7 @@ from app.orchestrator.coder_tools import (
     parse_args,
 )
 from app.orchestrator.context import RunContext
+from app.orchestrator.fallback import package_requests
 from app.orchestrator.fsm import StepResult
 from app.orchestrator.setup_check import (
     Declared,
@@ -78,6 +80,7 @@ from app.orchestrator.setup_check import (
 )
 from app.orchestrator.steps.common import (
     PAPER_EXCERPT_CHARS,
+    active_plan,
     ingested_paper,
     output_of,
     paper_excerpt,
@@ -142,6 +145,7 @@ class _State:
         files = data.get("files")
         self.files: dict[str, str] = files if isinstance(files, dict) else {}
         self.smoke_runs = int(data.get("smoke_runs", 0))
+        self.fallback = data.get("fallback") is True  # the CPU plan's fresh start was given (A-47)
         self.searches = int(data.get("searches", 0))
         last = data.get("last_smoke")
         self.last_smoke: dict[str, Any] | None = last if isinstance(last, dict) else None
@@ -170,7 +174,19 @@ class _State:
             "last_smoke": self.last_smoke,
             "stand_in_flags": self.stand_in_flags,
             "swap_hints": self.swap_hints,
+            "fallback": self.fallback,
         }
+
+
+def coder_system_prompt(max_runs: int, target: ExecTarget) -> str:
+    """The Coder's system prompt, told where the full run executes (A-47): on one GPU it puts
+    its tensors on `cuda` when there is one; the smoke run stays on CPU either way."""
+    hardware = load_prompt(
+        "coder_hardware_gpu" if target is ExecTarget.GPU else "coder_hardware_cpu"
+    ).body.strip()
+    return load_prompt("coder_system").render(
+        max_runs=str(max_runs), untrusted_notice=UNTRUSTED_NOTICE, hardware=hardware
+    )
 
 
 def compact_history(messages: list[Message]) -> list[Message]:
@@ -290,13 +306,23 @@ class SmokeTestingStep:
         except FileNotFoundError:
             return _State(None)
 
+    async def _reprovisioned(self, ctx: RunContext) -> bool:
+        """Whether the last return to PROVISIONING was a package request: not the one the GPU
+        fallback started (A-47)."""
+        if ctx.attempt <= 1:
+            return False
+        steps = await ctx.store.get_steps(ctx.run_id)
+        latest = max((s.attempt for s in steps if s.name is StepName.PROVISIONING), default=1)
+        try:
+            done = await self._json(f"runs/{ctx.run_id}/fallback_provisioned.json")
+        except FileNotFoundError:
+            return True
+        return not (isinstance(done, dict) and done.get("attempt") == latest)
+
     async def _package_requests_so_far(self, ctx: RunContext) -> int:
-        attempts = [
-            s.attempt
-            for s in await ctx.store.get_steps(ctx.run_id)
-            if s.name is StepName.PROVISIONING
-        ]
-        return max(attempts, default=1) - 1
+        steps = await ctx.store.get_steps(ctx.run_id)
+        attempts = [s.attempt for s in steps if s.name is StepName.PROVISIONING]
+        return package_requests(steps, max(attempts, default=1))
 
     # --- prompt -----------------------------------------------------------------------------
 
@@ -310,10 +336,10 @@ class SmokeTestingStep:
         reprovisioned: bool = False,
         paper: IngestedPaper | None = None,
         excerpt: str = "",
+        target: ExecTarget = ExecTarget.CPU,
+        fallback: bool = False,
     ) -> list[Message]:
-        system = load_prompt("coder_system").render(
-            max_runs=str(runs), untrusted_notice=UNTRUSTED_NOTICE
-        )
+        system = coder_system_prompt(runs, target)
         listed = [
             {**claim.model_dump(mode="json"), "planned_type": kind.value} for claim, kind in claims
         ]
@@ -393,7 +419,12 @@ class SmokeTestingStep:
                         max_chars=CONTEXT_FILE_CHARS,
                     )
                 )
-        if reprovisioned:
+        if fallback:
+            context.append(
+                "No GPU was available: the full run now executes on CPU with the plan below. "
+                "Adapt the script you wrote to its planned values, call run_smoke, then finish."
+            )
+        elif reprovisioned:
             context.append(
                 "The packages you requested were provisioned again: call run_smoke first to see "
                 "whether the error is gone, and never request the same package twice."
@@ -413,11 +444,13 @@ class SmokeTestingStep:
     # --- the loop ---------------------------------------------------------------------------
 
     async def run(self, ctx: RunContext) -> StepResult:
-        plan = Plan.model_validate(
-            (await self._json(await output_of(ctx, StepName.PLANNING)))["plan"]
-        )
+        active = await active_plan(ctx, self._json)  # A-47: CPU after a fallback
+        plan = active.plan
         claims = await planned_claims(ctx, plan)
         state = await self._state(ctx)
+        fallback = active.fallback is not None and not state.fallback
+        if fallback:  # A-47: the CPU plan is a new task for the script, with its own allowance
+            state.smoke_runs, state.last_smoke, state.fallback = 0, None, True
         ws = Workspace.from_snapshot(state.files, await self._repo(ctx))
         max_runs = ctx.limits.per_run.fix_iterations
         executor = self._smoke(ctx, await self._archives(ctx))
@@ -429,7 +462,16 @@ class SmokeTestingStep:
             else ""
         )
         messages = self._messages(
-            claims, plan, ws, state, max_runs, ctx.attempt > 1, paper, excerpt
+            claims,
+            plan,
+            ws,
+            state,
+            max_runs,
+            await self._reprovisioned(ctx),
+            paper,
+            excerpt,
+            active.target,
+            fallback,
         )
         given = "\n".join(  # what the paper gives the experiment, for extra_generator_options
             [excerpt, *(f"{c.text}\n{c.dataset}\n{c.setting}" for c, _ in claims)]

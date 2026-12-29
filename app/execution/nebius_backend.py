@@ -9,6 +9,7 @@ the fixes after the spikes stay here. Assumptions not yet verified are marked:
 import asyncio
 import contextlib
 import logging
+import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -72,6 +73,8 @@ log = logging.getLogger(__name__)
 
 GIB = 1024**3
 PLATFORM_TIMEOUT = timedelta(hours=1)  # the minimum the platform allows (§8)
+QUEUE_ALLOWANCE_S = 1200  # = jobs.QUEUE_CAP_S: the platform's timeout may count the queue
+WATCHDOG_SLACK_S = 300  # and ends at least this long after our watchdog
 RUN_BUCKET_PREFIX = "p2p-run-"
 JOB_PREFIX = "p2p-"
 RUN_BUCKET_MAX_BYTES = 200 * GIB  # caps what untrusted code can store in a run bucket [S-11]
@@ -81,6 +84,16 @@ MAX_PAGES = 1000  # a listing that never ends is a bug, not a project
 
 class JobBackendError(RuntimeError):
     """A Nebius request failed in a way the orchestrator can't recover by retrying."""
+
+
+# create errors after which no job exists: an unknown platform or preset, a spec the API won't
+# take (e.g. its timeout), a missing permission (A-47); UNAVAILABLE and the like stay uncertain
+_NO_JOB = frozenset({"INVALID_ARGUMENT", "NOT_FOUND", "PERMISSION_DENIED", "FAILED_PRECONDITION"})
+
+
+class JobCreateFailed(JobBackendError):
+    """The platform finished the create operation unsuccessfully (S5, 2026-10-27: a bare
+    code=13): the job never ran. Anything less certain stays a JobBackendError."""
 
 
 class InputUploadError(JobBackendError):
@@ -244,6 +257,14 @@ _MODES = {"ro": SdkJobSpec.VolumeMount.Mode.READ_ONLY, "rw": SdkJobSpec.VolumeMo
 BUCKET_ID = re.compile(r"^storagebucket-[a-z0-9-]+$")
 
 
+def platform_timeout(watchdog_s: int) -> timedelta:
+    """The job's own timeout: the platform's minimum (1 h), or the longest queue, our watchdog
+    and a margin when that is longer (a 60-minute GPU budget, A-47), in whole minutes: the
+    platform may count the queue too, and must never cut the job before our watchdog."""
+    minutes = math.ceil((QUEUE_ALLOWANCE_S + watchdog_s + WATCHDOG_SLACK_S) / 60)
+    return max(PLATFORM_TIMEOUT, timedelta(minutes=minutes))
+
+
 def to_sdk_job_spec(spec: JobSpec, bucket_ids: Mapping[str, str]) -> SdkJobSpec:
     """Every JobSpec field, and nothing that widens the job: no command or args override (the
     image ENTRYPOINT is the runner), no public IP, ports, SSH keys or registry/S3 credentials,
@@ -280,7 +301,7 @@ def to_sdk_job_spec(spec: JobSpec, bucket_ids: Mapping[str, str]) -> SdkJobSpec:
         ],
         preemptible=spec.preemptible,
         restart_attempts=0,  # restart policy "never" [S-4]
-        timeout=PLATFORM_TIMEOUT,
+        timeout=platform_timeout(spec.watchdog_s),
     )
     if spec.preemptible:  # the CLI pairs --preemptible with --follows-spot-price [S-4]
         sdk.pricing_model = PricingModelSpec(follows_spot_price=FollowsSpotPriceSpec())
@@ -391,6 +412,8 @@ class NebiusJobBackend:
             if _code(err) == RESOURCE_EXHAUSTED:
                 await self._discard_refused(spec, "")
                 raise _refusal(spec, err.status) from None
+            if _code(err) in _NO_JOB:  # refused outright: no job exists afterwards (A-47)
+                raise JobCreateFailed(f"{spec.name}: job creation refused ({_code(err)})") from err
             if _code(err) != ALREADY_EXISTS:
                 raise
             existing = await self._job_by_name(spec.name)  # a concurrent submit won
@@ -409,7 +432,7 @@ class NebiusJobBackend:
                 if status is not None and status.code.name == RESOURCE_EXHAUSTED:
                     await self._discard_refused(spec, op.resource_id)
                     raise _refusal(spec, status)
-                raise JobBackendError(f"{spec.name}: job creation failed")
+                raise JobCreateFailed(f"{spec.name}: job creation failed")
         job_id = op.resource_id
         if not job_id:
             found = await self._job_by_name(spec.name)
