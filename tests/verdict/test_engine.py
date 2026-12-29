@@ -554,3 +554,116 @@ def test_25_a_fraction_against_a_percent_keeps_its_accusation() -> None:
     verdict = decide(claim, m(Scale.FULL, [0.90, 0.901, 0.899], [0.924, 0.925, 0.923]), CFG)
     assert verdict.kind is VerdictKind.NOT_REPRODUCED
     assert "baseline_mean" not in verdict.tolerance
+
+
+# --- a claimed tie (spec: A claimed tie, cases 25-32) ---------------------------------------
+
+REPO_CFG = load_verdict_config(ROOT / "config" / "verdict.yaml")
+TIE_BASE = [0.990, 0.991, 0.992]
+
+
+def tie(reported: float | None, *, metric: str = "auc", hib: bool = True) -> Claim:
+    return relative(0.0).model_copy(
+        update={"reported_value": reported, "metric": metric, "higher_is_better": hib}
+    )
+
+
+def shifted(by: float, base: list[float] = TIE_BASE, scale: Scale = Scale.FULL) -> Measurements:
+    return m(scale, [b + by for b in base], base)
+
+
+@pytest.mark.parametrize(
+    ("measured", "kind", "reason"),
+    [
+        (shifted(-0.001), VerdictKind.REPRODUCED, None),  # 25
+        (shifted(0.0), VerdictKind.REPRODUCED, None),
+        (shifted(0.001), VerdictKind.REPRODUCED, None),
+        (shifted(-0.01), VerdictKind.NOT_REPRODUCED, None),  # 26
+        (shifted(0.01, [0.98, 0.981, 0.982]), VerdictKind.INCONCLUSIVE, ReasonCode.TIE_EXCEEDED),
+        (  # 28: the mean is inside the band, the interval is not
+            m(Scale.FULL, [0.986, 0.990, 0.985], TIE_BASE),
+            VerdictKind.INCONCLUSIVE,
+            ReasonCode.HIGH_VARIANCE,
+        ),
+        (shifted(-0.001, scale=Scale.REDUCED), VerdictKind.REPRODUCED_AT_REDUCED_SCALE, None),
+        (
+            shifted(-0.01, scale=Scale.REDUCED),
+            VerdictKind.INCONCLUSIVE,
+            ReasonCode.REDUCED_SCALE_CONTRADICTS,
+        ),
+    ],
+)
+def test_25_to_29_a_claimed_tie(
+    measured: Measurements, kind: VerdictKind, reason: ReasonCode | None
+) -> None:
+    verdict = decide(tie(0.995), measured, REPO_CFG)
+    assert (verdict.kind, verdict.reason) == (kind, reason)
+    assert verdict.tolerance == {"tie": 0.005, "delta": 0.0}
+
+
+def test_the_production_ties_do_not_accuse_the_paper() -> None:
+    """2026-12-29: EBM against two models at 0.995 AUROC, both NOT_REPRODUCED for gaps of 0.0042
+    and 0.0012. These are ten seeds with the same mean and standard deviation."""
+    for mean, kind in (
+        (-0.0041667, VerdictKind.INCONCLUSIVE),
+        (-0.0011905, VerdictKind.REPRODUCED),
+    ):
+        std = 0.0012195164626048716
+        step = std * math.sqrt(9 / 10)
+        diffs = [mean + step, mean - step] * 5
+        verdict = decide(
+            tie(0.995), m(Scale.FULL, [0.99 + d for d in diffs], [0.99] * 10), REPO_CFG
+        )
+        assert verdict.std == pytest.approx(std)
+        assert verdict.kind is kind
+
+
+def test_a_tie_follows_the_metric_direction() -> None:
+    claim = tie(0.10, metric="rmse", hib=False)  # no tol_abs: 2% of the paper's value
+    base = [0.100, 0.101, 0.099]
+    assert decide(claim, shifted(0.001, base), REPO_CFG).kind is VerdictKind.REPRODUCED
+    worse = decide(claim, shifted(0.01, base), REPO_CFG)
+    assert worse.kind is VerdictKind.NOT_REPRODUCED
+    assert worse.mean == pytest.approx(0.01)
+    assert worse.tolerance["tie"] == pytest.approx(0.002)
+    assert decide(claim, shifted(-0.01, base), REPO_CFG).reason is ReasonCode.TIE_EXCEEDED
+
+
+@pytest.mark.parametrize("scale", list(Scale))
+def test_30_two_undertrained_models_do_not_show_the_paper_s_tie(scale: Scale) -> None:
+    base = [0.60, 0.601, 0.602]
+    for by in (0.0, -0.05):
+        verdict = decide(tie(0.995), shifted(by, base, scale), REPO_CFG)
+        if scale is Scale.REDUCED and by < 0:
+            assert verdict.reason is ReasonCode.REDUCED_SCALE_CONTRADICTS
+            continue
+        assert verdict.reason is ReasonCode.BASELINE_MISMATCH
+        assert verdict.tolerance["baseline_paper"] == 0.995
+
+
+@pytest.mark.parametrize("scale", list(Scale))
+def test_31_a_tie_in_percent(scale: Scale) -> None:
+    claim = tie(99.5)
+    points = [99.0, 99.1, 99.2]
+    inside = decide(claim, shifted(-0.4, points, scale), REPO_CFG)
+    assert inside.reason is None and inside.tolerance["tie"] == pytest.approx(0.5)
+    # fractions the scale alignment did not convert: the band is in points, so it means nothing
+    assert decide(claim, shifted(-0.2, scale=scale), REPO_CFG).reason is ReasonCode.IMPLAUSIBLE_GAP
+    assert decide(claim, shifted(0.0, scale=scale), REPO_CFG).reason is ReasonCode.IMPLAUSIBLE_GAP
+
+
+def test_a_metric_in_points_keeps_its_own_tolerance() -> None:
+    verdict = decide(tie(30.0, metric="bleu"), shifted(-0.2, [30.0, 30.1, 29.9]), REPO_CFG)
+    assert (verdict.kind, verdict.tolerance["tie"]) == (VerdictKind.REPRODUCED, 0.5)
+
+
+@pytest.mark.parametrize("claim", [tie(None), tie(0.0, metric="rmse")])
+def test_32_a_tie_without_a_band_is_underspecified(claim: Claim) -> None:
+    verdict = decide(claim, shifted(-0.01), REPO_CFG)
+    assert verdict.reason is ReasonCode.UNDERSPECIFIED_CLAIM
+
+
+def test_a_missing_delta_is_still_just_better() -> None:
+    claim = tie(0.995).model_copy(update={"claimed_delta": None})
+    assert decide(claim, shifted(-0.001), REPO_CFG).kind is VerdictKind.NOT_REPRODUCED
+    assert decide(claim, shifted(0.001), REPO_CFG).kind is VerdictKind.REPRODUCED

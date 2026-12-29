@@ -18,15 +18,15 @@ const ROLES: { role: string; family: string; job: string }[] = [
 const RULES: { kind: VerdictKind; text: string }[] = [
   {
     kind: 'REPRODUCED',
-    text: "At full scale. An absolute claim: our mean is within the tolerance of the paper’s value, or better. A claim that A beats B: the whole 95% interval of the per-seed difference is on A’s side of zero, and the mean gain is at least half the claimed one.",
+    text: "At full scale. An absolute claim: our mean is within the tolerance of the paper’s value, or better. A claim that A beats B: the whole 95% interval of the per-seed difference is on A’s side of zero, and the mean gain is at least half the claimed one. A claim that A ties B: the whole interval is within the metric’s margin of zero, and our baseline reached the paper’s own.",
   },
   {
     kind: 'NOT_REPRODUCED',
-    text: "Only at full scale, on the paper’s setup. An absolute claim: the whole 95% interval falls short of the paper’s value by more than the tolerance. A claim that A beats B: the whole interval is on B’s side of zero (or at it), and our baseline reached the paper’s own.",
+    text: "Only at full scale, on the paper’s setup. An absolute claim: the whole 95% interval falls short of the paper’s value by more than the tolerance. A claim that A beats B: the whole interval is on B’s side of zero (or at it), and our baseline reached the paper’s own. A claim that A ties B: the whole interval is on B’s side by more than the margin.",
   },
   {
     kind: 'INCONCLUSIVE',
-    text: "The interval straddles the threshold; fewer than 3 seeds gave a value; the experiment failed or the claim states nothing testable; an absolute value was measured at reduced scale; our baseline fell short of the paper’s; or a shortfall is so large (more than twice off) that it points to a broken run rather than a wrong paper.",
+    text: "The interval straddles the threshold; fewer than 3 seeds gave a value; the experiment failed or the claim states nothing testable; an absolute value was measured at reduced scale; our baseline fell short of the paper’s; A was clearly better where the paper claims a tie; or a shortfall is so large (more than twice off) that it points to a broken run rather than a wrong paper.",
   },
   {
     kind: 'REPRODUCED_AT_REDUCED_SCALE',

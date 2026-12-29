@@ -6,7 +6,8 @@ Deterministic, from two declared facts and never from the measured values:
   values (fraction in [0, 1], percent in [0, 100], raw for anything else);
 - whether the claim is in percent: its own number is followed by %, "percent", "per cent",
   "points" or "pp" in the claim's text (LaTeX's escaped % and a plus-minus std in between
-  included). A % attached to any other number does not count.
+  included). A % attached to any other number does not count. A claimed tie has a delta of 0, which
+  has no unit: the method's value counts instead.
 A percent claim measured as a fraction is multiplied by 100. A non-percent ABSOLUTE claim whose
 number is in [0, 1], measured in percent, is divided by 100 only when higher is better:
 shrinking an error or a loss would make it look better, so a one-sided comparison could turn
@@ -20,6 +21,7 @@ from enum import StrEnum
 from typing import Literal
 
 from app.domain.models import Claim, ClaimType, Measurements
+from app.verdict.engine import is_tie
 
 MetricUnit = Literal["fraction", "percent", "raw"]
 _PM = r"(?:\u00b1|\\pm|\+/-|\+-)"
@@ -64,7 +66,9 @@ def unit_mismatch(unit: MetricUnit, values: dict[str, float]) -> str | None:
 
 
 def _claimed_number(claim: Claim) -> float | None:
-    return claim.claimed_delta if claim.claim_type is ClaimType.RELATIVE else claim.reported_value
+    if claim.claim_type is ClaimType.RELATIVE and not is_tie(claim):
+        return claim.claimed_delta
+    return claim.reported_value
 
 
 def claim_in_percent(claim: Claim) -> bool:
@@ -99,7 +103,8 @@ def align_to_claim(
     if number is None or unit not in ("fraction", "percent"):
         return measured, 1, None
     percent_claim = claim_in_percent(claim)
-    absolute = claim.claim_type is ClaimType.ABSOLUTE  # a bare RELATIVE delta may be in points
+    # a bare RELATIVE delta may be in points; a tie is judged by its value
+    absolute = claim.claim_type is ClaimType.ABSOLUTE or is_tie(claim)
     if unit == "fraction" and percent_claim:
         factor, note = 100.0, ScaleNote.TO_PERCENT
     elif (

@@ -85,6 +85,39 @@ def _below_paper(ours: float, paper: float, sign: float, claim: Claim, cfg: Verd
     return not unit
 
 
+def is_tie(claim: Claim) -> bool:
+    """The paper says the two are equal: a delta of 0, not a missing one ("just better")."""
+    return claim.claim_type is ClaimType.RELATIVE and claim.claimed_delta == 0
+
+
+def _tie_band(claim: Claim, cfg: VerdictConfig) -> float | None:
+    """How far apart two tied values may be, in the paper's own unit. None when the paper gives
+    no value: neither the unit nor the size of a gap that matters is known."""
+    if claim.reported_value is None:
+        return None
+    level = abs(claim.reported_value)
+    w = cfg.tol_abs.get(claim.metric)
+    if w is None:
+        w = max(cfg.tol_rel * level, cfg.default_tol_abs)
+    elif claim.metric in cfg.fraction_metrics and level > 1:  # stated in percent
+        w *= 100
+    return w if w > 0 else None
+
+
+def _judge_tie(
+    ci_low: float, ci_high: float, w: float, full: bool
+) -> tuple[VerdictKind, ReasonCode | None]:
+    if ci_low >= -w and ci_high <= w:
+        return (VerdictKind.REPRODUCED if full else VerdictKind.REPRODUCED_AT_REDUCED_SCALE), None
+    if ci_high < -w:
+        if full:
+            return VerdictKind.NOT_REPRODUCED, None
+        return VerdictKind.INCONCLUSIVE, ReasonCode.REDUCED_SCALE_CONTRADICTS
+    if ci_low > w:
+        return VerdictKind.INCONCLUSIVE, ReasonCode.TIE_EXCEEDED
+    return VerdictKind.INCONCLUSIVE, ReasonCode.HIGH_VARIANCE
+
+
 def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verdict:
     n = len(measurements.per_seed)
     base = measurements.baseline_per_seed
@@ -94,6 +127,9 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
         return _inconclusive(ReasonCode.UNDERSPECIFIED_CLAIM, n)
     stated = (claim.reported_value, claim.reported_std, claim.claimed_delta)  # untrusted input
     if not all(x is None or (math.isfinite(x) and abs(x) <= MAX_METRIC_ABS) for x in stated):
+        return _inconclusive(ReasonCode.UNDERSPECIFIED_CLAIM, n)
+    band = _tie_band(claim, cfg) if is_tie(claim) else None
+    if is_tie(claim) and band is None:
         return _inconclusive(ReasonCode.UNDERSPECIFIED_CLAIM, n)
     if n < cfg.min_seeds:
         return _inconclusive(ReasonCode.INSUFFICIENT_SEEDS, n)
@@ -137,7 +173,11 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
         delta = sign * (claim.claimed_delta or 0.0)
         tolerance = {"rho": cfg.rho, "delta": claim.claimed_delta or 0.0}
         full = measurements.scale is Scale.FULL
-        if ci_low > 0 and mean >= cfg.rho * delta:
+        own = math.fsum(measurements.per_seed) / n  # the method's own value, as measured
+        if band is not None:
+            tolerance = {"tie": band, "delta": 0.0}
+            kind, reason = _judge_tie(ci_low, ci_high, band, full)
+        elif ci_low > 0 and mean >= cfg.rho * delta:
             kind = VerdictKind.REPRODUCED if full else VerdictKind.REPRODUCED_AT_REDUCED_SCALE
             reason = None
         elif ci_high <= 0:
@@ -145,17 +185,20 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
             reason = None if full else ReasonCode.REDUCED_SCALE_CONTRADICTS
         else:
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.HIGH_VARIANCE
-        own = math.fsum(measurements.per_seed) / n  # the method's own value, as measured
+        # A tie's band is in the paper's unit: a factor of 100 is no excuse, at any scale. And two
+        # under-trained models tie at chance level: below the paper's level it shows nothing.
+        far_off = _implausible_gap if band is not None else _implausible_method
         if (
-            full
+            (full or band is not None)
             and reported is not None
             and cfg.implausible_ratio is not None
-            and _implausible_method(own, reported, cfg.implausible_ratio)
+            and far_off(own, reported, cfg.implausible_ratio)
         ):
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP
             tolerance["method_mean"] = own
         elif (
-            kind is VerdictKind.NOT_REPRODUCED  # at full scale only; never takes a verdict away
+            # at full scale only, and never takes a verdict away, except a tie's
+            (kind is VerdictKind.NOT_REPRODUCED or (band is not None and reason is None))
             and (paper_b := _paper_baseline(claim)) is not None
             and _below_paper(ours_b := math.fsum(base or []) / n, paper_b, sign, claim, cfg)
         ):

@@ -15,11 +15,13 @@ const signed = (x: number) => (x > 0 ? `+${fmtNum(x)}` : fmtNum(x))
  * mean, our 95% interval, and what the rule needs (docs/specs/verdict-engine.md). */
 function verdictFigures(claim: Claim | null, v: Verdict): Figure[] {
   const out: Figure[] = []
-  const { w, v: reported, rho, delta } = v.tolerance
+  const { w, v: reported, rho, delta, tie } = v.tolerance
   const lower = claim?.higher_is_better === false
   if (reported !== undefined) {
     const std = claim?.reported_std
     out.push({ label: 'The paper', value: `${fmtNum(reported)}${std ? ` ± ${fmtNum(std)}` : ''}`, kind: 'paper' })
+  } else if (tie !== undefined) {
+    out.push({ label: 'The paper', value: 'a tie', note: `with ${claim?.baseline_name ?? 'baseline'}`, kind: 'paper' })
   } else if (delta !== undefined) {
     const base = claim?.baseline_name ?? 'baseline'
     const just = claim !== null && (claim.claimed_delta === null || claim.claimed_delta === undefined)
@@ -40,6 +42,8 @@ function verdictFigures(claim: Claim | null, v: Verdict): Figure[] {
   if (w !== undefined && reported !== undefined) {
     // one-sided: a mean at most w short of the reported value counts
     out.push({ label: overridden ? 'Threshold' : 'Needed', value: lower ? `≤ ${fmtNum(reported + w)}` : `≥ ${fmtNum(reported - w)}` })
+  } else if (tie !== undefined) {
+    out.push({ label: overridden ? 'Threshold' : 'Largest gap', value: `±${fmtNum(tie)}` })
   } else if (rho !== undefined && delta !== undefined) {
     out.push({ label: overridden ? 'Threshold' : 'Gain needed', value: `${lower ? '≤' : '≥'} ${fmtNum(rho * delta)}` })
   }

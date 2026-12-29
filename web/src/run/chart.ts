@@ -23,12 +23,13 @@ const signed = (x: number) => (x > 0 ? `+${fmtNum(x)}` : fmtNum(x))
 
 /** What to draw, as docs/specs/verdict-engine.md decides (numbers in the metric's own direction):
  * ABSOLUTE compares our mean with the reported value minus the tolerance (one-sided);
+ * a claimed tie needs the whole interval of the per-seed difference within ± the tolerance;
  * RELATIVE needs the whole interval of the per-seed difference past 0 and a mean of ρ·Δ or more.
  * When the verdict carries a reason, the reason decided it: the zone is only a threshold then. */
 export function chartSpec(claim: Claim | null, v: Verdict): ChartSpec | null {
   if (v.ci_low === null || v.ci_high === null || v.mean === null) return null
   const ci = `95% CI ${fmtNum(v.ci_low)} to ${fmtNum(v.ci_high)} (mean ${fmtNum(v.mean)})`
-  const { w, v: reported, rho, delta } = v.tolerance
+  const { w, v: reported, rho, delta, tie } = v.tolerance
   const lower = claim?.higher_is_better === false
   const at = lower ? '≤' : '≥'
   const overridden = v.reason !== null && v.reason !== undefined
@@ -41,6 +42,15 @@ export function chartSpec(claim: Claim | null, v: Verdict): ChartSpec | null {
       paper: { at: reported, text: `paper ${fmtNum(reported)}` },
       zero: false,
       label: `${ci}; the paper reports ${fmtNum(reported)}${metric}, with a tolerance of ${fmtNum(w)}: a mean of ${fmtNum(edge)} or ${lower ? 'less' : 'more'} counts as reproduced at full scale`,
+    }
+  }
+  if (tie !== undefined) {
+    const base = claim?.baseline_name ?? 'the baseline'
+    return {
+      zone: { from: -tie, to: tie, text: `within ±${fmtNum(tie)} ${overridden ? 'was the threshold' : 'is a tie'}` },
+      paper: { at: 0, text: 'paper: a tie' },
+      zero: true,
+      label: `${ci} of the per-seed difference vs ${base}; the paper claims a tie, so the whole interval must lie within ±${fmtNum(tie)}`,
     }
   }
   if (rho !== undefined && delta !== undefined) {
