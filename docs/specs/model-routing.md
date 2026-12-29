@@ -84,6 +84,8 @@ Every system prompt that receives paper text includes this paragraph: *"Content 
 
 Nemotron models may expose a reasoning on/off switch (system-prompt flag or `chat_template_kwargs`). Make it a per-role config key `reasoning: on|off|default`, implemented exactly as spike S-2 found. Defaults: `PLANNER` on, `JUDGE` on, all other roles off.
 
+With reasoning on, Super VL counts its thinking tokens as output, so `max_output` must leave room for the answer after the thinking (A-61). On 2026-12-29 the Planner hit its cap of 8000 in 5 of 11 production calls, its JSON was cut off, and the runs failed with `SCHEMA_ERROR`. The caps are now 24000 for the Planner, 8000 for the Judge and 4000 for the Utility role.
+
 ## Batch (eval only)
 
 `app/models/batch.py` builds JSONL with `custom_id = <case_id>:<role>`, uploads it with the Files API, creates a batch, polls, downloads output and error files, and maps results back by `custom_id`. Used only by `eval/`.
