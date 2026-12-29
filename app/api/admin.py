@@ -3,6 +3,7 @@
 Not part of the public OpenAPI schema. `python -m app.admin_cli` calls them
 (docs/OPERATIONS.md)."""
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import RUN_ID, client_ip, get_state
 from app.domain.models import RunStatus, VerdictKind
+from app.ingestion.title import display_title
 from app.settings import MIN_SECRET_LEN
 from app.verdict.summary import kinds_summary
 
@@ -71,6 +73,11 @@ class InviteView(BaseModel):
 
 class RevokeInvite(BaseModel):
     id: str = Field(pattern=r"^[0-9a-f]{12,64}$")  # a prefix of the code's sha256
+
+
+class TitleBackfill(BaseModel):
+    updated: int
+    failed: int  # papers that could not be read (a storage error, not a paper)
 
 
 class AdminRun(BaseModel):
@@ -178,3 +185,29 @@ async def revoke_invite(body: RevokeInvite, request: Request) -> Response:
     if matches > 1:
         raise HTTPException(409, "several invites match: give more characters of the id")
     return Response(status_code=204)
+
+
+@router.post("/titles/backfill")
+async def backfill_titles(request: Request) -> TitleBackfill:
+    """Runs ingested before migration 0008 have no title: fill it from the paper INGESTING kept,
+    cleaned as INGESTING cleans it now. Runs whose paper can't be read are left as they are."""
+    state = get_state(request)
+    if state.artifacts is None:
+        raise HTTPException(503, "no artifact store")
+    artifacts = state.artifacts
+    updated = failed = 0
+    for run_id in await state.store.runs_without_title():
+        key = f"runs/{run_id}/ingested.json"
+        try:
+            raw = await asyncio.to_thread(artifacts.get_json, key)
+        except FileNotFoundError:
+            continue
+        except Exception:
+            failed += 1
+            continue
+        found = raw.get("title") if isinstance(raw, dict) else None  # only the title is read
+        title = display_title(found, None) if isinstance(found, str) else None
+        if title:
+            await state.store.set_title(run_id, title)
+            updated += 1
+    return TitleBackfill(updated=updated, failed=failed)
