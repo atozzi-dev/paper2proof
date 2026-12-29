@@ -273,7 +273,7 @@ function RunPageInner({ id, replay }: { id: string; replay: boolean }) {
                 The conditions the paper states, against the ones this run used. A number counts only when it is
                 written in the code the run used; a choice is taken as the Coder declares it.
               </p>
-              <SetupTable setup={conditions?.setup ?? []} />
+              <SetupTable setup={conditions?.setup ?? []} finished={finished} />
               <p className="hand">one difference from the paper and the run drops to reduced scale: it can then confirm a gain, never accuse</p>
             </div>
           )}

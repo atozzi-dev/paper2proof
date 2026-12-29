@@ -189,9 +189,18 @@ export function AboutPage() {
         <p className="about-text">
           Set A is 10 small papers we wrote ourselves, with known true claims and planted false ones: all 16 claims were
           judged right, with 0 false accusations. A false accusation, a true claim reported as not reproduced, is the
-          error we guard against most. <span className="hand">real papers are next</span>
+          error we guard against most.
+        </p>
+        <p className="about-text">
+          Set B is 5 well-known real papers, run on 29 Dec 2026 on CPU: 4 runs finished and none accused a paper.
+          CatBoost&rsquo;s two claims, lower log loss than LightGBM and XGBoost, were reproduced at reduced scale. The
+          other three ran out of the 30-minute CPU budget before enough seeds finished, so they stay inconclusive, and
+          the KAN run stopped before its experiment ran. <span className="hand">bigger budgets are next</span>
         </p>
         <h3>Verdicts across all runs</h3>
+        <p className="muted small">
+          These include our test papers, whose planted false claims should come out not reproduced.
+        </p>
         {failed && <p className="muted">The statistics are not available right now.</p>}
         {stats && (
           <div className="table-wrap stats-table">

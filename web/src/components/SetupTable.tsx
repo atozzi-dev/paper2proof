@@ -2,9 +2,14 @@ import type { SetupRecord } from '../types/api'
 
 /** The conditions the paper states, against what the run used (app/orchestrator/setup_check.py):
  * a number counts only when it is written in the code; a choice is as the Coder declares it. */
-export function SetupTable({ setup }: { setup: readonly SetupRecord[] }) {
+export function SetupTable({ setup, finished }: { setup: readonly SetupRecord[]; finished: boolean }) {
   if (setup.length === 0) {
-    return <p className="muted">The setup is recorded once the results are analyzed.</p>
+    // A finished run with no setup predates the setup check (30 Oct 2026) or stopped before it.
+    return (
+      <p className="muted">
+        {finished ? 'This run did not record the paper’s setup.' : 'The setup is recorded once the results are analyzed.'}
+      </p>
+    )
   }
   return (
     <div className="table-wrap">

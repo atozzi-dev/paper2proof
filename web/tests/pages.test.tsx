@@ -241,6 +241,19 @@ describe('About', () => {
     expect(rule).not.toHaveTextContent('whole interval lies inside') // not the rule (verdict-engine.md, ABSOLUTE)
     const stats = await screen.findByRole('table', { name: 'Verdicts across all runs' })
     expect(within(stats).getByRole('row', { name: /Not reproduced under our conditions/ })).toHaveTextContent('2')
+    // Most "not reproduced" counts are our own test papers' planted false claims (A-63).
+    expect(results).toHaveTextContent('These include our test papers, whose planted false claims should come out not reproduced.')
+  })
+
+  it('states the Set B results on real papers, budget limits included', () => {
+    mockFetch((url) => (url === '/api/stats' ? json({ runs_by_verdict: {} }) : undefined))
+    window.location.hash = '#/about'
+    render(<App />)
+    const results = screen.getByRole('region', { name: 'How well it works' })
+    expect(results).toHaveTextContent('Set B is 5 well-known real papers, run on 29 Dec 2026')
+    expect(results).toHaveTextContent('CatBoost')
+    expect(results).toHaveTextContent('ran out of the 30-minute CPU budget')
+    expect(results).not.toHaveTextContent('real papers are next')
   })
 
   it('credits the bundled typefaces and links their licenses', async () => {
