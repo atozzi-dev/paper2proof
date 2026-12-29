@@ -384,12 +384,17 @@ async def test_a_gpu_run_refused_by_the_invite_leaves_the_run_without_a_grant(
 
 
 async def test_two_tries_of_one_run_racing_take_one_gpu_run(store: Store) -> None:
-    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=2)
-    await _gpu_run(store)
-    got = await asyncio.gather(*(store.consume_gpu_run(RUN, GPU_DAY) for _ in range(4)))
+    """A-60: CI on 2026-12-29 saw two racing tries count 2 GPU runs. Eight runs of one invite,
+    eight racing tries each: every run gets its grant and counts once."""
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=8)
+    runs = [f"r_01jb7z00000000000000000{i:03d}" for i in range(8)]
+    for run_id in runs:
+        await _gpu_run(store, run_id)
+    tries = [store.consume_gpu_run(run_id, GPU_DAY) for run_id in runs for _ in range(8)]
+    got = await asyncio.gather(*tries)
     assert all(got)
     [invite] = [i for i in await store.list_invites() if i.code_hash == GPU_INVITE]
-    assert invite.gpu_used_today == 1
+    assert invite.gpu_used_today == len(runs)
 
 
 async def test_a_read_cut_off_by_a_cancel_scope_leaves_the_pool_usable(store: Store) -> None:
