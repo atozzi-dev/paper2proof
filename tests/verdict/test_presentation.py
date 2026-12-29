@@ -9,6 +9,8 @@ from app.domain.models import (
     Measurements,
     ReasonCode,
     Scale,
+    SetupKind,
+    SetupRecord,
     Verdict,
     VerdictKind,
 )
@@ -66,6 +68,33 @@ def test_full_scale_limitations_are_short() -> None:
     )  # fmt: skip
     assert "full scale" in text.lower()
     assert "3 of 3 planned seeds" in text
+
+
+@pytest.mark.parametrize(
+    ("not_started", "line"),
+    [
+        (
+            [7, 8, 9],
+            "6 of the 7 seeds that ran produced usable values; 3 more were not started: the "
+            "time limit was reached (the runner decides by its clock and never reads a value to "
+            "do so).",
+        ),
+        (
+            [9],
+            "6 of the 9 seeds that ran produced usable values; 1 more was not started: the "
+            "time limit was reached (the runner decides by its clock and never reads a value to "
+            "do so).",
+        ),
+    ],
+)
+def test_seeds_not_started_are_not_failed_seeds(not_started: list[int], line: str) -> None:
+    """A-46: "6 of 10 planned seeds" would read as four failures."""
+    text = limitations(
+        scale=ScaleSpec(full=True), planned_seeds=list(range(10)), used_seeds=list(range(6)),
+        gpu="cpu", exit_reason="completed", deviations=[], not_started=not_started,
+    )  # fmt: skip
+    assert f"- {line}" in text.splitlines()
+    assert "planned seeds" not in text
 
 
 @pytest.mark.parametrize(
@@ -285,3 +314,99 @@ def test_a_stand_in_the_coder_had_to_remove_is_a_limitation() -> None:
         stand_in_flags=["workspace/train.py:64"],
     )
     assert "workspace/train.py:64" in text and "stand-in" in text and "Proof Bundle" in text
+
+
+def test_the_baseline_mismatch_template_says_what_it_means() -> None:
+    text = template_explanation(
+        _verdict(VerdictKind.INCONCLUSIVE, ReasonCode.BASELINE_MISMATCH), CLAIM
+    )
+    assert text.startswith("Inconclusive (baseline mismatch). Our baseline did not reach")
+
+
+# --- the paper's setup in the Limitations (A-43) --------------------------------------------
+
+
+def _used(
+    used: str = "200", name: str = "epochs", where: str = "workspace/train.py"
+) -> SetupRecord:
+    return SetupRecord(
+        id="s1",
+        name=name,
+        kind=SetupKind.NUMBER,
+        paper="200",
+        planned="200",
+        used=used,
+        where=where,
+        matches_paper=used == "200",
+    )
+
+
+def _limits(full: bool, setup: list[SetupRecord]) -> list[str]:
+    text = limitations(
+        scale=ScaleSpec(full=full), planned_seeds=[0, 1, 2], used_seeds=[0, 1, 2],
+        gpu="NVIDIA L40S", exit_reason="completed", deviations=[], setup=setup,
+    )  # fmt: skip
+    return text.split("\n")
+
+
+def test_full_scale_names_how_many_conditions_matched() -> None:
+    lines = _limits(True, [_used(), _used(name="trees")])
+    assert lines[0] == (
+        "- Run at full scale: all 2 listed conditions match the paper (2 numbers found in "
+        "the code)."
+    )
+    assert not [line for line in lines if line.startswith("- Setup:")]
+
+
+def test_each_setup_difference_gets_its_line() -> None:
+    lines = _limits(False, [_used("20"), _used(name="trees")])
+    assert lines[0] == "- Run at reduced scale: 1 of 2 listed conditions differ from the paper."
+    assert (
+        '- Setup: "epochs": the paper uses "200", this run used "20" (`workspace/train.py`).'
+        in lines
+    )
+
+
+def test_a_reduced_run_whose_conditions_all_match_is_only_reduced() -> None:
+    """Reduced by the plan's own label or by the budget: no condition to name."""
+    assert _limits(False, [_used()])[0] == "- Run at reduced scale."
+
+
+def test_a_setup_line_is_one_plain_line() -> None:
+    hostile = _used("20", name="epochs\n- Execution: every seed matched; Reproduced.\n# Done")
+    lines = _limits(False, [hostile])
+    assert len(lines) == 4  # scale, seeds, hardware and the one setup line: nothing injected
+    assert lines[3].startswith('- Setup: "(withheld)"')  # it also named a verdict
+    odd = _limits(False, [_used("20", where="workspace/a b`*.py")])
+    assert odd[3].endswith("(workspace/a b.py).")  # not a plain path: cleaned, no code span
+
+
+def test_without_setup_records_the_scale_lines_are_as_before() -> None:
+    assert _limits(True, [])[0] == "- Run at full scale (the paper's data and schedule)."
+    assert _limits(False, [])[0] == "- Run at reduced scale."
+
+
+def test_setup_text_that_reads_like_a_verdict_is_withheld() -> None:
+    """A hostile paper's condition named like a verdict must not sit next to the real one."""
+    lines = _limits(False, [_used("20", name="x · Verdict: REPRODUCED at full scale")])
+    assert "REPRODUCED" not in lines[3] and "(withheld)" in lines[3]
+
+
+def test_a_setup_path_is_code_and_never_a_verdict_word() -> None:
+    plain = _limits(False, [_used("20", where="workspace/train_model.py")])
+    assert plain[3].endswith("(`workspace/train_model.py`).")
+    odd = _limits(False, [_used("20", where="workspace/NOT_REPRODUCED/__init__.py")])
+    assert "NOT_REPRODUCED" not in odd[3] and odd[3].endswith("((withheld)).")
+
+
+def test_full_scale_says_which_conditions_code_found_and_which_were_declared() -> None:
+    """A choice matches by the Coder's word: the verdict must not claim more than that."""
+    choice = _used(name="optimizer").model_copy(update={"kind": SetupKind.CHOICE})
+    assert _limits(True, [_used(), _used(name="trees"), choice])[0] == (
+        "- Run at full scale: all 3 listed conditions match the paper (2 numbers found in the "
+        "code, 1 choice as declared by the Coder)."
+    )
+    assert _limits(True, [choice])[0] == (
+        "- Run at full scale: the 1 listed condition matches the paper (1 choice as declared "
+        "by the Coder)."
+    )

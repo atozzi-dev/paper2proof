@@ -1,7 +1,7 @@
 """Admin helper for the running endpoint: invites, gallery curation, drain and kill switch.
 
 Usage (docs/OPERATIONS.md):
-    uv run python -m app.admin_cli [--url URL] invite create [--quota N] [--expires ISO]
+    uv run python -m app.admin_cli [--url URL] invite create [--quota N] [--expires ISO] [--gpu N]
     uv run python -m app.admin_cli invite list
     uv run python -m app.admin_cli invite revoke (--id HEX | --code-stdin)
     uv run python -m app.admin_cli runs [--listed | --unlisted] [--limit N]
@@ -9,6 +9,7 @@ Usage (docs/OPERATIONS.md):
     uv run python -m app.admin_cli gallery remove RUN_ID
     uv run python -m app.admin_cli drain on|off
     uv run python -m app.admin_cli kill-switch on|off
+    uv run python -m app.admin_cli titles backfill
 
 The URL comes from --url or P2P_API_URL. The admin token comes from ADMIN_TOKEN or a prompt,
 never from the command line (shell history, process listings). Invite codes to revoke are read
@@ -47,6 +48,7 @@ def _parser() -> argparse.ArgumentParser:
     create = invite.add_parser("create", help="new invite code (printed once)")
     create.add_argument("--quota", type=int, default=DEFAULT_QUOTA, help="runs per day")
     create.add_argument("--expires", help="ISO 8601 expiry, e.g. 2026-12-15T00:00:00Z")
+    create.add_argument("--gpu", type=int, default=0, help="GPU runs per day (0: CPU only)")
     invite.add_parser("list", help="invites by hash prefix (never the codes)")
     revoke = invite.add_parser("revoke", help="expire an invite now")
     which = revoke.add_mutually_exclusive_group(required=True)
@@ -69,6 +71,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     remove = gallery.add_parser("remove", help="take a run down from the gallery")
     remove.add_argument("run_id")
+
+    titles = commands.add_parser("titles").add_subparsers(dest="action", required=True)
+    titles.add_parser("backfill", help="fill the titles of runs ingested before they were kept")
 
     for name in ("drain", "kill-switch"):
         toggle = commands.add_parser(name)
@@ -94,7 +99,11 @@ def _request(
         return (
             "POST",
             "/admin/invites",
-            {"quota_per_day": args.quota, "expires_at": args.expires},
+            {
+                "quota_per_day": args.quota,
+                "expires_at": args.expires,
+                "gpu_runs_per_day": args.gpu,
+            },
             {},
         )
     if args.command == "invite" and args.action == "list":
@@ -109,6 +118,8 @@ def _request(
         else:
             ident = str(args.id).lower()
         return "POST", "/admin/invites/revoke", {"id": ident}, {}
+    if args.command == "titles":
+        return "POST", "/admin/titles/backfill", None, {}
     if args.command == "runs":
         query = {"limit": str(args.limit)}
         if args.listed is not None:

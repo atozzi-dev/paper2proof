@@ -10,18 +10,28 @@ provider:
   # How reasoning on/off is sent: chat_template_kwargs | system_flag | none. Set from spike S-2.
   reasoning_toggle: chat_template_kwargs
 
+# Token Factory retired Nemotron 3 Super, Ultra and Nano on 2026-12-21 and recommends Nemotron
+# 3.5 Super VL (for Super and Ultra) and Nemotron 3.5 Lightning (for Nano). Super VL takes
+# reasoning on through chat_template_kwargs (checked on 2026-12-28, A-55). Super VL and Ultra as
+# the Coder re-read files or answered in prose until the turns ran out; SMOKE_TESTING now forces
+# a tool call after prose and caps reads in a row (READS_PER_CHANGE).
+# With reasoning on, the thinking counts as output: the Planner hit 8000 in 5 of 11 calls on
+# 2026-12-29 and its plan was cut off (A-61), hence the larger caps below.
 roles:
-  reader:  { match: "nemotron-3-super",    max_output: 8000, temperature: 0.1, reasoning: "off" }
-  coder:   { match: "nemotron-3-super",    max_output: 6000, temperature: 0.2, reasoning: "off" }
-  planner: { match: "nemotron-3-ultra",    max_output: 8000, temperature: 0.2, reasoning: "on", timeout_s: 300 }
-  judge:   { match: "nemotron-3-ultra",    max_output: 3000, temperature: 0.0, reasoning: "on", timeout_s: 300 }
+  reader:  { match: "nemotron-3.5-super-vl", max_output: 8000, temperature: 0.1, reasoning: "off" }
+  coder:   { match: "nemotron-3.5-super-vl", max_output: 6000, temperature: 0.2, reasoning: "off" }
+  planner: { match: "nemotron-3.5-super-vl", max_output: 24000, temperature: 0.2, reasoning: "on", timeout_s: 300 }
+  judge:   { match: "nemotron-3.5-super-vl", max_output: 8000, temperature: 0.0, reasoning: "on", timeout_s: 300 }
   vision:  { match: "nemotron-3.5-super-vl", max_output: 2000, temperature: 0.0, reasoning: "off" }  # S-2: no Nano Omni
-  utility: { match: "nemotron-3-nano-30b", max_output: 1500, temperature: 0.0, reasoning: "off" }
+  utility: { match: "nemotron-3_5-lightning", max_output: 4000, temperature: 0.0, reasoning: "off" }
 
+# A fallback is a different model. Super VL is the only large NVIDIA model left, so the roles
+# on it have none: retrying the same model is not a fallback. The Judge only writes the
+# explanation (it never decides the verdict), so Lightning can stand in for it.
 fallbacks:
-  planner: reader
-  judge: reader
-  coder: planner     # reader runs the same model as coder; fall back to a different one
+  planner: null
+  judge: utility
+  coder: null
   reader: null
   utility: null
   vision: null      # no text-only substitute: skip figure extraction and log a warning

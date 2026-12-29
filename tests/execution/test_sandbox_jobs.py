@@ -1023,3 +1023,79 @@ async def test_a_healthy_slow_upload_is_never_cut_short(
     api.upload_delay_s = 0.2
     await _backend(tmp_path, local, storage).submit(_spec())
     assert len(api.spawns) == 1
+
+
+async def test_the_index_knows_which_jobs_are_in_sandboxes(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    """The hybrid backend asks this to route status and cancel after a restart (A-47)."""
+    backend = _backend(tmp_path, local, storage)
+    handle = await backend.submit(_spec())
+    assert await backend.knows(handle.name)
+    assert not await backend.knows(f"p2p-exec-{SLUG}-3")
+    assert not await backend.knows("not a job name")
+
+
+def _fail_before_start(api: Api, uuid: str, error: str) -> None:
+    """Sandboxes, 2026-10-30: the instance failed while it was being set up, no exit code."""
+    api.ops[uuid]["status"] = "FAILED"
+    api.ops[uuid]["error"] = error
+    api.ops[uuid]["metadata"] = {**api.ops[uuid]["metadata"], "result": {}}
+
+
+DISK_FULL = "RemoteCallError('OSError', '28', 'No space left on device (os error 28)')"
+
+
+async def test_a_full_disk_before_the_program_ran_is_reported(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    """A-51: InterpretML's overlay filled the instance's disk before the script started."""
+    backend = _backend(tmp_path, local, storage)
+    handle = await backend.submit(_spec())
+    assert await backend.failure_reason(handle) is None  # not finished yet
+    _fail_before_start(api, handle.nebius_id, DISK_FULL)
+    assert await backend.status(handle) is JobState.FAILED
+    assert await backend.failure_reason(handle) == "disk_full"
+    again = _backend(tmp_path, local, storage)  # a restarted control plane reads the index
+    assert await again.failure_reason(handle) == "disk_full"
+
+
+@pytest.mark.parametrize(
+    "error", ["RemoteCallError('RuntimeError', 'image pull failed')", "", "ENOSPCX"]
+)
+async def test_other_failures_have_no_reason(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api, error: str
+) -> None:
+    backend = _backend(tmp_path, local, storage)
+    handle = await backend.submit(_spec())
+    _fail_before_start(api, handle.nebius_id, error)
+    assert await backend.status(handle) is JobState.FAILED
+    assert await backend.failure_reason(handle) is None
+
+
+async def test_a_program_that_filled_the_disk_itself_has_no_reason(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    """It exited with a code: its stderr tells the Coder, as for any failing script."""
+    backend = _backend(tmp_path, local, storage)
+    handle = await backend.submit(_spec())
+    api.finish(handle.nebius_id, status="FAILED", exit_code=1, outputs={"results.json": b"{}"})
+    api.ops[handle.nebius_id]["error"] = DISK_FULL
+    assert await backend.status(handle) is JobState.FAILED
+    assert await backend.failure_reason(handle) is None
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        ({"type": "OSError", "message": "No space left on device"}, "disk_full"),  # not a string
+        (None, None),
+        ("x" * 5000 + "No space left on device", None),  # past what is read: as before A-51
+    ],
+    ids=["object", "none", "far"],
+)
+def test_the_failure_is_read_from_a_bounded_error(error: object, reason: str | None) -> None:
+    from app.execution.sandbox_jobs import _failure
+
+    op = {"status": "FAILED", "error": error, "metadata": {"result": {}}}
+    assert _failure(op) == reason

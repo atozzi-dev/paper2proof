@@ -195,7 +195,24 @@ def test_readyz_reports_the_build_commit(tmp_path: Path) -> None:
     assert asyncio.run(check())["commit"] == "abc123"
 
 
+RUNNER_DIGESTS = ("sha256:" + "b" * 64, "sha256:" + "c" * 64)  # _prod's runner and runner-cpu
+
+
+def _config(tmp_path: Path) -> Path:
+    """The repo's config, with _prod's runner digests listed as built with the time target."""
+    config = tmp_path / "config"
+    if not config.exists():
+        shutil.copytree(ROOT / "config", config)
+        listed = "".join(f"  - {d}\n" for d in RUNNER_DIGESTS)
+        (config / "runner_images.yaml").write_text(
+            f"time_target:\n{listed}smoke_folder:\n  - {RUNNER_DIGESTS[1]}\n", encoding="utf-8"
+        )
+    return config
+
+
 def _prod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **values: object) -> Settings:
+    if "config_dir" not in values:
+        values["config_dir"] = _config(tmp_path)
     monkeypatch.setenv("NEBIUS_API_KEY", "k" * 20)
     monkeypatch.setenv("SESSION_KEY", SECRET_A)
     monkeypatch.setenv("ADMIN_TOKEN", SECRET_B)
@@ -209,6 +226,75 @@ def _prod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **values: object) -> 
         "p2p_bundle_key_id": "kms-key",
     }
     return _settings(tmp_path, p2p_env="prod", **{**execution, **values})
+
+
+# --- the runner must know the exec manifest's time target (A-46) -------------------------
+
+PRE_A46 = {  # the runner-cpu digests imported into Sandboxes before A-46
+    "sha256:4f4c1deb33969065aa534a4bfaefb4061d3d690e5f99f86da0478433befc6f52",
+    "sha256:95285e3553c63bb45c0723cd1bc1eccecb3cf290d7e9130b869dfb295d020803",
+}
+
+
+def test_prod_refuses_a_runner_from_before_the_time_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such a runner refuses every new manifest (exit 30), which users would read as the
+    paper's experiment failing, after the models were paid for: stop the start instead."""
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    old = "cr.example/p2p-runner@sha256:" + "d" * 64
+    with pytest.raises(main.ConfigError, match=r"sha256:d{64} .*runner_images\.yaml"):
+        main.prod_adapters(_prod(tmp_path, monkeypatch, **PROD_STORAGE, p2p_runner_image=old))
+
+
+def test_in_sandboxes_the_runner_cpu_must_know_the_time_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    settings = _sandboxed(tmp_path, monkeypatch)
+    (settings.config_dir / "runner_images.yaml").write_text("time_target: []\n", encoding="utf-8")
+    with pytest.raises(main.ConfigError, match=r"sha256:c{64} .*runner_images\.yaml"):
+        main.prod_adapters(settings)
+
+
+def test_the_guard_checks_the_runner_the_manifests_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not hybrid, so the manifests name P2P_RUNNER_IMAGE even with P2P_EXEC_BACKEND=sandboxes
+    (a misconfiguration build_runtime also refuses): that image is the one to check."""
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    monkeypatch.setattr(main.S3ArtifactStore, "connect", lambda **_: LocalArtifactStore(tmp_path))
+    monkeypatch.setattr(main, "kms_signer", lambda *_: FakeSigner())
+    old = "cr.example/p2p-runner@sha256:" + "d" * 64
+    settings = _prod(
+        tmp_path, monkeypatch, **PROD_STORAGE, p2p_runner_image=old, p2p_exec_backend="sandboxes"
+    )
+    with pytest.raises(main.ConfigError, match=r"sha256:d{64} .*runner_images\.yaml"):
+        main.prod_adapters(settings)
+
+
+def test_prod_refuses_a_runner_cpu_from_before_the_smoke_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A-50: such a runner-cpu puts the smoke subset where no script looks; the run-time echo
+    check would stop every run after one smoke run, so the start stops instead."""
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    settings = _prod(tmp_path, monkeypatch, **PROD_STORAGE)
+    path = settings.config_dir / "runner_images.yaml"
+    listed = "".join(f"  - {d}\n" for d in RUNNER_DIGESTS)
+    path.write_text(f"time_target:\n{listed}smoke_folder: []\n", encoding="utf-8")
+    with pytest.raises(main.ConfigError, match=r"P2P_RUNNER_CPU_IMAGE sha256:c{64} .*smoke"):
+        main.prod_adapters(settings)
+
+
+def test_no_runner_from_before_the_time_target_is_listed() -> None:
+    import yaml
+
+    data = yaml.safe_load((ROOT / "config" / "runner_images.yaml").read_text(encoding="utf-8"))
+    assert isinstance(data["time_target"], list)
+    assert not set(data["time_target"]) & PRE_A46
+    assert isinstance(data["smoke_folder"], list)  # A-50: built from A-50 or later only
+    assert set(data["smoke_folder"]) <= set(data["time_target"])
 
 
 def test_prod_refuses_unsigned_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -559,7 +645,7 @@ CPU_DIGEST = "sha256:" + "c" * 64
 def _sandboxed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **values: object) -> Settings:
     config = tmp_path / "config"
     if not config.exists():
-        shutil.copytree(ROOT / "config", config)
+        _config(tmp_path)
         image = f"  {CPU_DIGEST}: 11111111-2222-3333-4444-555555555555"
         (config / "sandbox_images.yaml").write_text(f"images:\n{image}\n", encoding="utf-8")
     fields: dict[str, object] = {
@@ -628,3 +714,207 @@ def test_sandboxes_are_for_the_hybrid_deploy_only(tmp_path: Path) -> None:
     settings = _settings(tmp_path, p2p_exec_backend="sandboxes")
     with pytest.raises(main.ConfigError, match="P2P_EXEC_BACKEND=sandboxes"):
         main.build_runtime(settings, adapters=main.dev_adapters)
+
+
+# --- GPU when needed (A-47, P2P_EXEC_BACKEND=auto) -----------------------------------------
+
+GPU_RUNNER = "cr.example/p2p-runner@sha256:" + "b" * 64
+
+
+def _auto(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **values: object) -> Settings:
+    fields: dict[str, object] = {
+        "p2p_exec_backend": "auto",
+        "p2p_subnet_exec": "vpcsubnet-exec",
+        "p2p_runner_image": GPU_RUNNER,
+        **values,
+    }
+    return _sandboxed(tmp_path, monkeypatch, **fields)
+
+
+def test_with_auto_exec_jobs_may_run_on_the_gpu_or_in_sandboxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = main.execution_config(_auto(tmp_path, monkeypatch), prod=True)
+    assert (config.exec_platform, config.exec_preset) == ("gpu-l40s-a", "1gpu-8vcpu-32gb")
+    assert config.exec_fallback == ("gpu-l40s-d", "1gpu-16vcpu-96gb")
+    assert config.cpu_exec == ("sandbox", "4vcpu-4gb")
+    assert (config.smoke_platform, config.smoke_preset) == config.cpu_exec
+    assert config.runner_image == GPU_RUNNER
+    assert config.runner_cpu_image.endswith("c" * 64)
+    assert config.subnet_exec == "vpcsubnet-exec"
+
+
+def test_with_auto_both_backends_are_built_and_exec_jobs_are_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    monkeypatch.setattr(main.S3ArtifactStore, "connect", lambda **_: LocalArtifactStore(tmp_path))
+    monkeypatch.setattr(main, "kms_signer", lambda *_: FakeSigner())
+    adapters = main.prod_adapters(_auto(tmp_path, monkeypatch))
+    assert isinstance(adapters.jobs, HybridJobBackend)
+    assert isinstance(adapters.jobs._sandbox, SandboxesJobBackend)
+    assert adapters.jobs._split_exec
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"p2p_runner_image": None}, "P2P_RUNNER_IMAGE"),
+        ({"p2p_subnet_exec": None}, "P2P_SUBNET_EXEC"),
+        ({"p2p_gpu_preemptible": None}, "P2P_GPU_PREEMPTIBLE"),
+        ({"smoke_executor": "sandboxes"}, "SMOKE_EXECUTOR=job"),
+        ({"tf_project_id": None}, "TF_PROJECT_ID"),
+        ({"p2p_runner_cpu_image": None}, "P2P_RUNNER_CPU_IMAGE"),
+        ({"p2p_gpu_preemptible": True}, "P2P_GPU_PREEMPTIBLE=false"),
+    ],
+)
+def test_auto_refuses_a_missing_gpu_or_sandboxes_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object], error: str
+) -> None:
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    with pytest.raises(main.ConfigError, match=error):
+        main.prod_adapters(_auto(tmp_path, monkeypatch, **change))
+
+
+@pytest.mark.parametrize(("listed", "missing"), [("c", "b"), ("b", "c")])
+def test_with_auto_both_runners_must_know_the_time_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listed: str, missing: str
+) -> None:
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    settings = _auto(tmp_path, monkeypatch)
+    (settings.config_dir / "runner_images.yaml").write_text(
+        f"time_target:\n  - sha256:{listed * 64}\n", encoding="utf-8"
+    )
+    variable = "P2P_RUNNER_IMAGE" if missing == "b" else "P2P_RUNNER_CPU_IMAGE"
+    with pytest.raises(
+        main.ConfigError, match=rf"{variable} sha256:{missing}{{64}} .*runner_images"
+    ):
+        main.prod_adapters(settings)
+
+
+def test_auto_is_for_the_hybrid_deploy_only(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, p2p_exec_backend="auto")
+    with pytest.raises(main.ConfigError, match="P2P_EXEC_BACKEND=auto"):
+        main.build_runtime(settings, adapters=main.dev_adapters)
+
+
+def test_planning_targets_follow_the_exec_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.orchestrator.steps.planning import PlanTargets, planning_targets
+
+    sandboxes = main.execution_config(_sandboxed(tmp_path, monkeypatch), prod=True)
+    auto = main.execution_config(_auto(tmp_path, monkeypatch), prod=True)
+    gpu = main.execution_config(_prod(tmp_path, monkeypatch, **HYBRID), prod=True)
+    cpu, l40s = ("sandbox", "4vcpu-4gb"), ("gpu-l40s-a", "1gpu-8vcpu-32gb")
+    assert planning_targets(sandboxes) == PlanTargets(cpu=cpu, gpu=None)
+    assert planning_targets(auto) == PlanTargets(cpu=cpu, gpu=l40s)
+    assert planning_targets(gpu) == PlanTargets(cpu=None, gpu=l40s)
+
+
+def test_auto_refuses_the_cpu_runner_as_its_gpu_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Minor 8: an L40S paid to run CPU torch."""
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    cpu = "cr.example/p2p-runner-cpu@sha256:" + "c" * 64
+    with pytest.raises(main.ConfigError, match=r"P2P_RUNNER_IMAGE .*P2P_RUNNER_CPU_IMAGE"):
+        main.prod_adapters(_auto(tmp_path, monkeypatch, p2p_runner_image=cpu))
+
+
+MODELS_URL = "https://api.tokenfactory.nebius.com/v1/models"
+WITHOUT_SUPER_VL = {"data": [m for m in MODELS["data"] if "super-vl" not in m["id"].lower()]}
+
+
+async def _ready(app: object) -> httpx.Response:
+    transport = httpx.ASGITransport(app=app)  # type: ignore[arg-type]
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return await client.get("/readyz")
+
+
+@respx.mock
+async def test_a_model_retired_while_running_turns_readyz_false(tmp_path: Path) -> None:
+    """Token Factory retired the Planner's model on 2026-12-21 while the service kept running,
+    and /readyz stayed green (A-58): the periodic re-check turns it false, and back."""
+    route = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr("k" * 20)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        assert (await _ready(app)).status_code == 200
+        route.mock(return_value=httpx.Response(200, json=WITHOUT_SUPER_VL))
+        await runtime.recheck_models()
+        ready = await _ready(app)
+        assert ready.status_code == 503 and ready.json()["checks"]["models"] is False
+        route.mock(return_value=httpx.Response(200, json=MODELS))
+        await runtime.recheck_models()
+        assert runtime.state.models_ready
+
+
+@respx.mock
+async def test_a_model_list_that_cannot_be_read_keeps_readiness(tmp_path: Path) -> None:
+    """A transient error reading the list says nothing about the models: readiness stays."""
+    route = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr("k" * 20)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        route.mock(return_value=httpx.Response(502))
+        await runtime.recheck_models()
+        assert runtime.state.models_ready
+
+
+@respx.mock
+async def test_a_role_resolving_to_another_model_is_not_ready(tmp_path: Path) -> None:
+    """The client keeps calling the IDs resolved at startup: a list where a role now resolves
+    to another ID means those calls will fail, so readiness goes false until a restart."""
+    route = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr("k" * 20)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        renamed = {
+            "data": [
+                {**m, "id": m["id"] + "-v2"} if "super-vl" in m["id"].lower() else m
+                for m in MODELS["data"]
+            ]
+        }
+        route.mock(return_value=httpx.Response(200, json=renamed))
+        await runtime.recheck_models()
+        assert not runtime.state.models_ready
+
+
+@respx.mock
+async def test_the_model_watch_runs_while_serving(tmp_path: Path) -> None:
+    respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr("k" * 20)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        names = {t.get_name() for t in asyncio.all_tasks()}
+        assert "models-watch" in names
+    assert "models-watch" not in {t.get_name() for t in asyncio.all_tasks() if not t.done()}
+
+
+@respx.mock
+async def test_a_malformed_model_list_keeps_readiness_and_the_watch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A 200 that is not a model list says nothing about the models either, and the watch
+    goes on; nothing logged carries the API key."""
+    key = "k" * 20
+    route = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr(key)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        route.mock(return_value=httpx.Response(200, content=b"<html>maintenance</html>"))
+        watch = asyncio.create_task(runtime.watch_models(every_s=0.01))
+        await asyncio.sleep(0.1)
+        assert not watch.done() and runtime.state.models_ready
+        watch.cancel()
+        route.mock(return_value=httpx.Response(401))
+        await runtime.recheck_models()
+        route.mock(return_value=httpx.Response(200, json={"data": []}))
+        await runtime.recheck_models()
+    assert not any(
+        "Traceback" in r.getMessage() or r.exc_info
+        for r in caplog.records
+        if "re-check" in r.getMessage()
+    )
+    assert key not in caplog.text

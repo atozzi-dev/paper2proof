@@ -40,7 +40,7 @@ from app.discovery.tavily import TavilyClient
 from app.domain.errors import P2PError
 from app.domain.models import ErrorCode, PackageReq, StepName
 from app.execution.backend import JobBackend
-from app.execution.config import ExecutionConfig
+from app.execution.config import ExecutionConfig, has_smoke_folder, has_time_target
 from app.execution.dev_docker import DevDockerBackend, LocalRunStorage
 from app.execution.fake_backend import FakeJobBackend
 from app.execution.hybrid import HybridJobBackend, HybridRunStorage, upload_run_dir
@@ -61,6 +61,7 @@ from app.ingestion.canaries import PaperRouter, load_canary_papers
 from app.models.client import (
     Completion,
     ModelClient,
+    ModelsConfig,
     StoreCallRecorder,
     TokenFactoryClient,
     load_models_config,
@@ -77,7 +78,7 @@ from app.orchestrator.steps.discovering import DiscoveringStep
 from app.orchestrator.steps.executing import ExecutingStep
 from app.orchestrator.steps.extracting_claims import ExtractingClaimsStep
 from app.orchestrator.steps.ingesting import IngestingStep
-from app.orchestrator.steps.planning import CPU_HARDWARE, GPU_HARDWARE, PlanningStep
+from app.orchestrator.steps.planning import PlanningStep, planning_targets
 from app.orchestrator.steps.provisioning import ProvisioningStep
 from app.orchestrator.steps.smoke_testing import SmokeTestingStep
 from app.orchestrator.steps.verdict import VerdictStep
@@ -92,6 +93,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CANARIES_DIR = ROOT / "eval" / "canaries"  # paper.tex + truth.yaml, also in the api image
 PLACEHOLDER = "local/{}@sha256:" + "0" * 64  # dev/test only: no job ever runs these
 PUBLIC_KEY = ROOT / "docs" / "bundle-public-key.pem"
+MODELS_RECHECK_S = 3600.0  # GET /v1/models costs no tokens (A-58)
 
 
 class ConfigError(RuntimeError):
@@ -216,6 +218,7 @@ def prod_adapters(settings: Settings) -> Adapters:
     hybrid = settings.p2p_execution == "hybrid"
     if hybrid:
         _check_hybrid(settings)
+    _check_runner(settings)  # after: an image not imported into Sandboxes says so first
     keys = settings.p2p_var_dir / "keys"  # written only once everything else is in place
     launcher_key = key_file(settings.job_launcher_auth_key, None, keys / "launcher.json")
     runtime_key = key_file(settings.runtime_auth_key, None, keys / "runtime.json")
@@ -272,24 +275,60 @@ def _sandbox_image(settings: Settings) -> str | None:
     )
 
 
+def _check_runner(settings: Settings) -> None:
+    """Every new exec manifest carries the time target (A-46). A runner image from before it
+    refuses them all (exit 30), which users would read as the paper's experiment failing after
+    the models were paid for: a stale digest stops the start instead (docs/DEPLOY.md, "When
+    the runner changes")."""
+    execution = execution_config(settings, prod=True)
+    sandboxed = execution.exec_platform == SANDBOX_PLATFORM  # runner_image is runner-cpu
+    images = [(execution.runner_image, "P2P_RUNNER_CPU_IMAGE" if sandboxed else "P2P_RUNNER_IMAGE")]
+    if execution.cpu_exec is not None:  # auto: a CPU target's manifests name runner-cpu
+        images.append((execution.runner_cpu_image, "P2P_RUNNER_CPU_IMAGE"))
+    for image, variable in images:
+        if not has_time_target(settings.config_dir / "runner_images.yaml", image):
+            digest = image.rsplit("@", 1)[-1]
+            raise ConfigError(
+                f"the exec runner {variable} {digest} predates this control plane's manifests "
+                "(A-46, A-47): rebuild the runner from this commit and list its digest in "
+                "config/runner_images.yaml (docs/DEPLOY.md)"
+            )
+    if not has_smoke_folder(settings.config_dir / "runner_images.yaml", execution.runner_cpu_image):
+        digest = execution.runner_cpu_image.rsplit("@", 1)[-1]
+        raise ConfigError(  # every smoke job runs on runner-cpu
+            f"the smoke runner P2P_RUNNER_CPU_IMAGE {digest} predates the smoke data folder "
+            "(A-50): rebuild runner-cpu from this commit and list its digest under smoke_folder "
+            "in config/runner_images.yaml (docs/DEPLOY.md)"
+        )
+
+
 def _check_hybrid(settings: Settings) -> None:
     """The hybrid deploy has no gateway and no CPU jobs (docs/specs/hybrid-deploy.md)."""
     if settings.gateway_instance_id:
         raise ConfigError("P2P_EXECUTION=hybrid has no gateway: unset GATEWAY_INSTANCE_ID")
     if settings.p2p_local_jobs_dir is None:
         raise ConfigError("P2P_EXECUTION=hybrid needs P2P_LOCAL_JOBS_DIR")
-    if exec_backend(settings) == "sandboxes":
+    backend = exec_backend(settings)
+    if backend == "auto" and settings.p2p_gpu_preemptible:  # a retry would double the GPU
+        raise ConfigError("P2P_EXEC_BACKEND=auto needs P2P_GPU_PREEMPTIBLE=false")
+    if backend == "auto" and settings.p2p_runner_image == settings.p2p_runner_cpu_image:
+        raise ConfigError(  # an L40S paid to run CPU torch
+            "P2P_EXEC_BACKEND=auto: P2P_RUNNER_IMAGE must be the GPU runner, not "
+            "P2P_RUNNER_CPU_IMAGE"
+        )
+    if backend in ("sandboxes", "auto"):  # auto: Sandboxes for CPU targets and smoke jobs
+        name = f"P2P_EXEC_BACKEND={backend}"
         if settings.smoke_executor != "job":  # smoke jobs, in Sandboxes, with the overlay
-            raise ConfigError("P2P_EXEC_BACKEND=sandboxes needs SMOKE_EXECUTOR=job")
+            raise ConfigError(f"{name} needs SMOKE_EXECUTOR=job")
         if not settings.tf_project_id:
-            raise ConfigError("P2P_EXEC_BACKEND=sandboxes needs TF_PROJECT_ID")
+            raise ConfigError(f"{name} needs TF_PROJECT_ID")
         if settings.nebius_api_key is None or not settings.nebius_api_key.get_secret_value():
-            raise ConfigError("P2P_EXEC_BACKEND=sandboxes needs NEBIUS_API_KEY")
+            raise ConfigError(f"{name} needs NEBIUS_API_KEY")
         if not settings.p2p_runner_cpu_image:
-            raise ConfigError("P2P_EXEC_BACKEND=sandboxes needs P2P_RUNNER_CPU_IMAGE")
+            raise ConfigError(f"{name} needs P2P_RUNNER_CPU_IMAGE")
         if _sandbox_image(settings) is None:
             raise ConfigError(
-                "P2P_EXEC_BACKEND=sandboxes: P2P_RUNNER_CPU_IMAGE is not imported into "
+                f"{name}: P2P_RUNNER_CPU_IMAGE is not imported into "
                 "Sandboxes (config/sandbox_images.yaml)"
             )
     elif settings.smoke_executor != "sandboxes":
@@ -312,7 +351,7 @@ def _hybrid_jobs(
     assert settings.p2p_local_jobs_dir and settings.p2p_provisioner_image  # noqa: S101
     root = settings.p2p_local_jobs_dir
     sandbox = None
-    if exec_backend(settings) == "sandboxes":
+    if exec_backend(settings) in ("sandboxes", "auto"):
         image = _sandbox_image(settings)
         key, project = settings.nebius_api_key, settings.tf_project_id
         if not (image and key and project and settings.p2p_runner_cpu_image):  # _check_hybrid
@@ -340,6 +379,7 @@ def _hybrid_jobs(
         local_buckets=root.resolve() / "buckets",
         upload=functools.partial(upload_run_dir, s3),
         sandbox=sandbox,
+        split_exec=exec_backend(settings) == "auto",  # A-47: GPU and CPU exec jobs
     )
 
 
@@ -380,6 +420,7 @@ def execution_config(settings: Settings, *, prod: bool) -> ExecutionConfig:
     }
     hybrid = settings.p2p_execution == "hybrid"
     sandboxed = hybrid and exec_backend(settings) == "sandboxes"
+    auto = hybrid and exec_backend(settings) == "auto"
     if hybrid:  # provision and fetch jobs run on this host: no provision subnet
         values.pop("subnet_provision")
     if sandboxed:  # smoke and exec jobs run runner-cpu in Sandboxes: no GPU image, no subnet
@@ -411,6 +452,14 @@ def execution_config(settings: Settings, *, prod: bool) -> ExecutionConfig:
                 "exec_fallback": None,
             }
         )
+    if auto:  # A-47: GPU targets on Nebius (exec subnet); CPU targets and smoke in Sandboxes
+        config.update(
+            subnet_provision=defaults["subnet_provision"],
+            smoke_platform=SANDBOX_PLATFORM,
+            smoke_preset=SANDBOX_PRESET,
+            cpu_exec=(SANDBOX_PLATFORM, SANDBOX_PRESET),
+        )
+        return ExecutionConfig.model_validate(config)
     if hybrid:  # no CPU quota: smoke jobs (the Sandboxes fallback) run on the GPU platform
         config.update(
             subnet_provision=defaults["subnet_provision"],
@@ -498,6 +547,8 @@ class Runtime:
     reaper: Reaper | None = None
     pinned_key: bytes | None = None  # the published signing key (docs/bundle-public-key.pem)
     _reaper_task: "asyncio.Task[None] | None" = None
+    _models_task: "asyncio.Task[None] | None" = None
+    _models_config: ModelsConfig | None = None  # read once at startup, re-used by the re-check
 
     async def probe_signing(self) -> None:
         """Sign once at startup and check it under the published key: a wrong key ID, a
@@ -524,6 +575,7 @@ class Runtime:
             log.warning("no NEBIUS_API_KEY: model calls fail with MODEL_UNAVAILABLE")
             return
         config = load_models_config(self.settings.config_dir / "models.yaml")
+        self._models_config = config
         try:
             listed = await fetch_models(self.http, config.provider.base_url, key)
             resolved = resolve_roles(listed, config)
@@ -544,10 +596,51 @@ class Runtime:
         self.models = self.late.client
         self.state.models_ready = True
 
+    async def recheck_models(self) -> None:
+        """Resolve every role again (A-58): a model retired while the service runs (Token
+        Factory, 2026-12-21) turns /readyz false. The client keeps the IDs resolved at
+        startup, so a role resolving to another ID is not ready either, until a restart. An
+        unreadable list says nothing about the models and leaves readiness as it is."""
+        client, key, config = self.late.client, self.settings.nebius_api_key, self._models_config
+        if not isinstance(client, TokenFactoryClient) or key is None or config is None:
+            return  # no routed models to re-check (dev without a key, or tests)
+        try:
+            listed = await fetch_models(self.http, config.provider.base_url, key)
+        except (httpx.HTTPError, ValueError, AttributeError, KeyError, TypeError) as err:
+            log.warning("model re-check: the list could not be read (%s)", type(err).__name__)
+            return
+        try:
+            resolved = resolve_roles(listed, config)
+        except RouterError as err:
+            log.error("model re-check: %s", err)
+            self.state.models_ready = False
+            return
+        moved = sorted(
+            role.value
+            for role, model in client.resolved.items()
+            if role not in resolved or resolved[role].model_id != model.model_id
+        )
+        if moved:
+            log.error("model re-check: roles resolve to other models now: %s", moved)
+        self.state.models_ready = not moved
+
+    async def watch_models(self, every_s: float = MODELS_RECHECK_S) -> None:
+        while True:
+            await asyncio.sleep(every_s)
+            try:
+                await self.recheck_models()
+            except Exception:  # the watch never dies; the next round tries again
+                log.exception("model re-check failed")
+
+    def start_model_watch(self) -> None:
+        if isinstance(self.late.client, TokenFactoryClient) and self._models_task is None:
+            self._models_task = asyncio.create_task(self.watch_models(), name="models-watch")
+
     async def close(self) -> None:
-        if self._reaper_task is not None:
-            self._reaper_task.cancel()
-            await asyncio.gather(self._reaper_task, return_exceptions=True)
+        for task in (self._reaper_task, self._models_task):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         await self.orchestrator.shutdown()
         await self.http.aclose()
         if self.cpu_pool is not None:
@@ -565,8 +658,9 @@ def build_runtime(
     prod = settings.p2p_env == "prod"
     if not prod and settings.p2p_execution == "hybrid":
         raise ConfigError("P2P_EXECUTION=hybrid is a prod deploy (docs/specs/hybrid-deploy.md)")
-    if settings.p2p_execution != "hybrid" and exec_backend(settings) == "sandboxes":
-        raise ConfigError("P2P_EXEC_BACKEND=sandboxes runs in the hybrid deploy only")
+    backend = exec_backend(settings)
+    if settings.p2p_execution != "hybrid" and backend in ("sandboxes", "auto"):
+        raise ConfigError(f"P2P_EXEC_BACKEND={backend} runs in the hybrid deploy only")
     if prod and settings.p2p_job_backend != "fake":
         raise ConfigError("P2P_JOB_BACKEND=docker is for dev canaries only, never in prod")
     built = (adapters or (prod_adapters if prod else dev_adapters))(settings)
@@ -614,6 +708,7 @@ def build_runtime(
         bundles=built.bundles,
         signer=built.signer,
         runner_image=execution.runner_image,
+        runner_cpu_image=execution.runner_cpu_image,  # A-47: runs judged in Sandboxes
         known_secrets=known_secrets(settings),
         public_key_pem=public_key,
         commit=settings.p2p_build_commit,
@@ -641,8 +736,7 @@ def build_runtime(
             artifacts,
             cloud,
             preemptible=execution.preemptible_gpu,
-            exec_on=(execution.exec_platform, execution.exec_preset),
-            hardware=GPU_HARDWARE if execution.exec_platform.startswith("gpu-") else CPU_HARDWARE,
+            targets=planning_targets(execution),  # A-47: CPU, GPU or both
             package_check=package_check,
             dataset_check=HfDatasets(store, http).check,
         ),
@@ -656,13 +750,14 @@ def build_runtime(
             lm,
             artifacts,
             storage,
-            lambda ctx, archives: build_smoke_executor(
+            lambda ctx, archives, folder: build_smoke_executor(
                 smoke_options,
                 ctx,
                 archives=archives,
                 storage=storage,
                 config=execution,
                 cloud=cloud,
+                smoke_folder=folder,
             ),
             tavily=tavily,
         ),
@@ -712,6 +807,7 @@ def create(runtime: Runtime) -> FastAPI:
             await runtime.probe_signing()
             resumed = await runtime.orchestrator.resume_all()
             runtime.start_reaper()
+            runtime.start_model_watch()
         except BaseException:
             await runtime.close()  # runs already resumed stop; nothing serves half-started
             raise

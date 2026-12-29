@@ -1,8 +1,11 @@
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest import mock
 
 import httpx
+import pytest
 
 from app.api.main import AppState
 from app.api.openapi_export import build
@@ -144,6 +147,7 @@ async def test_every_new_admin_route_needs_the_token(client: httpx.AsyncClient) 
         ("POST", "/admin/invites", {}),
         ("POST", "/admin/invites/revoke", {"id": "ab" * 6}),
         ("POST", f"/admin/gallery/{run_id}", {"listed": False}),
+        ("POST", "/admin/titles/backfill", None),
     ]
     for method, path, body in calls:
         response = await client.request(method, path, json=body, headers={"X-Admin-Token": "x"})
@@ -162,10 +166,9 @@ async def test_admin_routes_are_not_in_the_public_schema() -> None:
 async def test_invite_creation_returns_the_code_once(
     client: httpx.AsyncClient, other_client: httpx.AsyncClient
 ) -> None:
+    expires = (datetime.now(UTC) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     response = await client.post(
-        "/admin/invites",
-        json={"quota_per_day": 2, "expires_at": "2026-12-15T00:00:00Z"},
-        headers=HEAD,
+        "/admin/invites", json={"quota_per_day": 2, "expires_at": expires}, headers=HEAD
     )
     assert response.status_code == 201
     code = response.json()["code"]
@@ -191,6 +194,8 @@ async def test_invites_are_listed_without_their_codes_and_can_be_revoked(
             "used_on": None,
             "expires_at": None,
             "active": True,
+            "gpu_runs_per_day": 0,  # CPU only unless the admin says so (A-47)
+            "gpu_used_today": 0,
         }
     ]
     revoked = await client.post("/admin/invites/revoke", json={"id": digest[:12]}, headers=HEAD)
@@ -235,3 +240,69 @@ async def test_admin_failures_are_rate_limited(client: httpx.AsyncClient) -> Non
     ]
     assert codes[:10] == [401] * 10
     assert 429 in codes[10:]
+
+
+async def test_an_invite_may_allow_gpu_runs(client: httpx.AsyncClient) -> None:
+    code = (await client.post("/admin/invites", json={"gpu_runs_per_day": 2}, headers=HEAD)).json()[
+        "code"
+    ]
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    listing = (await client.get("/admin/invites", headers=HEAD)).json()
+    assert [i["gpu_runs_per_day"] for i in listing if i["id"] == digest[:12]] == [2]
+
+
+@pytest.mark.parametrize("gpu", [-1, 21])
+async def test_a_gpu_quota_out_of_range_is_refused(client: httpx.AsyncClient, gpu: int) -> None:
+    response = await client.post("/admin/invites", json={"gpu_runs_per_day": gpu}, headers=HEAD)
+    assert response.status_code == 400  # validation errors are 400 here (app/api/main.py)
+
+
+async def test_titles_are_backfilled_from_the_ingested_paper(
+    client: httpx.AsyncClient, store: Store, state: AppState, tmp_path: Any
+) -> None:
+    """Runs ingested before migration 0008 have no title: the admin fills it from the paper
+    INGESTING kept, cleaned as INGESTING does now."""
+    from app.storage.artifacts import LocalArtifactStore
+
+    state.artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    old, new, none = (
+        "r_01jb7z0000000000000000000e",
+        "r_01jb7z0000000000000000000f",
+        ("r_01jb7z0000000000000000000g"),
+    )
+    for run_id in (old, new, none):
+        await store.create_run(run_id, "2106.09685", created_by=None, claim_hint=None, budget={})
+    await store.set_title(new, "Already Set")
+    paper = {"arxiv_id": "2106.09685", "sha256": "d" * 64, "title": "LoRA: \\emph{Low}-Rank",
+             "sections": [], "tables": [], "source_kind": "pdf"}  # fmt: skip
+    state.artifacts.put_json(f"runs/{old}/ingested.json", paper)
+    response = await client.post("/admin/titles/backfill", headers=HEAD)
+    assert response.status_code == 200
+    assert response.json() == {"updated": 1, "failed": 0}
+    titles = {r: (await store.get_run(r)).title for r in (old, new, none)}  # type: ignore[union-attr]
+    from app.ingestion.title import display_title
+
+    assert titles == {old: display_title(paper["title"], None), new: "Already Set", none: None}
+    assert titles[old] and "emph" not in titles[old]
+
+
+async def test_a_backfill_skips_what_it_cannot_read_and_counts_it(
+    client: httpx.AsyncClient, store: Store, state: AppState, tmp_path: Any
+) -> None:
+    """A paper file that isn't an object, a storage error: counted, never a half-done 500."""
+    from app.storage.artifacts import LocalArtifactStore
+
+    class Flaky(LocalArtifactStore):
+        def get_json(self, key: str) -> Any:
+            if "r_01jb7z0000000000000000000i" in key:
+                raise OSError("throttled")
+            return super().get_json(key)
+
+    state.artifacts = Flaky(tmp_path / "artifacts")
+    runs = ("r_01jb7z0000000000000000000h", "r_01jb7z0000000000000000000i")
+    for run_id in runs:
+        await store.create_run(run_id, "2106.09685", created_by=None, claim_hint=None, budget={})
+    state.artifacts.put_json(f"runs/{runs[0]}/ingested.json", ["not", "a", "paper"])  # type: ignore[arg-type]
+    response = await client.post("/admin/titles/backfill", headers=HEAD)
+    assert response.status_code == 200
+    assert response.json() == {"updated": 0, "failed": 1}

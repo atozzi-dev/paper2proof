@@ -240,3 +240,75 @@ def test_an_unlisted_repo_archive_is_ignored(tmp_path: Path) -> None:
     EXTRACTED.clear()
     _run(path, mnt, tmp_path)
     assert [name for name, _ in EXTRACTED] == ["overlay.tar.zst"]
+
+
+def _smoke_data(tmp_path: Path, **overrides: Any) -> tuple[Path, Path]:
+    archives = {"overlay": "a" * 64, "repo": None, "data": [{"name": "smoke", "sha256": "c" * 64}]}
+    path, mnt = _setup(tmp_path, archives=archives, **overrides)
+    (mnt / "staging" / "data").mkdir()
+    (mnt / "staging" / "data" / "smoke.tar.zst").write_bytes(b"")
+    return path, mnt
+
+
+def test_the_subset_goes_to_its_dataset_folder(tmp_path: Path) -> None:
+    """A-50: the smoke run reads the subset where the exec job reads the whole dataset."""
+    seen: list[Path] = []
+    path, mnt = _smoke_data(tmp_path, smoke_folder="ylecun__mnist")
+    code = smoke.run(
+        path,
+        mnt=mnt,
+        work=tmp_path / "work",
+        extract=lambda archive, dest, sha: seen.append(dest) or dest.mkdir(parents=True),
+    )
+    assert code == 0
+    assert seen[-1] == tmp_path / "work" / "data" / "ylecun__mnist"
+    assert not (tmp_path / "work" / "data" / "smoke").exists()
+
+
+def test_without_a_folder_the_subset_stays_where_it_was(tmp_path: Path) -> None:
+    seen: list[Path] = []
+    path, mnt = _smoke_data(tmp_path)
+    smoke.run(
+        path,
+        mnt=mnt,
+        work=tmp_path / "work",
+        extract=lambda archive, dest, sha: seen.append(dest) or dest.mkdir(parents=True),
+    )
+    assert seen[-1] == tmp_path / "work" / "data" / "smoke"
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        "..", ".", "../etc", "a/b", "a\\b", "", ".hidden", "x" * 202, 7, None, "a\nb", "abc\n",
+        # non-ASCII lookalikes: an e with an accent, an Arabic-Indic digit, the Kelvin sign,
+        # a fullwidth m and a zero-width space (built with chr: the source stays ASCII)
+        "caf" + chr(0xE9), chr(0x661), chr(0x212A), chr(0xFF4D) + "nist", "mnist" + chr(0x200B),
+    ],
+)  # fmt: skip
+def test_an_invalid_smoke_folder_is_a_contract_error(tmp_path: Path, folder: object) -> None:
+    calls: list[Path] = []
+    path, mnt = _smoke_data(tmp_path, smoke_folder=folder)
+    code = smoke.run(path, mnt=mnt, work=tmp_path / "work", extract=lambda a, d, s: calls.append(d))
+    assert code == 30
+    assert calls == []  # refused before any extraction
+    assert not (mnt / "smoke" / "3" / "result.json").exists()
+
+
+def test_the_longest_folder_name_is_accepted(tmp_path: Path) -> None:
+    path, mnt = _smoke_data(tmp_path, smoke_folder="x" * 201)
+    assert _run(path, mnt, tmp_path)["exit_code"] == 0
+
+
+def test_the_runner_reports_where_the_subset_went(tmp_path: Path) -> None:
+    """The control plane stops the run when a runner from before A-50 ignored the folder."""
+    path, mnt = _smoke_data(tmp_path, smoke_folder="ylecun__mnist")
+    assert _run(path, mnt, tmp_path)["data_folder"] == "ylecun__mnist"
+    path, mnt = _smoke_data(tmp_path / "old")
+    assert "data_folder" not in _run(path, mnt, tmp_path / "old")
+
+
+def test_the_folder_pattern_is_the_control_plane_s() -> None:
+    from app.domain.contracts import ARCHIVE_NAME_PATTERN
+
+    assert smoke.FOLDER.pattern == ARCHIVE_NAME_PATTERN

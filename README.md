@@ -65,14 +65,14 @@ listed next to it. It is a statement about our run, never about the authors.
 ```mermaid
 flowchart LR
     A["arXiv ID"] --> I["Ingest<br/>LaTeX / PDF"]
-    I --> C["Extract claims<br/>Super + Super VL"]
-    C --> D["Find the code<br/>HF Papers + Tavily + Nano"]
-    D --> P["Plan<br/>Ultra"]
+    I --> C["Extract claims<br/>Super VL"]
+    C --> D["Find the code<br/>HF Papers + Tavily + Lightning"]
+    D --> P["Plan<br/>Super VL, reasoning"]
     P --> PR["Provision<br/>locked-down container"]
-    PR --> S["Write and smoke-test<br/>Super, Sandbox offline"]
+    PR --> S["Write and smoke-test<br/>Super VL, Sandbox offline"]
     S --> E["Run 3+ seeds<br/>Sandbox offline, CPU"]
     E --> V["Verdict<br/>pure function"]
-    V --> J["Explain<br/>Ultra"]
+    V --> J["Explain<br/>Super VL, reasoning"]
     J --> B["Signed Proof Bundle"]
 ```
 
@@ -145,6 +145,17 @@ are in the code, and most have their own tests.
   *Inconclusive* (`IMPLAUSIBLE_GAP`), never an accusation: that is a broken experiment, a
   stand-in or a unit mismatch, not a wrong claim. This holds for absolute claims, and for
   relative claims when the paper states the method's own value and the run is at full scale.
+  For a relative claim whose paper gives both the method's value and the gain, a baseline
+  measured worse than the paper's own also stops an accusation (`BASELINE_MISMATCH`): a run
+  below the paper's level cannot accuse it.
+- **Fidelity check.** Full scale is derived by code, never a label a model writes. The Planner
+  lists up to 8 conditions the paper states (training length, model size, data and split,
+  optimizer, hyperparameter search), and at the end the Coder declares what its script uses
+  for each one. Code compares: a number against the paper's value, and it must be written in
+  the file the Coder cites; a choice the paper states in words counts by the Coder's
+  declaration. Any difference, or a plan with nothing to check, makes the run *reduced
+  scale*, which can never read *Not reproduced*, and every difference is named in the
+  verdict's Limitations ("epochs: the paper uses 200, this run used 20").
 - **Signed bundles.** Every file of the Proof Bundle is hashed into its manifest, scanned for
   secrets before packing, and the manifest's hash is signed with an asymmetric Nebius KMS key
   (ECDSA P-256) whose public key is in the repository.
@@ -160,12 +171,16 @@ where it pays off.
 
 | Role | Model | Used for |
 |---|---|---|
-| Reader | Nemotron 3 Super 120B-A12B | Extracting claims from the full paper text (up to 256K tokens of context) |
+| Reader | Nemotron 3.5 Super VL | Extracting claims from the full paper text (up to 1M tokens of context) |
 | Vision | Nemotron 3.5 Super VL | Reading tables and figures from PDF pages |
-| Utility | Nemotron 3 Nano 30B-A3B | Ranking repository candidates, repairing invalid JSON |
-| Planner | Nemotron 3 Ultra 550B-A55B, reasoning on | Planning the experiment within the budget |
-| Coder | Nemotron 3 Super 120B-A12B | Writing and fixing the experiment through tool calls |
-| Judge | Nemotron 3 Ultra 550B-A55B, reasoning on | Explaining the verdict (never deciding it) |
+| Utility | Nemotron 3.5 Lightning | Ranking repository candidates, repairing invalid JSON |
+| Planner | Nemotron 3.5 Super VL, reasoning on | Planning the experiment within the budget |
+| Coder | Nemotron 3.5 Super VL | Writing and fixing the experiment through tool calls |
+| Judge | Nemotron 3.5 Super VL, reasoning on | Explaining the verdict (never deciding it) |
+
+Token Factory retired Nemotron 3 Super, Ultra and Nano on 2026-12-21. The Reader, the Coder, the
+Planner and the Judge moved to Nemotron 3.5 Super VL, and the Utility role to Nemotron 3.5
+Lightning: the replacements Token Factory recommends. The Planner and the Judge keep reasoning on.
 
 Model IDs are not hardcoded: [`config/models.yaml`](config/models.yaml) maps roles to models,
 resolved against `GET /v1/models` at startup, and the process refuses to start if a role is
@@ -173,7 +188,7 @@ ambiguous or missing.
 
 **Where Token Factory accelerated the work**
 
-- **One API for every model size.** Switching a role from Ultra to Super or Nano is a one-line
+- **One API for every model size.** Switching a role from one model to another is a one-line
   config change, which is how we tuned cost against quality per role.
 - **OpenAI compatibility.** The standard `openai` SDK, tool calling and the reasoning switch
   (`chat_template_kwargs`) worked unchanged, so the client is a thin layer with retries,
@@ -188,7 +203,7 @@ ambiguous or missing.
 ## Tavily
 
 Tavily finds what the paper does not link. When neither the arXiv abstract nor Hugging Face
-Papers names an official repository, Tavily search finds candidates, and Nano ranks them.
+Papers names an official repository, Tavily search finds candidates, and Lightning ranks them.
 A repository found this way is marked `official: false` in the plan. The Coder also uses Tavily
 to search library documentation while it fixes a failing smoke run. Both uses are capped per
 run and per day.
@@ -314,7 +329,10 @@ docker container prune --filter label=p2p-dev=1
 
 On Windows, keep the checkout under your own user profile, or restrict `var\jobs` to your
 account (`icacls var\jobs /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"`): a folder such as
-`C:\Projects` lets every local account write there.
+`C:\Projects` lets every local account write there. Run `make` from Git Bash (`>>` in Windows
+PowerShell writes `.env` in UTF-16). With docker jobs, `make dev` starts uvicorn without
+`--reload`: on Windows its reloader needs an event loop that cannot start the docker CLI, and
+every job would fail. Restart it after changing the code.
 
 ### Deploying
 

@@ -269,6 +269,45 @@ def test_reproduce_rejects_unsafe_values() -> None:
         render_reproduce(manifest, "registry.example/x:latest", run_id=RUN)
 
 
+TIMED = {"seeds": list(range(10)), "min_seeds": 3, "target_seconds": 600}
+
+
+def test_a_replay_runs_the_seeds_that_ran() -> None:
+    """A-46: on a slower machine the time rule would run fewer seeds than the judged job."""
+    manifest = ExecManifest.model_validate({**exec_manifest("e" * 64), **TIMED})
+    script = render_reproduce(manifest, RUNNER, run_id=RUN, seeds=list(range(7))).decode()
+    assert '  "$RUNNER_IMAGE" --seeds 0,1,2,3,4,5,6\n' in script
+    assert "{{" not in script
+
+
+def test_a_manifest_from_before_the_time_rule_replays_without_the_flag() -> None:
+    """Its runner image (the manifest's digest) does not know --seeds."""
+    manifest = ExecManifest.model_validate(exec_manifest("e" * 64))
+    for seeds in (None, [0, 1, 2]):
+        script = render_reproduce(manifest, RUNNER, run_id=RUN, seeds=seeds).decode()
+        assert "--seeds" not in script and '  "$RUNNER_IMAGE"\n' in script
+
+
+@pytest.mark.parametrize("seeds", [[], [1], [0, 0], [0, 2], list(range(11))])
+def test_replay_seeds_must_start_the_manifest_seeds(seeds: list[int]) -> None:
+    manifest = ExecManifest.model_validate({**exec_manifest("e" * 64), **TIMED})
+    with pytest.raises(ValueError):
+        render_reproduce(manifest, RUNNER, run_id=RUN, seeds=seeds)
+
+
+async def test_the_replay_runs_the_seeds_the_judged_attempt_ran(
+    run: Run, signer: FakeSigner
+) -> None:
+    prefix = f"runs/{RUN}"
+    manifest = run.artifacts.get_json(f"{prefix}/exec_manifest_1.json")
+    run.artifacts.put_json(f"{prefix}/exec_manifest_1.json", {**manifest, **TIMED})
+    analysis = run.artifacts.get_json(f"{prefix}/analysis_1.json")
+    analysis["analysis"]["seeds_not_started"] = [7, 8, 9]
+    run.artifacts.put_json(f"{prefix}/analysis_1.json", analysis)
+    files = await _files(run, signer)
+    assert '"$RUNNER_IMAGE" --seeds 0,1,2,3,4,5,6' in files["reproduce.sh"].decode()
+
+
 def test_secret_scan_and_redaction() -> None:
     known = (b"sup3r-s3cret-value",)
     assert find_secrets(b"nothing here", known) is False
@@ -361,3 +400,92 @@ def test_json_escaped_known_secrets_are_found() -> None:
 )
 def test_more_token_shapes_are_found(token: bytes) -> None:
     assert find_secrets(b"x " + token + b" y")
+
+
+# --- GPU when needed (A-47): the runner the judged job ran, and why it was the CPU -------
+
+RUNNER_CPU = "registry.example/p2p/p2p-runner-cpu@sha256:" + "2" * 64
+
+
+async def _built(run: Run, **kwargs: Any) -> dict[str, bytes]:
+    await run.bundler(None, **kwargs).build(run.ctx)
+    stored = await run.bundles.get(RUN)
+    assert stored is not None
+    return read_archive(stored)
+
+
+def _judged_on(run: Run, platform: str) -> None:
+    key = f"runs/{RUN}/execution_1.json"
+    execution = run.artifacts.get_json(key)
+    execution["hardware"] = {"platform": platform, "preset": "x", "preemptible": False}
+    run.artifacts.put_json(key, execution)
+
+
+async def test_a_run_judged_in_a_sandbox_replays_with_the_cpu_runner(run: Run) -> None:
+    _judged_on(run, "sandbox")
+    files = await _built(run, runner_cpu_image=RUNNER_CPU)
+    image = RUNNER_CPU.split("@")[0] + "@sha256:" + "0" * 64  # the manifest's digest
+    assert _manifest(files)["images"] == {"runner": image}
+    assert f"RUNNER_IMAGE={image}" in files["reproduce.sh"].decode()
+
+
+async def test_a_run_judged_on_a_gpu_replays_with_the_gpu_runner(run: Run) -> None:
+    _judged_on(run, "gpu-l40s-a")
+    files = await _built(run, runner_cpu_image=RUNNER_CPU)
+    assert _manifest(files)["images"] == {"runner": RUNNER.split("@")[0] + "@sha256:" + "0" * 64}
+
+
+async def test_without_a_cpu_runner_the_bundle_names_the_runner_as_before(run: Run) -> None:
+    _judged_on(run, "sandbox")  # P2P_EXEC_BACKEND=sandboxes: the one runner is runner-cpu
+    files = await _built(run)
+    assert _manifest(files)["images"] == {"runner": RUNNER.split("@")[0] + "@sha256:" + "0" * 64}
+
+
+async def test_the_bundle_says_why_a_gpu_run_ran_on_cpu_and_keeps_its_cpu_attempt(
+    run: Run,
+) -> None:
+    record = {
+        "reason": "NO_CAPACITY",
+        "message": "no GPU was free within 10 minutes: the CPU plan runs instead",
+        "at": "2026-11-16T00:00:00Z",
+        "gpu_attempt": 1,
+    }
+    run.artifacts.put_json(f"runs/{RUN}/gpu_fallback.json", record)
+    execution = run.artifacts.get_json(f"runs/{RUN}/execution_1.json")
+    run.artifacts.put_json(f"runs/{RUN}/execution_3.json", execution)
+    files = await _built(run)
+    assert json.loads(files["gpu_fallback.json"])["reason"] == "NO_CAPACITY"
+    assert "results/3/execution.json" in files
+
+
+async def test_a_run_that_never_fell_back_has_no_fallback_record(run: Run) -> None:
+    files = await _built(run)
+    assert "gpu_fallback.json" not in files
+    assert not any("gpu_fallback" in p for p in _manifest(files).get("omitted", {}))
+
+
+async def test_the_bundle_names_the_runner_the_execution_recorded(run: Run) -> None:
+    """Minor 9: a GPU run bundled after a rollback to Sandboxes still names the GPU runner."""
+    _judged_on(run, "gpu-l40s-a")
+    key = f"runs/{RUN}/execution_1.json"
+    execution = run.artifacts.get_json(key)
+    execution["runner_image"] = "registry.example/p2p/p2p-gpu-runner@sha256:" + "3" * 64
+    run.artifacts.put_json(key, execution)
+    files = await _built(run, runner_cpu_image=RUNNER_CPU)
+    assert _manifest(files)["images"] == {
+        "runner": "registry.example/p2p/p2p-gpu-runner@sha256:" + "0" * 64
+    }
+
+
+async def test_the_bundle_carries_the_paper_s_title_cleaned(run: Run) -> None:
+    """The title is paper text: the bundle shows it as the pages do, never raw."""
+    from app.ingestion.title import display_title
+
+    key = f"runs/{RUN}/ingested.json"
+    paper = run.artifacts.get_json(key)
+    paper["title"] = "A \\textbf{Bold}\u202e Title\x07"
+    run.artifacts.put_json(key, paper)
+    files = await _built(run)
+    shown = json.loads(files["paper/metadata.json"])["title"]
+    assert shown == display_title(paper["title"], None)
+    assert "\u202e" not in shown and "textbf" not in shown

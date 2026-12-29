@@ -1,9 +1,11 @@
 """Persistence API used by the orchestrator, API and reaper. One writer process (the endpoint)."""
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, cast
 
+import anyio
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import Update, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -57,12 +59,14 @@ class RunRecord(_Record):
     created_by: str | None
     claim_hint: str | None
     budget: dict[str, Any]
+    invite_hash: str | None = None  # None: created before A-47 (never a GPU)
     listed: bool
     approval: str | None
     verdict_summary: str | None
     paper_sha256: str | None
     created_at: datetime
     finished_at: datetime | None
+    title: str | None = None  # the paper's, cleaned at ingestion (app/ingestion/title.py)
 
 
 def _run_record(row: Run) -> RunRecord:
@@ -74,12 +78,14 @@ def _run_record(row: Run) -> RunRecord:
         created_by=row.created_by,
         claim_hint=row.claim_hint,
         budget=row.budget_json,
+        invite_hash=row.invite_hash,
         listed=row.listed,
         approval=row.approval,
         verdict_summary=row.verdict_summary,
         paper_sha256=row.paper_sha256,
         created_at=row.created_at,
         finished_at=row.finished_at,
+        title=row.title,
     )
 
 
@@ -139,6 +145,9 @@ class InviteRecord(_Record):
     used_today: int
     used_on: date | None
     expires_at: datetime | None
+    gpu_runs_per_day: int = 0
+    gpu_used_today: int = 0
+    gpu_used_on: date | None = None
 
     def active(self, now: datetime) -> bool:
         expires = self.expires_at
@@ -157,8 +166,16 @@ class Store:
         self.engine = engine
         self._sessions = async_sessionmaker(engine, expire_on_commit=False)
 
-    def _session(self) -> AsyncSession:
-        return self._sessions()
+    @asynccontextmanager
+    async def _session(self) -> AsyncIterator[AsyncSession]:
+        """A session no cancellation can cut off halfway. Starlette ends an SSE stream whose
+        client went away with an anyio cancel scope, and that scope cancels every await inside
+        it, the pool's own cleanup included: the connection was then left dead in the pool
+        ("no active connection" on the next request) or its close hung. A store call is short
+        (busy_timeout bounds a write at 5 s), so the cancellation lands right after it."""
+        with anyio.CancelScope(shield=True):
+            async with self._sessions() as session:
+                yield session
 
     # --- runs ------------------------------------------------------------------------
 
@@ -170,6 +187,7 @@ class Store:
         created_by: str | None,
         claim_hint: str | None,
         budget: dict[str, Any],
+        invite_hash: str | None = None,
     ) -> None:
         async with self._session() as s, s.begin():
             s.add(
@@ -178,6 +196,7 @@ class Store:
                     arxiv_id=arxiv_id,
                     status=RunStatus.QUEUED.value,
                     created_by=created_by,
+                    invite_hash=invite_hash,
                     claim_hint=claim_hint,
                     budget_json=budget,
                 )
@@ -774,7 +793,11 @@ class Store:
         return [(cid, v) for cid, v in verdicts if v is not None]
 
     async def create_invite(
-        self, code_hash: str, quota_per_day: int, expires_at: datetime | None
+        self,
+        code_hash: str,
+        quota_per_day: int,
+        expires_at: datetime | None,
+        gpu_runs_per_day: int = 0,
     ) -> None:
         async with self._session() as s, s.begin():
             s.add(
@@ -783,6 +806,8 @@ class Store:
                     quota_per_day=quota_per_day,
                     used_today=0,
                     expires_at=expires_at,
+                    gpu_runs_per_day=gpu_runs_per_day,
+                    gpu_used_today=0,
                 )
             )
 
@@ -796,6 +821,9 @@ class Store:
                     used_today=r.used_today,
                     used_on=r.used_on,
                     expires_at=r.expires_at,
+                    gpu_runs_per_day=r.gpu_runs_per_day,
+                    gpu_used_today=r.gpu_used_today,
+                    gpu_used_on=r.gpu_used_on,
                 )
                 for r in rows
             ]
@@ -851,9 +879,79 @@ class Store:
                 .values(used_today=InviteRow.used_today + 1),
             )
 
+    async def consume_gpu_run(self, run_id: str, now: datetime) -> bool:
+        """Count one GPU run against the daily GPU quota of the run's invite (A-47); False when
+        the run has no invite (created before A-47), the invite expired or has no GPU run left
+        today. Checked at the first grant only: a run that holds its grant keeps it. The grant is
+        claimed first, then the same two conditional UPDATEs as consume_invite (A-60)."""
+        today = now.astimezone(UTC).date()
+        async with self._session() as s, s.begin():
+            # The grant is claimed first, by a write: SQLite then serializes two tries of one
+            # run, and the second sees the first one's grant (A-60: reading it first let both
+            # see none and take two GPU runs).
+            claimed = await self._cas(
+                s,
+                update(Run)
+                .where(Run.id == run_id, Run.invite_hash.is_not(None), Run.gpu_granted.is_(False))
+                .values(gpu_granted=True),
+            )
+            row = (
+                await s.execute(select(Run.invite_hash, Run.gpu_granted).where(Run.id == run_id))
+            ).first()
+            if row is None or row.invite_hash is None:
+                return False
+            if not claimed:  # taken before (a resumed PLANNING): never a second one
+                return bool(row.gpu_granted)
+            code_hash = row.invite_hash
+            valid = InviteRow.expires_at.is_(None) | (InviteRow.expires_at > now)
+            taken = await self._cas(
+                s,
+                update(InviteRow)
+                .where(
+                    InviteRow.code_hash == code_hash,
+                    valid,
+                    InviteRow.gpu_used_on.is_(None) | (InviteRow.gpu_used_on != today),
+                    InviteRow.gpu_runs_per_day >= 1,
+                )
+                .values(gpu_used_on=today, gpu_used_today=1),
+            ) or await self._cas(
+                s,
+                update(InviteRow)
+                .where(
+                    InviteRow.code_hash == code_hash,
+                    valid,
+                    InviteRow.gpu_used_on == today,
+                    InviteRow.gpu_used_today < InviteRow.gpu_runs_per_day,
+                )
+                .values(gpu_used_today=InviteRow.gpu_used_today + 1),
+            )
+            if not taken:  # in the same transaction: no count, no grant
+                await s.execute(update(Run).where(Run.id == run_id).values(gpu_granted=False))
+            return taken
+
+    async def gpu_quota(self, run_id: str) -> int:
+        """The daily GPU runs of the run's invite; 0 without an invite (A-47)."""
+        async with self._session() as s:
+            quota = await s.scalar(
+                select(InviteRow.gpu_runs_per_day)
+                .join(Run, Run.invite_hash == InviteRow.code_hash)
+                .where(Run.id == run_id)
+            )
+            return int(quota or 0)
+
     async def set_paper_sha256(self, run_id: str, sha256: str) -> None:
         async with self._session() as s, s.begin():
             await s.execute(update(Run).where(Run.id == run_id).values(paper_sha256=sha256))
+
+    async def runs_without_title(self) -> list[str]:
+        """Runs with no title: ingested before migration 0008 (or with no visible one)."""
+        async with self._session() as s:
+            return list(await s.scalars(select(Run.id).where(Run.title.is_(None))))
+
+    async def set_title(self, run_id: str, title: str | None) -> None:
+        """The paper's title, already cleaned (app/ingestion/title.py::display_title)."""
+        async with self._session() as s, s.begin():
+            await s.execute(update(Run).where(Run.id == run_id).values(title=title))
 
     # --- discovery cache (A-17) ---------------------------------------------------------
 

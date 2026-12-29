@@ -372,11 +372,11 @@ def test_ci_runs_every_gate_on_pull_requests() -> None:
     assert "--push" not in text and "skopeo" not in text, "CI never pushes images"
 
 
-def test_smoke_cron_runs_daily_during_judging_and_reports_failures() -> None:
+def test_smoke_cron_runs_daily_and_reports_failures() -> None:
     triggers = _triggers(WORKFLOWS / "smoke-cron.yml")
     assert triggers["schedule"] == [{"cron": "17 7 * * *"}]  # off the hour: fewer dropped runs
+    assert not (triggers["workflow_dispatch"] or {}).get("inputs")  # no user input reaches a run:
     text = (WORKFLOWS / "smoke-cron.yml").read_text(encoding="utf-8")
-    assert "2026-10-30" in text and "2026-12-15" in text
     assert "deploy/smoke.sh" in text
     report = _job("smoke-cron.yml", "report")
     assert "failure" in str(report.get("if", ""))
@@ -410,3 +410,11 @@ def test_long_steps_take_a_fresh_nebius_token_in_oidc_mode(name: str) -> None:
 def test_the_refreshed_token_file_is_removed_too() -> None:
     cleanup = str(_step("deploy.yml", "deploy", "Remove credentials")["run"])
     assert '"$RUNNER_TEMP/nebius.token.new"' in cleanup
+
+
+def test_smoke_cron_runs_every_day_with_no_step_skipped() -> None:
+    """Until 2026-12-28 the smoke ran only inside the judging window and passed while skipping,
+    so the outage of 2026-12-24 went unreported (A-57). Every step runs on every schedule."""
+    steps = _steps(_job("smoke-cron.yml", "smoke"))
+    assert [s for s in steps if "if" in s] == []
+    assert not [s for s in steps if s.get("id") == "window"]

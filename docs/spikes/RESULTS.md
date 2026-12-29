@@ -8,16 +8,17 @@
 | S2 | FAIL → fixed | vision role → `nvidia/Nemotron-3.5-Super-VL` (no Nano Omni listed); keep `structured_output: tool` and the `chat_template_kwargs` toggle |
 | S3 | PASS | Sandboxes enabled: networking off isolates (`lo` only); smoke tests can use Sandboxes |
 | S4 | PASS | L40S job ran; provisioning waited ~16 min for capacity with no error |
-| S5 | FAIL → rerun; 2026-10-27 isolated: no verdict | job volumes need the bucket **ID**, not its name: rerun the baseline with the ID; fix the Nebius backend |
+| S5 | FAIL → rerun; 2026-10-27 isolated: no verdict; **2026-12-29 isolated: FAIL** (baseline PASS) | job volumes need the bucket **ID**, not its name. In the isolated exec subnet a GPU job never starts: no image can be pulled, from Docker Hub or from the project's own registry. A digest-pinned registry image is also refused at create (label over 64 chars). GPU stays off |
 | S6 | FAIL → rerun | quota `compute.instance.non-gpu.vcpu` was 0 (raise requested); endpoints count against it |
 | S7 | PASS | CI deploys use OIDC: GitHub token with audience `sts.nebius.com`, subject with numeric IDs, exchanged by the SDK (`nebius_token.py`) |
 | S8 | PASS | Tavily key works; 4125 credits |
 | S9 | PARTIAL | HF Papers has no structured repo field; parse GitHub URLs from the HF summary/arXiv abstract, Tavily as fallback (A-17) |
 | S10 | pending | — |
 | S11 | PARTIAL | names up to 63 chars, no underscore; create ~4.5 s, get-by-name ~0.2 s; mount needs the bucket ID (as S5) |
-| S12 | PASS | pytorch 2.5.1 CUDA image: create → start 3 min 38 s (under 240 s); CUDA available |
+| S12 | PASS; 2026-12-29 PASS with `TIMEOUT=90m` | pytorch 2.5.1 CUDA image: create → start 3 min 38 s (under 240 s); CUDA available. A job timeout of 5400 s is accepted (A-47's 90-minute GPU job); start 3 min 43 s |
 | S13 | pending | — |
 | S14 | **PASS** (2026-10-29, on the imported runner-cpu) | Sandboxes can run an exec job: files API, root-owned read-only mounts, `setpriv` to uid 10001, 8 MiB of stdout, cancel, env echoed. Instances are **4 vCPU, ~3.8 GiB RAM** (`SANDBOX_PRESET = 4vcpu-4gb`). Phase 5 (the job command on the imported runner-cpu) runs after the import |
+| S15 | PASS (2026-11-20) | A sandbox's `/tmp` took 48 GiB (the spike's cap) with no error: the root is a virtiofs reporting ~46 TiB free, so no input-size check against a disk size (A-51's C) is needed; `resources.cost` follows CPU time (about 0.01 per CPU-second) but is **not** what is billed: the bill is a small fraction of it |
 
 ## S1 — Token Factory account and credits can be activated from Italy
 
@@ -296,3 +297,62 @@
   - The Sandboxes importer fails on the image referenced by digest: `HTTP 404 NAME_UNKNOWN ... Entity Folder not found for registry`. It imports the same image by tag (about 1-2 minutes). Before recording, `docker buildx imagetools inspect <registry>/p2p-runner-cpu:cf50c98` showed `Digest: sha256:4f4c1deb...`, so the UUID is the digest's image (invariant 8). `scripts/sandbox_import.py --pull-tag` does this.
   - Registry credentials for the import: a CONTAINER_REGISTRY static key (7 days) of `sa-registry-pull`, in a group with `viewer` on the p2p-sandbox registry only. That is enough to pull (`docker manifest inspect` works with it).
 - **Decision:** the gate passes: `P2P_EXEC_BACKEND=sandboxes` may run. The mapping is in `config/sandbox_images.yaml`.
+
+## S15 — How much disk does a Sandboxes instance give a job?
+
+- **Question:** the 2026-10-30 eval lost InterpretML to "No space left on device" in a sandbox (A-51). How much can a job write, and does A-51's follow-up C (compare the inputs' size with the disk before starting) need a number?
+- **Command:** `uv run python spikes/s15_sandbox_disk.py`, then `--cap-gib 0 --sleep 90` and `--cap-gib 0 --burn 5` (Windows, 2026-11-20, image `de30e883-94c8-380f-b9d7-b39c2c64a361`, the last one in `config/sandbox_images.yaml`).
+- **Output (key facts):**
+  ```
+  status SUCCESS in 128.2 s
+  df -PkT: rootfs virtiofs 50000000000 KiB, 48782395272 KiB available, mounted on /
+           /dev devtmpfs 2014808 KiB, /dev/shm tmpfs 2017372 KiB
+  /tmp, /work, /mnt/run, /root: all on / (48782395272 KiB available)
+  dd 64 MiB blocks into /tmp, conv=fsync: exit 0, 51539607552 bytes (48 GiB, the --cap-gib) in 85 s, 610 MB/s
+  resources.cost 0.10733749
+  VERDICT: PASS
+  ```
+- **Facts:**
+  - Every path a job writes sits on a shared virtiofs root that reports about 46 TiB free; 48 GiB went in without an error. The only small filesystems are `/dev/shm` (about 1.9 GiB, tmpfs, so counted against the ~3.8 GiB of RAM) and `/dev`.
+  - The run printed `exit_code None` because the spike read `result.exit_code`; the exit code lives in `result.state.exit_code` (where `SandboxesJobBackend` reads it). The spike is fixed; the measurement does not depend on it.
+  - The per-operation `cost` was **0.107 USD** for about 93 s of instance time, 10.7 s of CPU (`resources.elapsed_time`, which is CPU time) and 48 GiB written. Two control runs on the same day separate the causes:
+
+    | Run | Wall time | CPU time | Written | `cost` (USD) |
+    |---|---|---|---|---|
+    | `--cap-gib 48` (fill /tmp) | 93 s | 10.7 s | 48 GiB | 0.1073 |
+    | `--cap-gib 0 --sleep 90` (idle) | 90 s | 0.03 s | 0 | 0.0003 |
+    | `--cap-gib 0 --burn 5` (one busy CPU) | 5 s | 5.03 s | 0 | 0.0503 |
+
+    The cost follows CPU time, at about **0.01 USD per CPU-second** (about 36 USD per CPU-hour). Wall time and bytes written cost next to nothing. `config/pricing.yaml` prices a sandbox like cpu-d3 (`vcpu: 0.015` per hour, about 0.078 USD per hour for the instance), so a CPU-bound 30-minute exec on 4 vCPU would be estimated at about 0.04 USD and reported at about 72 USD. Checked against the billing pages on 2026-11-20: it is **not** what is billed. Every Sandboxes operation of the project since 2026-10-01 reports 125.90 USD in `cost` (22.89 on 2026-10-29, 102.86 on 2026-10-30), while the whole Token Factory bill, model tokens included, was 3.2 and 7.2 USD on those days and 13.04 USD for October (VAT included). The operations' own `duration` sums to 2124 s and 4857 s on those days: at the `config/pricing.yaml` sandbox price that is 0.05 and 0.11 USD.
+- **Decision:** A-51's C (an input-size check before starting) is dropped: there is no small disk to compare with. The October ENOSPC was not `/tmp` running out. It may have been `/dev/shm` or the platform's own staging; A-51 classifies it either way. `resources.cost` is not a price: never read it into the ledger. The October cost breakdown (Token Factory, 10.69 USD net) has only model-token lines and **no Sandboxes line**: Sandboxes was not billed during the beta. The `config/pricing.yaml` sandbox price (priced like cpu-d3) stays as a conservative estimate, so the budget check errs on the safe side; reconcile it if Sandboxes starts to be billed (A-53, closed 2026-11-20).
+
+## S5 — 2026-12-29: baseline and `--mode isolated` on gpu-l40s-a, again
+
+- **Command:** on the VPS, `PLATFORM=gpu-l40s-a PRESET=1gpu-8vcpu-32gb S5_BUCKET=<bucket ID> SUBNET_EXEC_ID=<exec subnet> spikes/s5_job_gateway.sh --mode baseline`, then `--mode isolated` three times with different images. Quota `compute.instance.gpu.l40s` was 32 in eu-north1.
+- **Output (key facts):**
+  ```
+  baseline (default subnet, public python:3.12-alpine): COMPLETED; MOUNT_OK; TCP 1.1.1.1:443 OPEN;
+    TLS example.com OK; META 169.254.169.254 404 everywhere; VERDICT: PASS
+  isolated, public image:   STARTING for 15+ min, compute instance RUNNING, private IP only,
+    logs "Provisioning resources for the workload"; the CLI create blocks; cancelled
+  isolated, registry image by digest (131 chars): InvalidArgument: metadata.labels is invalid ...
+    service compute, violations: metadata.labels: label value length (131) exceeds maximum value (64)
+  isolated, registry image by short tag (53 chars): created; STARTING for 12+ min, same as above; cancelled
+  ```
+- **Verdict:** FAIL for isolated. L40S capacity was there (the baseline ran in seconds), so this time the subnet is the cause, not capacity.
+- **Facts:**
+  - With the default route sent to an allocation nobody holds, the VM starts but the container image is never pulled. Neither Docker Hub nor the project's own Container Registry is reachable from that subnet. No error is reported: the job stays in STARTING.
+  - The job service copies the image reference into a compute label limited to 64 characters. Any digest-pinned image in a Nebius registry (about 130 characters) is refused at create, and invariant 8 requires digests.
+  - Both facts are in `docs/FEEDBACK.md`.
+- **Decision:** `P2P_EXEC_BACKEND` stays `sandboxes`, and "GPU when needed" (A-47) stays off. Two questions go to Nebius: a private path to the registry from a subnet without internet egress, and the label limit on image references.
+
+## S12 — 2026-12-29: a 90-minute job timeout
+
+- **Command:** `TIMEOUT=90m spikes/s12_pull_time.sh` (public pytorch 2.5.1 CUDA 12.4 image, default subnet).
+- **Output (key facts):**
+  ```
+  timeout: "5400s" accepted; created 15:03:13Z, started 15:06:56Z (3 min 43 s), finished 2 s later
+  container output: TORCH 2.5.1+cu124 True
+  ```
+- **Verdict:** PASS on the question it was run for. The script reports PARTIAL only because the CLI create blocks until the job ends, so RUNNING is never polled; the timing comes from the job's own timestamps.
+- **Facts:** the API takes a job timeout over 1 h, so a 60-minute GPU budget (90-minute job) needs no change to `gpu_minutes`. The start time is unchanged since October.

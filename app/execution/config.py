@@ -1,11 +1,37 @@
 """Execution-plane settings: image digests and subnets (filled from infra outputs, A-03/H-04)."""
 
+from pathlib import Path
+
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 DIGEST_REF = r"^[a-z0-9.\-/:]+@sha256:[0-9a-f]{64}$"  # invariant 8: images by digest only
 EXEC_PLATFORM, EXEC_PRESET = "gpu-l40s-a", "1gpu-8vcpu-32gb"  # execution-contracts §8
 # Where the exec job goes when gpu-l40s-a has no capacity (execution-contracts §8).
 EXEC_FALLBACK = ("gpu-l40s-d", "1gpu-16vcpu-96gb")
+
+
+def _listed(path: Path, key: str, image: str) -> bool:
+    """Whether this runner image's digest is in config/runner_images.yaml's `key` list. A
+    missing file lists nothing."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        return False
+    listed = data.get(key) if isinstance(data, dict) else None
+    return isinstance(listed, list) and image.rsplit("@", 1)[-1] in listed
+
+
+def has_time_target(path: Path, image: str) -> bool:
+    """Whether this runner image's digest is listed as built with the exec manifest's time
+    target (config/runner_images.yaml, A-46)."""
+    return _listed(path, "time_target", image)
+
+
+def has_smoke_folder(path: Path, image: str) -> bool:
+    """Whether this runner-cpu image's digest is listed as built from A-50 or later: its smoke
+    runner extracts the subset into its dataset's folder (config/runner_images.yaml)."""
+    return _listed(path, "smoke_folder", image)
 
 
 class ExecutionConfig(BaseModel):
@@ -25,3 +51,6 @@ class ExecutionConfig(BaseModel):
     exec_platform: str = Field(default=EXEC_PLATFORM, min_length=1)
     exec_preset: str = Field(default=EXEC_PRESET, min_length=1)
     exec_fallback: tuple[str, str] | None = EXEC_FALLBACK
+    # GPU when needed (A-47, P2P_EXEC_BACKEND=auto): where a run whose target is CPU runs
+    # its exec job (Sandboxes); the exec_* fields above are then the GPU target's
+    cpu_exec: tuple[str, str] | None = None

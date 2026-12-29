@@ -11,13 +11,19 @@ from app.domain.models import (
     ClaimType,
     DatasetReq,
     ErrorCode,
+    ExecTarget,
+    FallbackReason,
+    GpuFallback,
     Measurements,
     PackageReq,
     Plan,
+    PlanArtifact,
     PlanMode,
     ReasonCode,
     RunStatus,
     Scale,
+    SetupItem,
+    SetupRecord,
     StepName,
     Verdict,
     VerdictConfig,
@@ -180,6 +186,90 @@ def test_plan_rejects_malformed_plans(overrides: dict[str, object]) -> None:
         _plan(**overrides)
 
 
+def test_a_plan_artifact_from_before_the_gpu_target_reads_as_cpu() -> None:
+    """plan.json of a run planned before A-47 has only the plan and its cost."""
+    artifact = PlanArtifact.model_validate(
+        {"plan": _plan().model_dump(mode="json"), "est_cost_usd": 0.12}
+    )
+    assert artifact.target is ExecTarget.CPU
+    assert (artifact.cpu_plan, artifact.est_cost_max_usd, artifact.gpu_skipped) == (
+        None,
+        None,
+        None,
+    )
+
+
+def test_a_gpu_plan_artifact_carries_its_cpu_fallback() -> None:
+    cpu = _plan(gpu_minutes_est=25)
+    artifact = PlanArtifact(
+        plan=_plan(scale=Scale.FULL),
+        est_cost_usd=0.9,
+        target=ExecTarget.GPU,
+        cpu_plan=cpu,
+        est_cost_max_usd=1.7,
+    )
+    assert artifact.cpu_plan == cpu
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"target": ExecTarget.GPU},
+        {"target": ExecTarget.GPU, "cpu_plan": "plan"},
+        {"cpu_plan": "plan"},
+        {"est_cost_max_usd": 1.7},
+        {"gpu_skipped": "x" * 301},
+    ],
+)
+def test_a_plan_artifact_with_a_half_gpu_target_is_refused(fields: dict[str, object]) -> None:
+    """A GPU target always has its CPU fallback and its worst case; a CPU one has neither."""
+    data: dict[str, object] = {"plan": _plan(), "est_cost_usd": 0.5, **fields}
+    if data.get("cpu_plan") == "plan":
+        data["cpu_plan"] = _plan()
+    with pytest.raises(ValidationError):
+        PlanArtifact.model_validate(data)
+
+
+def test_a_gpu_target_without_a_cpu_to_fall_back_to_is_the_designed_deploy() -> None:
+    """P2P_EXEC_BACKEND=gpu: the experiment runs on the GPU and there is no CPU plan."""
+    artifact = PlanArtifact(
+        plan=_plan(), est_cost_usd=0.9, target=ExecTarget.GPU, est_cost_max_usd=1.7
+    )
+    assert artifact.cpu_plan is None
+
+
+def test_a_gpu_fallback_records_why_the_cpu_plan_ran() -> None:
+    fallback = GpuFallback(
+        reason=FallbackReason.NO_CAPACITY,
+        message="no GPU was free within 10 minutes: the CPU plan runs instead",
+        at=datetime(2026, 11, 16, tzinfo=UTC),
+        gpu_attempt=1,
+    )
+    assert GpuFallback.model_validate_json(fallback.model_dump_json()) == fallback
+    assert {r.value for r in FallbackReason} == {
+        "NO_CAPACITY",
+        "QUEUE_TIMEOUT",
+        "QUOTA",
+        "PLATFORM_ERROR",
+        "DAILY_CAP",
+    }
+
+
+@pytest.mark.parametrize(
+    "fields", [{"message": ""}, {"message": "x" * 301}, {"gpu_attempt": 0}, {"reason": "OTHER"}]
+)
+def test_a_gpu_fallback_out_of_shape_is_refused(fields: dict[str, object]) -> None:
+    data: dict[str, object] = {
+        "reason": "QUOTA",
+        "message": "the GPU quota is exhausted: the CPU plan runs instead",
+        "at": "2026-11-16T00:00:00Z",
+        "gpu_attempt": 1,
+        **fields,
+    }
+    with pytest.raises(ValidationError):
+        GpuFallback.model_validate(data)
+
+
 def test_package_req_keeps_raw_names_for_the_policy() -> None:
     # Syntax checks belong to the package policy (A-19), which must see what the Coder asked for.
     assert PackageReq(name="git+https://evil/x").name == "git+https://evil/x"
@@ -232,3 +322,59 @@ def test_sandbox_output_is_capped_at_50_lines() -> None:
 
     with pytest.raises(ValidationError):
         SandboxOutputPayload(iteration=1, stream="stdout", lines=["l"] * 51)
+
+
+def test_a_plan_without_setup_still_loads() -> None:
+    """Plans stored before the fidelity check have no `setup`: they keep loading."""
+    stored = {
+        "mode": "FROM_SCRATCH",
+        "claim_ids": ["c1"],
+        "claim_types": {"c1": "ABSOLUTE"},
+        "scale": "FULL",
+        "seeds": [0, 1, 2],
+        "gpu_minutes_est": 1.0,
+    }
+    assert Plan.model_validate(stored).setup == []
+
+
+def test_a_setup_item_is_bounded() -> None:
+    item = {"id": "s1", "name": "epochs", "kind": "NUMBER", "paper": "200", "planned": "200"}
+    assert SetupItem.model_validate(item).source_ref == ""
+    unplanned = {k: v for k, v in item.items() if k != "planned"}
+    assert SetupItem.model_validate(unplanned).planned is None  # the paper's value
+    with pytest.raises(ValidationError):
+        SetupItem.model_validate({**item, "paper": "9" * 301})
+    with pytest.raises(ValidationError):
+        SetupItem.model_validate({**item, "kind": "RANGE"})
+
+
+def test_a_setup_record_s_match_is_a_real_boolean() -> None:
+    record = {
+        "id": "s1",
+        "name": "epochs",
+        "kind": "NUMBER",
+        "paper": "200",
+        "planned": "200",
+        "used": "20",
+        "where": "workspace/train.py",
+        "matches_paper": "true",
+    }
+    with pytest.raises(ValidationError):
+        SetupRecord.model_validate(record)
+
+
+def test_a_planner_s_setup_item_is_read_leniently() -> None:
+    """A long value or an empty `planned` must not invalidate the whole plan: code cuts and
+    fills them (PLANNING), so a run that used to plan still plans."""
+    item = {"id": "condition-17", "name": "scaling", "kind": "CHOICE", "paper": "x" * 200}
+    assert SetupItem.model_validate({**item, "planned": ""}).planned == ""
+    plan = {
+        "mode": "FROM_SCRATCH",
+        "claim_ids": ["c1"],
+        "claim_types": {"c1": "ABSOLUTE"},
+        "scale": "FULL",
+        "seeds": [0, 1, 2],
+        "gpu_minutes_est": 1.0,
+        "setup": [{**item, "name": f"n{i}"} for i in range(30)],
+    }
+    assert len(Plan.model_validate(plan).setup) == 30

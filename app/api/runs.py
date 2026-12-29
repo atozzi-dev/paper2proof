@@ -76,6 +76,7 @@ class RunView(BaseModel):
     claims: list[ClaimView]
     verdicts: list[VerdictView]
     conditions: RunConditions | None  # what the verdicts were reached under (invariant 10)
+    title: str | None = None  # the paper's, cleaned at ingestion; untrusted: show as text only
 
 
 class EventsPage(BaseModel):
@@ -106,6 +107,7 @@ async def create_run(
         created_by=session.sid,
         claim_hint=body.claim_hint,
         budget=state.limits.per_run.model_dump(),
+        invite_hash=session.invite,  # its daily GPU quota (A-47)
     )
     await state.submit(run_id)
     return Created(run_id=run_id, events_url=f"/api/runs/{run_id}/events")
@@ -129,6 +131,7 @@ async def get_run(run_id: str, request: Request) -> RunView:
         claims=[ClaimView(claim=c, selected=s) for c, s in await store.get_claims(run_id)],
         verdicts=[VerdictView(claim_id=c, verdict=v) for c, v in await store.list_verdicts(run_id)],
         conditions=await run_conditions(store, state.artifacts, run_id),
+        title=run.title,
     )
 
 

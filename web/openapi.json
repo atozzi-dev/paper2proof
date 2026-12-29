@@ -444,6 +444,15 @@
         "title": "EventsPage",
         "type": "object"
       },
+      "ExecTarget": {
+        "description": "Where a run's experiment executes (A-47): a Token Factory Sandbox on CPU, or one GPU.",
+        "enum": [
+          "cpu",
+          "gpu"
+        ],
+        "title": "ExecTarget",
+        "type": "string"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -719,6 +728,14 @@
             "minItems": 1,
             "title": "Seeds",
             "type": "array"
+          },
+          "setup": {
+            "items": {
+              "$ref": "#/components/schemas/SetupItem"
+            },
+            "maxItems": 40,
+            "title": "Setup",
+            "type": "array"
           }
         },
         "required": [
@@ -743,10 +760,44 @@
       "PlanReadyPayload": {
         "additionalProperties": false,
         "properties": {
+          "cpu_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Plan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "est_cost_max_usd": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Est Cost Max Usd"
+          },
           "est_cost_usd": {
             "minimum": 0.0,
             "title": "Est Cost Usd",
             "type": "number"
+          },
+          "gpu_skipped": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gpu Skipped"
           },
           "needs_approval": {
             "title": "Needs Approval",
@@ -754,6 +805,10 @@
           },
           "plan": {
             "$ref": "#/components/schemas/Plan"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ExecTarget",
+            "default": "cpu"
           }
         },
         "required": [
@@ -776,6 +831,7 @@
           "REDUCED_SCALE_ABSOLUTE",
           "REDUCED_SCALE_CONTRADICTS",
           "IMPLAUSIBLE_GAP",
+          "BASELINE_MISMATCH",
           "NOT_MEASURED"
         ],
         "title": "ReasonCode",
@@ -798,6 +854,17 @@
           },
           "status": {
             "$ref": "#/components/schemas/RunStatus"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
           },
           "verdict_summary": {
             "anyOf": [
@@ -855,11 +922,30 @@
             "title": "Exit Reason",
             "type": "string"
           },
+          "gpu_fallback": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gpu Fallback"
+          },
           "hardware": {
             "$ref": "#/components/schemas/HardwareView"
           },
           "scale": {
             "$ref": "#/components/schemas/ScaleView"
+          },
+          "seeds_not_started": {
+            "default": [],
+            "items": {
+              "type": "integer"
+            },
+            "title": "Seeds Not Started",
+            "type": "array"
           },
           "seeds_planned": {
             "items": {
@@ -884,6 +970,13 @@
             },
             "title": "Seeds Used By Claim",
             "type": "object"
+          },
+          "setup": {
+            "items": {
+              "$ref": "#/components/schemas/SetupRecord"
+            },
+            "title": "Setup",
+            "type": "array"
           }
         },
         "required": [
@@ -895,6 +988,7 @@
           "hardware",
           "code",
           "deviations",
+          "setup",
           "exit_reason"
         ],
         "title": "RunConditions",
@@ -1013,6 +1107,17 @@
             },
             "title": "Steps",
             "type": "array"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
           },
           "verdicts": {
             "items": {
@@ -1152,6 +1257,128 @@
           "invite_code"
         ],
         "title": "SessionRequest",
+        "type": "object"
+      },
+      "SetupItem": {
+        "additionalProperties": false,
+        "description": "One condition of the experiment that the paper states (the Planner lists them; code\ncompares). Every text field is model text read from the paper: untrusted, bounded.",
+        "properties": {
+          "id": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SetupKind"
+          },
+          "name": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "paper": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Paper",
+            "type": "string"
+          },
+          "planned": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Planned"
+          },
+          "source_ref": {
+            "default": "",
+            "maxLength": 300,
+            "title": "Source Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "paper"
+        ],
+        "title": "SetupItem",
+        "type": "object"
+      },
+      "SetupKind": {
+        "enum": [
+          "NUMBER",
+          "CHOICE"
+        ],
+        "title": "SetupKind",
+        "type": "string"
+      },
+      "SetupRecord": {
+        "additionalProperties": false,
+        "description": "What the run used for one SetupItem, as SMOKE_TESTING recorded it at finish\n(smoke_result.json `setup`). Code writes `matches_paper`: for a number by comparing it\nwith the paper's, for a choice from the Coder's own declaration.",
+        "properties": {
+          "id": {
+            "maxLength": 8,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SetupKind"
+          },
+          "matches_paper": {
+            "title": "Matches Paper",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "paper": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Paper",
+            "type": "string"
+          },
+          "planned": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Planned",
+            "type": "string"
+          },
+          "used": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Used",
+            "type": "string"
+          },
+          "where": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Where",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "paper",
+          "planned",
+          "used",
+          "where",
+          "matches_paper"
+        ],
+        "title": "SetupRecord",
         "type": "object"
       },
       "Stats": {

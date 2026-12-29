@@ -15,7 +15,7 @@ from app.execution.fake_backend import FakeJobBackend
 from app.execution.naming import bucket_name, job_name
 from app.models.pricing import load_cloud_prices
 from app.orchestrator.budget import Budget, SpendKind, load_budget_limits
-from app.orchestrator.reaper import Reaper, reaper_rates
+from app.orchestrator.reaper import JOB_GRACE, PLATFORM_TIMEOUT, Reaper, reaper_rates
 from app.storage.artifacts import LocalArtifactStore
 from app.storage.store import Store
 from tests.observability.fakes import Telemetry
@@ -133,8 +133,8 @@ async def test_cancels_a_job_past_its_recorded_deadline_plus_grace(world: World)
 
 
 async def test_unrecorded_job_gets_the_fallback_watchdog(world: World) -> None:
-    await world.run(RUN, RunStatus.RUNNING, StepName.EXECUTING)
-    handle = add_job(world.backend, JobKind.EXEC, RUN, JobState.RUNNING, NOW)
+    await world.run(RUN, RunStatus.RUNNING, StepName.PROVISIONING)
+    handle = add_job(world.backend, JobKind.PROVISION, RUN, JobState.RUNNING, NOW)
     world.clock.now = NOW + timedelta(minutes=54)  # 45 min fallback + 10 min grace
     await world.reaper.tick()
     assert world.backend.cancelled == []
@@ -243,7 +243,10 @@ async def test_ledger_gap_is_capped_at_the_platform_timeout(world: World) -> Non
     handle = add_job(world.backend, JobKind.PROVISION, RUN, JobState.CANCELLED, started)
     await world.record(handle, "prov", RUN, started)
     await world.reaper.tick()
-    assert await world.budget.run_spend(RUN, SpendKind.CLOUD_USD) == pytest.approx(RATES["prov"])
+    hours = PLATFORM_TIMEOUT.total_seconds() / 3600  # the longest any job may run (A-47)
+    assert await world.budget.run_spend(RUN, SpendKind.CLOUD_USD) == pytest.approx(
+        RATES["prov"] * hours
+    )
     assert await world.budget.run_spend(RUN, SpendKind.GPU_MINUTES) == 0
 
 
@@ -279,9 +282,12 @@ async def test_a_vanished_job_is_settled_after_the_platform_timeout(world: World
     handle = JobHandle(name=job_name(JobKind.EXEC, RUN, 1), nebius_id="aijob-gone")
     await world.record(handle, "exec", RUN, started)  # not in the backend: status UNKNOWN
     assert (await world.reaper.tick())["ledger_reconciled"] == 0
-    world.clock.now = started + timedelta(minutes=71)  # platform timeout + grace
+    world.clock.now = started + PLATFORM_TIMEOUT + JOB_GRACE + timedelta(minutes=1)
     assert (await world.reaper.tick())["ledger_reconciled"] == 1
-    assert await world.budget.run_spend(RUN, SpendKind.CLOUD_USD) == pytest.approx(RATES["exec"])
+    hours = PLATFORM_TIMEOUT.total_seconds() / 3600
+    assert await world.budget.run_spend(RUN, SpendKind.CLOUD_USD) == pytest.approx(
+        RATES["exec"] * hours
+    )
     record = await world.store.get_job(handle.name)
     assert record is not None
     assert record.status == "CANCELLED"
@@ -592,3 +598,28 @@ async def test_the_reaper_exports_the_age_of_the_oldest_running_job(
     oldest = telemetry.points("p2p_job_oldest_running_seconds")
     assert oldest[(("kind", "exec"),)] == pytest.approx(3000.0)
     assert oldest[(("kind", "prov"),)] == 0
+
+
+def test_the_reaper_expects_the_longest_job_the_platform_may_run() -> None:
+    """A-47: an hour of GPU budget makes a job's own timeout longer than 1 h; the reaper
+    charges and waits up to that, never less."""
+    from app.execution.nebius_backend import platform_timeout
+    from app.orchestrator import reaper
+    from app.orchestrator.steps.executing import EXEC_MARGIN_S, MAX_BUDGET_S
+
+    assert platform_timeout(MAX_BUDGET_S + EXEC_MARGIN_S) <= reaper.PLATFORM_TIMEOUT
+
+
+async def test_an_unrecorded_exec_job_may_run_as_long_as_the_platform_lets_it(
+    world: World,
+) -> None:
+    """Minor 10: a GPU exec job may queue 20 minutes and run 65 (A-47): never cancelled
+    before its own timeout while its run is active."""
+    await world.run(RUN, RunStatus.RUNNING, StepName.EXECUTING)
+    handle = add_job(world.backend, JobKind.EXEC, RUN, JobState.RUNNING, NOW)
+    world.clock.now = NOW + PLATFORM_TIMEOUT - timedelta(minutes=1)
+    await world.reaper.tick()
+    assert world.backend.cancelled == []
+    world.clock.now = NOW + PLATFORM_TIMEOUT + timedelta(minutes=1)
+    await world.reaper.tick()
+    assert world.backend.cancelled == [handle.name]

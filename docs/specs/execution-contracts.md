@@ -94,6 +94,16 @@ Rules, in order:
 5. Accept if the package appears in the official repo's requirements (`requirements*.txt`, `pyproject.toml`, `setup.cfg`, `environment.yml`), **or** has ≥ `packages.min_releases` releases **and** its first release is older than `packages.min_age_days` (`REJECT_UNPOPULAR` otherwise).
 6. At most `packages.max_per_request` (`config/allowlist.yaml`) per request and `per_run.package_requests` (`config/budgets.yaml`) requests per run (`REJECT_QUOTA`).
 
+**CPU substitutes (A-51).** When the active plan runs on CPU, a request without a version
+specifier for a name in `config/allowlist.yaml: packages.cpu_substitutes` is replaced, before the
+rules above, by its CPU build: the same library under the same import name, without what a CPU
+run cannot use (`xgboost` → `xgboost-cpu`, without the GPU build and its NCCL dependency;
+`interpret` → `interpret-core`, without the dashboards and notebook extras). The substitute
+passes every rule itself. A request with a specifier is kept as asked (the substitute's versions
+are not the original's). Each substitution emits a `PACKAGE_SUBSTITUTED` warning; it is not a
+deviation from the paper's setup. A Token Factory Sandbox has a small disk: InterpretML's
+overlay filled it before the script started (2026-10-30).
+
 The provisioner installs with: `uv pip install --only-binary=:all: --require-hashes -r lock.txt --target <overlay>`. **No sdists, ever.**
 
 ## 5. Manifests
@@ -159,7 +169,15 @@ requested names) passes the denylist and the same typosquat check (§4 rule 4), 
 already provides.
 
 The smoke manifest (`/etc/p2p/smoke.json`, CPU smoke jobs): `{schema: "p2p.smoke/v1", run_id,
-iteration, argv, timeout_s (≤ 240), workspace_sha256, nonce, archives}`. `archives` (also in the exec
+iteration, argv, timeout_s (≤ 240), workspace_sha256, nonce, archives[, smoke_folder]}`. `smoke_folder`
+(A-50) is the folder of the dataset the smoke subset was cut from (the provision report's first
+`datasets` name, the same name as its archive): the runner extracts the subset there,
+`$P2P_DATA_DIR/<smoke_folder>/smoke.parquet`, so a smoke run reads its data through the same path
+as the exec job, which never has the subset. Without it (a manifest from before A-50) the subset
+goes to `$P2P_DATA_DIR/smoke`. The runner echoes the field as `data_folder` in `result.json`; when
+the control plane sent it and the echo is missing, the runner image predates A-50 (it put the subset
+in `$P2P_DATA_DIR/smoke`, where no script looks) and the run stops with `INTERNAL_ERROR` instead of
+spending its smoke runs. `archives` (also in the exec
 manifest) lists the sha256 of the overlay, repo and data archives the runner may extract, taken from
 the validated provision report; the runners hash the bytes they read and discard anything that
 doesn't match, and never glob `staging/data`. `argv` is
@@ -175,6 +193,14 @@ is in `metrics.json`) and, for a RELATIVE claim, `baseline_name` and `baseline_k
 for an ABSOLUTE one). `claim_ref` is unique; several claims may read the same key (an ABSOLUTE
 claim and a RELATIVE one about the same method).
 
+`seeds` lists up to `per_run.max_seeds` seeds (`config/budgets.yaml`, 10): the Planner's, in its
+order, then the smallest unused integers, each from 0 to 2**31 - 1 (what numpy, torch and
+`random` all take; the schema, the model and the runner refuse more). `min_seeds` and `target_seconds` (A-46, both or
+neither) set the time rule of §7 step 3: `min_seeds` is the verdict's minimum (3, at most
+`len(seeds)`), `target_seconds` is `per_run.seed_target_s` (600). A manifest without them (one
+written before A-46) runs every seed within `budget_seconds`, as before, and is written without
+the two keys, so a runner image from before A-46 never sees them.
+
 ## 6. Experiment script contract (produced by the Coder)
 
 ```
@@ -184,11 +210,13 @@ python <entrypoint> --seed <int> --out <dir> [--smoke] [--config <path>]
 - Writes `<dir>/metrics.json`: a flat object of finite numbers, one key per measured value,
   named by the Coder (e.g. `{"forest/accuracy": 0.97, "logreg/accuracy": 0.91}`). Keys match
   `^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$`.
-- `--smoke` uses `data/smoke` and finishes in ≤ 120 s on CPU.
+- `--smoke` finishes in ≤ 120 s on CPU. Its data is read from the same dataset folder as the
+  full run, which in a smoke run holds only the first rows of the plan's first dataset (the
+  plan's other datasets are not mounted); a script never names the smoke subset itself.
 - No network. No writes outside `<dir>` and `/tmp`.
 - Exit code 0 on success.
 
-`finish(entrypoint, args, expected_outputs, measures, unmeasured)` validates:
+`finish(entrypoint, args, expected_outputs, measures, unmeasured, setup)` validates:
 - the entrypoint file exists in the workspace and the last smoke run passed with `--smoke` and
   the same args, on the same workspace;
 - every claim of the plan appears exactly once, either in `measures`
@@ -196,19 +224,75 @@ python <entrypoint> --seed <int> --out <dir> [--smoke] [--config <path>]
   of `fraction`, `percent`, `raw`) or in `unmeasured` (`{claim_id, reason}`, reason ≤ 200
   characters, model text shown as such); at least one claim is measured;
 - the smoke `metrics.json` has every declared key, and each value fits its declared unit.
+- every condition of `Plan.setup` is declared once and written in the file it cites (§6.1).
 
 The control plane turns `measures` into the manifest's `claims` and keeps the units and the
-unmeasured claims in `smoke_result.json`. An unmeasured claim gets an INCONCLUSIVE verdict with
+unmeasured claims in `smoke_result.json`, with `swap_hints`: each time `finish` said a RELATIVE
+claim's `key` looked like its baseline (`"<claim_id>: key <key>, baseline_key <key>"`, once per
+claim and key; the claim then measures what the last `finish` declared). An unmeasured claim gets an INCONCLUSIVE verdict with
 reason `NOT_MEASURED`, decided by code.
+
+### 6.1 The paper's setup (`Plan.setup`) and the effective scale
+
+`scale: FULL` is a fact code derives, never a label a model writes alone.
+
+- **The plan lists the paper's conditions.** `Plan.setup` holds up to 8 `SetupItem`s: `id`
+  (`s1`, `s2`, ... renumbered by code), `name`, `kind` (`NUMBER` or `CHOICE`), `paper` (the
+  value as the paper writes it), `planned` (what this run will use; left out when it is the
+  paper's value, and filled in by code) and `source_ref`. Only
+  what the paper states and what changes the result: training length, model size, data size
+  and split, optimizer and learning rate, hyperparameter search, evaluation protocol. Never
+  seeds, never the claims' own numbers. Every text field is model text read from the paper:
+  untrusted, bounded at 80 characters.
+- **The gate fails closed.** A `NUMBER` the paper states in words ("200 epochs") is kept
+  as a `CHOICE`; conditions that plan a value other than the paper's are kept first, so
+  the cap or a repeated name never drops one; and a listed condition that still cannot
+  be kept but planned something else makes the plan `REDUCED` all the same. Every text
+  is cleaned (one line, no control or bidi characters) before it is stored, and a record
+  list whose ids are not the plan's is not full scale.
+- **PLANNING corrects the list** (`app/orchestrator/setup_check.py`): the text is cleaned and
+  cut to 80 characters; the kind follows the values (numbers are a `NUMBER`, anything else a
+  `CHOICE`, whatever the Planner labelled it); a `CHOICE` whose value normalizes to fewer
+  than two characters and a repeated name are dropped; at most 8 are kept, renumbered, and a
+  missing `planned` becomes the paper's value. The plan's scale
+  becomes `REDUCED` when any item has `planned` different from `paper`, or when no item is
+  left (nothing to check full scale against). Code never raises `REDUCED` to `FULL`.
+- **Comparison.** `NUMBER`: both parse as numbers (`2e3`, `2,000`) and are equal within
+  rounding. `CHOICE`, in the plan: equal after casefolding and keeping letters and digits
+  only. Papers state choices in prose ("stratified split, 30% test size") that no text
+  comparison can match with code, which is why `planned` is left out when it is the paper's
+  value (canary set, 2026-11-13: "GaussianNB" planned for "Gaussian naive Bayes" reduced a
+  faithful run).
+- **`finish` declares what the script uses**: `setup: [{id, value, where, as_paper}]`, every
+  item of the plan exactly once; `where` is a `workspace/<path>` file or a `repo/<path>`
+  file of the repository snapshot.
+  - `NUMBER`: `value` must be a number written in the cited file as a whole numeric token: a
+    text search, a tripwire and not a proof. Code compares it with the paper's value;
+    `as_paper` is not read.
+  - `CHOICE`: `value` says what the script uses and `as_paper` whether that is the paper's
+    choice. The declaration decides, as for the metric's unit: code cannot read an optimizer
+    or a protocol out of a script.
+  - A declaration off the plan (a number different from `planned`, a choice declared not the
+    paper's when the plan follows the paper) gets one hint per item and attempt; finishing
+    again unchanged accepts it.
+- **`smoke_result.json` records it**: `setup` is a list of
+  `{id, name, kind, paper, planned, used, where, matches_paper}`, written by code:
+  `matches_paper` compares a number's `used` with `paper` (never with `planned`) and is the
+  declared `as_paper` for a choice. Each record with `matches_paper: false` also emits a
+  `SETUP_DEVIATION` warning.
+- **The effective scale** in the exec manifest is
+  `full = plan.scale is FULL and len(records) == len(plan.setup) and all(matches_paper)`.
+  A plan stored before this rule has no `setup` and keeps its scale.
 
 ## 7. Runner entrypoint (`images/runner/entrypoint.py`)
 
 1. Read `/etc/p2p/manifest.json`; validate against the schema; exit 30 on failure.
 2. Extract the workspace archive (`paths.workspace`, checked against `workspace_sha256`), `overlay.tar.zst`, `repo.tar.zst` and exactly the `archives.data` entries to local disk under `/work` (not on the mount), hashing the bytes read; nothing else from the bucket is executed or imported.
 3. For each seed in `manifest.seeds`, run the script once from the extracted workspace in its own process group within the remaining budget (SIGTERM to the group at the deadline, SIGKILL 30 s later); `seeds/<seed>/` is emptied first, then the script writes `seeds/<seed>/metrics.json`, which is read once for every claim. Until the last seed, `results.json` reports `budget_timeout` (a job stopped from outside never looks completed).
-4. Aggregate into `results.json` (`p2p.results/v2`): `scale`, `wall_clock_s`, `gpu`, `exit_reason` and one entry per manifest claim, in the manifest's order, with its identifying fields copied from the manifest, `per_seed` and, for a RELATIVE claim, `baseline: {name, key, per_seed}`. Every `per_seed` list holds `{seed, value}` objects so the control plane can align them by seed. A seed whose script failed has `ok: false` and `value: null` for every claim; a seed that ran but wrote no usable value under a claim's key has `ok: false` and `value: null` for that claim only.
+   With `min_seeds` and `target_seconds`, the first `min_seeds` seeds run as above; after them, the next seed starts only if `elapsed + 1.25 × longest seed so far + 10 s ≤ min(target_seconds, budget_seconds)`, `elapsed` counted from the runner's start like the budget. The first seed that does not fit ends the loop: it and every later seed are `seeds_not_started`. The rule reads the clock only, never a metric (verdict-engine.md, "How many seeds"). With `--seeds 0,1,2` (the Proof Bundle's `reproduce.sh`, a replay) exactly those seeds run without the time rule; they must be a prefix of `manifest.seeds` (the judged job ran a prefix: the rule only cuts a tail), and the rest are `seeds_not_started`; any other list is a contract error. `reproduce.sh` passes the flag only for a manifest with the time rule, whose runner image knows it.
+4. Aggregate into `results.json` (`p2p.results/v2`): `scale`, `wall_clock_s`, `gpu`, `exit_reason` and one entry per manifest claim, in the manifest's order, with its identifying fields copied from the manifest, `per_seed` and, for a RELATIVE claim, `baseline: {name, key, per_seed}`. Every `per_seed` list holds `{seed, value}` objects so the control plane can align them by seed. A seed whose script failed has `ok: false` and `value: null` for every claim; a seed that ran but wrote no usable value under a claim's key has `ok: false` and `value: null` for that claim only. A seed the budget left unrun (the job stopped) is listed the same way; a seed the time rule left out is not in `per_seed` at all but in `seeds_not_started` (optional, `[]` when absent).
 5. Flush `live.log` every 10 s, mirroring the last 200 lines of stdout/stderr.
-6. Exit codes: `0` completed · `10` experiment error (a seed's script failed, or wrote no claim's value) · `20` budget timeout · `30` contract error. A claim missing from some seeds of a completed job is that claim's problem only: its verdict sees fewer seeds.
+6. Exit codes: `0` completed · `10` experiment error (a seed's script failed, or wrote no claim's value) · `20` budget timeout · `30` contract error. A claim missing from some seeds of a completed job is that claim's problem only: its verdict sees fewer seeds. Stopping by the time rule is not a timeout: with every other seed done the job exits `0`; `20` stays for a seed cut at the deadline or a seed never reached within the budget.
 
 ### 7.1 Trusting `results.json`
 
@@ -216,7 +300,8 @@ reason `NOT_MEASURED`, decided by code.
 
 - `run_id`, `attempt` and `scale` must equal the stored manifest, and `claims` must list exactly the manifest's claims in the same order, each with the same `claim_ref`, `claim_type`, `metric`, `metric_key`, `higher_is_better` and baseline `name` and `key`; any mismatch → `exit_reason` is overridden to `contract_error` (FSM `CONTRACT_ERROR`).
 - In every claim, `per_seed[].seed` values must be unique and a subset of `manifest.seeds`; the same holds for `baseline.per_seed`. `value: null` is allowed only with `ok: false`. A number too large for a float (a JSON integer of hundreds of digits) is a contract error.
-- The analysis is per claim: `{exit_reason, claims: {claim_ref: {measurements, used_seeds}}, wall_clock_s, gpu}`. A RELATIVE claim uses only the seeds where both values are present.
+- `seeds_not_started` must be a tail of `manifest.seeds` (its last k seeds, in order) with k at most `len(seeds) - min_seeds`, none of them in any `per_seed` list, in a job that ended (`completed` or `experiment_error`) and ran long enough for the rule to fire: `wall_clock_s × 2.25 + 10 > min(target_seconds, budget_seconds)` (at the stop the longest seed is part of the elapsed time). A manifest without `min_seeds` allows only `[]`. Anything else is a contract error. The script runs as the runner's user and could rewrite the file, so these checks bound a forgery rather than rule it out; the verdict never reads the list (only the Limitations wording does), and a script that can forge it can as well forge values.
+- The analysis is per claim: `{exit_reason, claims: {claim_ref: {measurements, used_seeds}}, wall_clock_s, gpu, seeds_not_started}`. A RELATIVE claim uses only the seeds where both values are present.
 - `Measurements.scale` and `higher_is_better` come from the manifest and the stored `Claim`, never from `results.json`.
 
 ## 8. Job specs
@@ -226,9 +311,9 @@ reason `NOT_MEASURED`, decided by code.
 | Image | `p2p-provisioner@sha256:…` | `p2p-provisioner@sha256:…` | `p2p-runner@sha256:…` | `p2p-runner-cpu@sha256:…` |
 | Platform / preset | `cpu-d3` / `4vcpu-16gb` | `cpu-d3` / `4vcpu-16gb` | `gpu-l40s-a` / `1gpu-8vcpu-32gb` (fallback `gpu-l40s-d` / `1gpu-16vcpu-96gb`) | `cpu-d3` / `4vcpu-16gb` |
 | Disk | 50Gi | 50Gi | 100Gi | 30Gi |
-| Timeout (platform) | 1h (minimum allowed) | 1h | 1h | 1h |
+| Timeout (platform) | 1h (minimum allowed) | 1h | 1h, or 20 min of queue + the watchdog + 5 min when longer (A-47: a 60-minute GPU budget; to verify with S12, `TIMEOUT=90m`) | 1h |
 | Our watchdog | 20 min from submission (provisioner deadline 18 min) | what is left of the provision job's 20 min (same deadline) | `budget_seconds + 300` from the end of the queue | `timeout_s + 300` s from the end of the queue (S12: 218 s from create to start) |
-| Queue cap | none (the watchdog covers it) | none | 20 min (`QUEUE_CAP_S`) | 10 min |
+| Queue cap | none (the watchdog covers it) | none | 20 min (`QUEUE_CAP_S`); with `auto`, what is left of `gpu_wait_s` | 10 min |
 | Subnet | `provision` | `provision` | `exec` | `exec` |
 | Volumes | `p2p-run-…:/mnt/run:rw`, `p2p-cache:/mnt/cache:rw` | `p2p-run-…:/mnt/run:rw` only | `p2p-run-…:/mnt/run:rw`, `p2p-cache:/mnt/cache:ro` | same as exec |
 | Preemptible | no | no | yes in dev/eval, **no** for demo recordings (`P2P_GPU_PREEMPTIBLE`) | no |
@@ -332,6 +417,27 @@ else stays `CapacityError`, as above:
 - a limit that is not plain ASCII digits;
 - `not_enough_resources` or `too_many_requests` in the error;
 - a message that names no quota in that form.
+
+**GPU when needed (A-47, `P2P_EXEC_BACKEND=auto`).** PLANNING sets each run's target in
+`plan.json` (`PlanArtifact`): `cpu` (a Sandboxes exec job, `budget_seconds` at most
+`cpu_minutes × 60`) or `gpu` (the GPU job above, `budget_seconds` at most 3600, the manifest's
+upper bound), with the CPU plan as `cpu_plan`. A GPU target's exec job has `gpu_wait_s` (600 s),
+counted from its first creation and kept in `runs/<run_id>/gpu_window.json`, to leave the
+platform's queue (PROVISIONING; a re-attached job after a restart counts from its first
+creation too). A job seen out of the queue, pulling its image or running, is kept: its own
+watchdog bounds it, so a slow pull is never read as no GPU. Whatever keeps it from leaving the
+queue falls back to the CPU plan: no capacity on either platform, still queued at the end of
+the window, `QuotaExceeded`, a creation the platform finished unsuccessfully or refused outright
+(`JobCreateFailed`: S5's `code=13`, an invalid argument, not found, permission denied, a failed
+precondition), a job that ends `FAILED` or `CANCELLED` without ever leaving the queue and with no
+results, or the daily `cloud_usd` cap refusing it. An error while polling, or a creation that
+may have made a job, fails the run as before; the kill switch stops it as usual. Before the fallback every
+`p2p-exec-<slug>-*` job is stopped; then `runs/<run_id>/gpu_fallback.json` (`GpuFallback`: the
+reason, the message shown, the attempt) is written once, a `NO_GPU_FALLBACK_CPU` warning is
+emitted (an alert log for a platform error), and the run goes back to PROVISIONING and
+SMOKE_TESTING on the CPU plan. Its exec job is attempt 3 (`p2p-exec-<slug>-3`), on Sandboxes,
+never preemptible. A GPU job that ran and then failed (a CUDA OOM, say) is the experiment's
+result, as before: no fallback.
 
 ## 9. Interfaces
 

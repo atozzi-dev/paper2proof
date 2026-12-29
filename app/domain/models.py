@@ -1,9 +1,17 @@
 """Shared domain types (docs/specs/verdict-engine.md, architecture §6.1). Defined once, reused."""
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 
 class _Strict(BaseModel):
@@ -41,6 +49,7 @@ class ReasonCode(StrEnum):
     REDUCED_SCALE_ABSOLUTE = "REDUCED_SCALE_ABSOLUTE"
     REDUCED_SCALE_CONTRADICTS = "REDUCED_SCALE_CONTRADICTS"
     IMPLAUSIBLE_GAP = "IMPLAUSIBLE_GAP"  # ABSOLUTE, more than implausible_ratio times off
+    BASELINE_MISMATCH = "BASELINE_MISMATCH"  # RELATIVE: our baseline did not reach the paper's
     NOT_MEASURED = "NOT_MEASURED"  # the experiment does not measure this claim (code-set)
 
 
@@ -83,6 +92,12 @@ class VerdictConfig(_Strict):
     # written before the rule still load.
     # None disables the implausible-gap rule; finite only (verdict.json is strict JSON)
     implausible_ratio: float | None = Field(default=2.0, gt=1, allow_inf_nan=False)
+    # RELATIVE at full scale: a baseline worse than the paper's own by more than this many
+    # tolerance bands is not the paper's experiment (verdict-engine.md, Baseline
+    # calibration). None disables the rule; defaulted like implausible_ratio.
+    # At least 1: a narrower band would call a baseline inside the verdict's own tolerance
+    # worse than the paper's.
+    calibration_factor: float | None = Field(default=2.0, ge=1, allow_inf_nan=False)
 
 
 class Verdict(_Strict):
@@ -168,6 +183,42 @@ class DatasetReq(_Strict):
     max_bytes: int = Field(default=2_000_000_000, gt=0, le=10_000_000_000)
 
 
+class SetupKind(StrEnum):
+    NUMBER = "NUMBER"  # compared as numbers
+    CHOICE = "CHOICE"  # words (an optimizer, a protocol): matched by the Coder's declaration
+
+
+class SetupItem(_Strict):
+    """One condition of the experiment that the paper states (the Planner lists them; code
+    compares). Every text field is model text read from the paper: untrusted, bounded."""
+
+    # Read leniently (PLANNING cuts the text to 80 characters, fills `planned` and renumbers
+    # the ids): a long value must not invalidate the whole plan.
+    id: str = Field(min_length=1, max_length=40)  # code renumbers them: "s1", "s2", ...
+    name: str = Field(min_length=1, max_length=300)
+    kind: SetupKind
+    paper: str = Field(min_length=1, max_length=300)  # the value as the paper writes it
+    # What this run is planned to use; None is the paper's value (PLANNING fills it in), so
+    # the Planner writes it only to plan something else, never to say the same in other words.
+    planned: str | None = Field(default=None, max_length=300)
+    source_ref: str = Field(default="", max_length=300)  # where the paper says so
+
+
+class SetupRecord(_Strict):
+    """What the run used for one SetupItem, as SMOKE_TESTING recorded it at finish
+    (smoke_result.json `setup`). Code writes `matches_paper`: for a number by comparing it
+    with the paper's, for a choice from the Coder's own declaration."""
+
+    id: str = Field(min_length=1, max_length=8)
+    name: str = Field(min_length=1, max_length=80)
+    kind: SetupKind
+    paper: str = Field(min_length=1, max_length=80)
+    planned: str = Field(min_length=1, max_length=80)
+    used: str = Field(min_length=1, max_length=80)  # the value the Coder declared
+    where: str = Field(min_length=1, max_length=200)  # the file it is written in
+    matches_paper: StrictBool
+
+
 class Plan(_Strict):
     mode: PlanMode
     claim_ids: list[str] = Field(min_length=1)
@@ -179,6 +230,8 @@ class Plan(_Strict):
     entrypoint_hint: str | None = None
     gpu_minutes_est: float = Field(ge=0)
     notes: list[str] = Field(default_factory=list)
+    # Lenient bound: PLANNING keeps the first usable ones (setup_check.MAX_SETUP_ITEMS).
+    setup: list[SetupItem] = Field(default_factory=list, max_length=40)
 
     @field_validator("seeds")
     @classmethod
@@ -192,3 +245,53 @@ class Plan(_Strict):
         if set(self.claim_types) != set(self.claim_ids):
             raise ValueError("claim_types must have exactly one entry per claim id")
         return self
+
+
+class ExecTarget(StrEnum):
+    """Where a run's experiment executes (A-47): a Token Factory Sandbox on CPU, or one GPU."""
+
+    CPU = "cpu"
+    GPU = "gpu"
+
+
+class PlanArtifact(_Strict):
+    """runs/<id>/plan.json, PLANNING's output. A GPU target carries its worst-case cost (the
+    whole GPU allowance) and, with P2P_EXEC_BACKEND=auto, the CPU plan it falls back to when no
+    GPU starts in time; a CPU target has neither. The two-key plan.json of runs planned before
+    A-47 reads as CPU."""
+
+    plan: Plan
+    est_cost_usd: float = Field(ge=0)
+    target: ExecTarget = ExecTarget.CPU
+    cpu_plan: Plan | None = None
+    est_cost_max_usd: float | None = Field(default=None, ge=0)
+    gpu_skipped: str | None = Field(default=None, max_length=300)  # why a GPU was not used
+
+    @model_validator(mode="after")
+    def _fallback_only_for_gpu(self) -> Self:
+        gpu = self.target is ExecTarget.GPU
+        if gpu != (self.est_cost_max_usd is not None) or (not gpu and self.cpu_plan is not None):
+            raise ValueError(
+                "a GPU target has a maximum cost (and, but for the designed deploy, a "
+                "CPU fallback plan); a CPU target neither"
+            )
+        return self
+
+
+class FallbackReason(StrEnum):
+    """Why a GPU run ran its CPU plan instead (A-47)."""
+
+    NO_CAPACITY = "NO_CAPACITY"
+    QUEUE_TIMEOUT = "QUEUE_TIMEOUT"
+    QUOTA = "QUOTA"
+    PLATFORM_ERROR = "PLATFORM_ERROR"
+    DAILY_CAP = "DAILY_CAP"
+
+
+class GpuFallback(_Strict):
+    """runs/<id>/gpu_fallback.json: written once by EXECUTING when the GPU job never ran."""
+
+    reason: FallbackReason
+    message: str = Field(min_length=1, max_length=300)
+    at: datetime
+    gpu_attempt: int = Field(ge=1)

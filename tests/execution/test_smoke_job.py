@@ -51,7 +51,9 @@ class Clock:
         self.t += seconds
 
 
-def _writes_result(storage: FakeRunStorage, echo: bool = True, **result: Any) -> Any:
+def _writes_result(
+    storage: FakeRunStorage, echo: bool = True, old_runner: bool = False, **result: Any
+) -> Any:
     def on_submit(spec: JobSpec) -> None:
         manifest = json.loads(spec.inject_files["/etc/p2p/smoke.json"])
         iteration = manifest["iteration"]
@@ -59,6 +61,8 @@ def _writes_result(storage: FakeRunStorage, echo: bool = True, **result: Any) ->
                 "metrics": {"acc": 0.5}, **result}  # fmt: skip
         if echo:
             body["nonce"] = manifest["nonce"]
+        if "smoke_folder" in manifest and not old_runner:  # A-50: where the subset went
+            body["data_folder"] = manifest["smoke_folder"]
         storage.objects[(RUN, f"smoke/{iteration}/result.json")] = json.dumps(body).encode()
 
     return on_submit
@@ -396,3 +400,145 @@ async def test_a_backend_error_after_the_inputs_still_fails_the_step(
     env = await smoke.prepare(RUN, {"train.py": b"a"})
     with pytest.raises(JobBackendError, match=message[:20]):
         await smoke.run(env, ARGV, {}, 60)
+
+
+async def test_the_manifest_names_the_subset_s_dataset_folder(store: Store) -> None:
+    """A-50: the runner extracts the subset where the exec job has the whole dataset."""
+    storage = FakeRunStorage()
+    jobs = FakeJobBackend(on_submit=_writes_result(storage))
+    ctx = await ctx_at(store, StepName.SMOKE_TESTING, previous=[(StepName.PROVISIONING, "p")])
+    ctx = RunContext(**{**ctx.__dict__, "jobs": jobs})
+    smoke = JobSmokeExecutor(
+        ctx,
+        archives=ARCHIVES,
+        storage=storage,
+        config=CFG,
+        cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
+        smoke_folder="ylecun__mnist",
+    )
+    env = await smoke.prepare(RUN, {"train.py": b"x"})
+    await smoke.run(env, ARGV, {}, 60)
+    ((_, _, _, spec),) = jobs.jobs.values()
+    assert json.loads(spec.inject_files["/etc/p2p/smoke.json"])["smoke_folder"] == "ylecun__mnist"
+
+
+async def test_no_subset_no_folder(store: Store) -> None:
+    storage = FakeRunStorage()
+    jobs = FakeJobBackend(on_submit=_writes_result(storage))
+    ctx = await ctx_at(store, StepName.SMOKE_TESTING, previous=[(StepName.PROVISIONING, "p")])
+    ctx = RunContext(**{**ctx.__dict__, "jobs": jobs})
+    smoke = JobSmokeExecutor(
+        ctx,
+        archives=ArchiveDigests(overlay="a" * 64, repo=None, data=[]),
+        storage=storage,
+        config=CFG,
+        cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
+        smoke_folder="ylecun__mnist",
+    )
+    env = await smoke.prepare(RUN, {"train.py": b"x"})
+    await smoke.run(env, ARGV, {}, 60)
+    ((_, _, _, spec),) = jobs.jobs.values()
+    assert "smoke_folder" not in json.loads(spec.inject_files["/etc/p2p/smoke.json"])
+
+
+@pytest.mark.parametrize("folder", ["../etc", "a/b", ".x", ""])
+async def test_an_invalid_folder_is_refused(store: Store, folder: str) -> None:
+    ctx = await ctx_at(store, StepName.SMOKE_TESTING, previous=[(StepName.PROVISIONING, "p")])
+    with pytest.raises(ValueError, match="smoke folder"):
+        JobSmokeExecutor(
+            ctx,
+            archives=ARCHIVES,
+            storage=FakeRunStorage(),
+            config=CFG,
+            cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
+            smoke_folder=folder,
+        )
+
+
+async def test_a_runner_from_before_the_folder_stops_the_run(store: Store) -> None:
+    """Infra review of A-50: an old runner-cpu image ignores smoke_folder and extracts the
+    subset to data/smoke, where no script looks; every smoke run would fail the same way."""
+    from app.domain.errors import P2PError
+    from app.domain.models import ErrorCode
+
+    storage = FakeRunStorage()
+    jobs = FakeJobBackend(on_submit=_writes_result(storage, old_runner=True))
+    ctx = await ctx_at(store, StepName.SMOKE_TESTING, previous=[(StepName.PROVISIONING, "p")])
+    ctx = RunContext(**{**ctx.__dict__, "jobs": jobs})
+    smoke = JobSmokeExecutor(
+        ctx,
+        archives=ARCHIVES,
+        storage=storage,
+        config=CFG,
+        cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
+        smoke_folder="ylecun__mnist",
+    )
+    env = await smoke.prepare(RUN, {"train.py": b"x"})
+    with pytest.raises(P2PError) as err:
+        await smoke.run(env, ARGV, {}, 60)
+    assert err.value.code is ErrorCode.INTERNAL_ERROR
+    assert "runner-cpu image" in str(err.value)
+
+
+class DiskFullJobs(FakeJobBackend):
+    """Sandboxes after InterpretML's overlay filled the instance (A-51)."""
+
+    def __init__(self, reason: str | None) -> None:
+        super().__init__(final_state=JobState.FAILED)
+        self.reason = reason
+
+    async def failure_reason(self, handle: JobHandle) -> str | None:
+        return self.reason
+
+
+@pytest.mark.parametrize(("reason", "disk_full"), [("disk_full", True), (None, False)])
+async def test_a_full_sandbox_disk_is_its_own_error(
+    store: Store, reason: str | None, disk_full: bool
+) -> None:
+    from app.execution.smoke import SmokeDiskFull
+
+    storage = FakeRunStorage()
+    smoke, _ = await _executor(store, DiskFullJobs(reason), storage)
+    env = await smoke.prepare(RUN, {"train.py": b"x"})
+    with pytest.raises(SmokeUnavailable) as err:
+        await smoke.run(env, ARGV, {}, 60)
+    assert isinstance(err.value, SmokeDiskFull) is disk_full
+
+
+def _runner_smoke() -> Any:
+    """images/runner/smoke.py, as tests/runner/test_smoke_entry.py loads it (stdlib only)."""
+    import importlib.util
+    import sys
+
+    sys.path.insert(0, str(ROOT / "images/runner"))
+    path = ROOT / "images/runner/smoke.py"
+    spec = importlib.util.spec_from_file_location("p2p_smoke_contract", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["p2p_smoke_contract"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("folder", ["ylecun__mnist", None])
+async def test_the_runner_accepts_the_manifest_the_control_plane_writes(
+    store: Store, folder: str | None
+) -> None:
+    """Infra review of A-50: the two sides of the smoke manifest, checked against each other."""
+    storage = FakeRunStorage()
+    jobs = FakeJobBackend(on_submit=_writes_result(storage))
+    ctx = await ctx_at(store, StepName.SMOKE_TESTING, previous=[(StepName.PROVISIONING, "p")])
+    ctx = RunContext(**{**ctx.__dict__, "jobs": jobs})
+    smoke = JobSmokeExecutor(
+        ctx,
+        archives=ARCHIVES,
+        storage=storage,
+        config=CFG,
+        cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
+        smoke_folder=folder,
+    )
+    env = await smoke.prepare(RUN, {"train.py": b"x"})
+    await smoke.run(env, ARGV, {}, 60)
+    ((_, _, _, spec),) = jobs.jobs.values()
+    manifest = json.loads(spec.inject_files["/etc/p2p/smoke.json"])
+    assert _runner_smoke().validate(manifest) == manifest

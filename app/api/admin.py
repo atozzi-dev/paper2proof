@@ -3,6 +3,7 @@
 Not part of the public OpenAPI schema. `python -m app.admin_cli` calls them
 (docs/OPERATIONS.md)."""
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import RUN_ID, client_ip, get_state
 from app.domain.models import RunStatus, VerdictKind
+from app.ingestion.title import display_title
 from app.settings import MIN_SECRET_LEN
 from app.verdict.summary import kinds_summary
 
@@ -51,6 +53,7 @@ class Listing(BaseModel):
 class InviteRequest(BaseModel):
     quota_per_day: int = Field(default=DEFAULT_QUOTA, ge=1, le=100)
     expires_at: datetime | None = None
+    gpu_runs_per_day: int = Field(default=0, ge=0, le=20)  # A-47: 0 keeps it on CPU
 
 
 class InviteCreated(BaseModel):
@@ -64,10 +67,17 @@ class InviteView(BaseModel):
     used_on: date | None
     expires_at: datetime | None
     active: bool
+    gpu_runs_per_day: int
+    gpu_used_today: int
 
 
 class RevokeInvite(BaseModel):
     id: str = Field(pattern=r"^[0-9a-f]{12,64}$")  # a prefix of the code's sha256
+
+
+class TitleBackfill(BaseModel):
+    updated: int
+    failed: int  # papers that could not be read (a storage error, not a paper)
 
 
 class AdminRun(BaseModel):
@@ -140,7 +150,9 @@ async def curate(run_id: str, body: Listing, request: Request) -> Response:
 async def create_invite(body: InviteRequest, request: Request) -> InviteCreated:
     code = secrets.token_urlsafe(18)
     digest = hashlib.sha256(code.encode()).hexdigest()
-    await get_state(request).store.create_invite(digest, body.quota_per_day, body.expires_at)
+    await get_state(request).store.create_invite(
+        digest, body.quota_per_day, body.expires_at, gpu_runs_per_day=body.gpu_runs_per_day
+    )
     return InviteCreated(code=code)
 
 
@@ -155,6 +167,10 @@ async def list_invites(request: Request) -> list[InviteView]:
             used_on=invite.used_on,
             expires_at=invite.expires_at,
             active=invite.active(now),
+            gpu_runs_per_day=invite.gpu_runs_per_day,
+            gpu_used_today=invite.gpu_used_today
+            if invite.gpu_used_on == now.astimezone(UTC).date()
+            else 0,
         )
         for invite in await get_state(request).store.list_invites()
     ]
@@ -169,3 +185,29 @@ async def revoke_invite(body: RevokeInvite, request: Request) -> Response:
     if matches > 1:
         raise HTTPException(409, "several invites match: give more characters of the id")
     return Response(status_code=204)
+
+
+@router.post("/titles/backfill")
+async def backfill_titles(request: Request) -> TitleBackfill:
+    """Runs ingested before migration 0008 have no title: fill it from the paper INGESTING kept,
+    cleaned as INGESTING cleans it now. Runs whose paper can't be read are left as they are."""
+    state = get_state(request)
+    if state.artifacts is None:
+        raise HTTPException(503, "no artifact store")
+    artifacts = state.artifacts
+    updated = failed = 0
+    for run_id in await state.store.runs_without_title():
+        key = f"runs/{run_id}/ingested.json"
+        try:
+            raw = await asyncio.to_thread(artifacts.get_json, key)
+        except FileNotFoundError:
+            continue
+        except Exception:
+            failed += 1
+            continue
+        found = raw.get("title") if isinstance(raw, dict) else None  # only the title is read
+        title = display_title(found, None) if isinstance(found, str) else None
+        if title:
+            await state.store.set_title(run_id, title)
+            updated += 1
+    return TitleBackfill(updated=updated, failed=failed)

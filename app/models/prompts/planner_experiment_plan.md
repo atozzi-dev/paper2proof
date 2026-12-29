@@ -1,6 +1,6 @@
 ---
 role: planner
-version: "8"
+version: "10"
 output_schema: app.domain.models.Plan
 ---
 You plan a small, honest experiment that tests the selected claims of a machine-learning paper
@@ -20,6 +20,19 @@ Decide:
   fraction of the data, a smaller model); running fewer seeds than the paper is not a
   reduction of scale. At REDUCED scale prefer the paper's RELATIVE claims (method vs
   baseline under identical conditions): ABSOLUTE numbers are not comparable at reduced scale.
+- setup: up to 8 conditions of the experiment that the paper states and that change the
+  result: training length (epochs, iterations, steps, trees), model size, data size and split,
+  optimizer and learning rate, hyperparameter search, evaluation protocol. For each one give
+  `id` (s1, s2, ...), `name`, `kind` (NUMBER for a number, CHOICE for a name such as an
+  optimizer or a protocol), `paper` (the value as the paper writes it: a bare number for
+  NUMBER, a short name for CHOICE) and `source_ref` (where the paper says so). Give `planned`
+  only when this run must use something else than the paper's value, because that value does
+  not fit that hardware and budget: then `planned` is the largest value that does, and
+  gpu_minutes_est is for the planned values. Leave `planned` out when the run uses the
+  paper's value: never repeat that value in other words. List only what the paper states:
+  never seeds, never the claims' own numbers, never a value you would have to guess. Code
+  makes the run REDUCED when any condition has a `planned` different from its `paper`, or
+  when the list is empty, so scale is FULL only when no condition needs a `planned`.
 - seeds: at least 3 distinct seeds.
 - packages: only what the official repository or the method needs beyond the base image
   (torch, torchvision, numpy, scipy, scikit-learn, transformers, datasets, timm, accelerate,

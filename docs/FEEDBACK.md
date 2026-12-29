@@ -39,6 +39,14 @@ which worked on the first call.
 
 ## Token Factory (inference API)
 
+### 2026-12-29 — A tool choice forced by name never returns when the schema has a long maxLength
+- **Context:** A-62, the Coder step forcing `write_file` after a repeated failing call, on `nvidia/Nemotron-3.5-Super-VL`.
+- **What happened:** with `tool_choice: {"type": "function", "function": {"name": "write_file"}}`, where the parameter `content` has `"maxLength": 102400`, the request got no answer in 120 s (`APITimeoutError`). This happened with all seven tools and with `write_file` alone. The same request with `tool_choice: "required"` answered in 36 to 44 s. With the choice forced by name and the `maxLength` removed, it answered in **1.9 s**. In production this cost 8 minutes of timeouts and retries, and the run failed with MODEL_UNAVAILABLE.
+- **Expected:** a long string limit costs nothing at decoding time, or the request is refused at once with a clear error such as "maxLength too large for guided decoding".
+- **Impact:** one failed production run, and a probe to find the cause. Workaround: no `maxLength` above 2000 in a tool schema sent to the model; the limit is checked on our side instead.
+- **Suggestion:** document the limits of constrained decoding (which JSON Schema keywords, and what sizes), and fail fast instead of hanging.
+- **Severity:** major
+
 ### 2026-10-17 — Batch API wire format and batch pricing not pinned down for us yet
 - **Context:** A-30, building `app/models/batch.py` for the extraction eval (set C) and the routing ablation. Offline only: no paid call made yet.
 - **What happened:** Our model-routing spec only says "Files API upload, create a batch, poll, download output and error files, map by `custom_id`". To write the client we had to assume the OpenAI Batch format: input lines `{custom_id, method, url, body}` with `url = /v1/chat/completions`, `completion_window = "24h"`, output lines `{id, custom_id, response: {status_code, request_id, body}, error}`, a separate error file, and per-line `usage`. Not yet verified against Token Factory: whether `response` wraps the completion in `status_code`/`body`, whether failed lines go to the error file or inline, which `completion_window` values are accepted, whether `chat_template_kwargs` (reasoning on/off) is honoured in batch bodies, and the batch discount (`batch_discount: 0.5` in `config/pricing.yaml` is indicative).
@@ -48,6 +56,33 @@ which worked on the first call.
 - **Severity:** minor
 
 ## Token Factory Sandboxes
+
+### 2026-11-20 — The program can write 48 GiB, yet inputs ran out of disk; `resources.cost` is not what is billed
+- **Context:** spike S15 (`spikes/s15_sandbox_disk.py`, A-52): measuring the disk of an
+  instance on the imported runner-cpu image, networking disabled, to size an input check
+  after the 2026-10-30 ENOSPC above.
+- **What happened:** `df` shows the root as a `virtiofs` with 50000000000 KiB (about 46 TiB)
+  and 3% used; `/tmp`, `/work`, `/mnt/run` and `/root` all sit on it. `dd` wrote 48 GiB into
+  `/tmp` (the spike's cap) in 85 s with no error. The October failure, about 5 s after start
+  with no exit code and `No space left on device (os error 28)` in the operation's `error`, so
+  came from something else: most likely the staging of the mounted input files, or the
+  `instance_max_layer_bytes` limit (12 GiB). Neither is described. The operation reported
+  `resources.cost` 0.107 USD for about 93 s of instance time (10.7 s of CPU, 48 GiB written).
+  Two control runs showed that the cost follows CPU time: 90 s idle cost 0.0003 USD, 5 s of
+  one busy CPU cost 0.0503 USD, so about 0.01 USD per CPU-second (36 USD per CPU-hour). Yet the
+  bill does not follow it: our operations report 125.90 USD since October, while the whole
+  Token Factory bill for October, model tokens included, was 13.04 USD.
+- **Expected:** a documented limit for each place a job's bytes go (mounted files, the image
+  layer, the root filesystem, `/dev/shm`), and a price list that says what `cost` is made of
+  (instance time, CPU, bytes written).
+- **Impact:** a client cannot check its inputs against a limit before it starts, and cannot
+  estimate a run's cost: our budget prices a sandbox like a cpu-d3 VM (about 0.078 USD per
+  hour for 4 vCPU), and a field named `cost` that is not the bill sent us to the invoice to
+  find out which one to trust.
+- **Suggestion:** publish the per-instance limits (`df` reporting the host's shared filesystem
+  misleads), name the limit an ENOSPC hit in the operation's error, and document what
+  `resources.cost` measures, or report the billed amount in it.
+- **Severity:** major
 
 ### 2026-10-30 — An instance runs out of disk with no limit documented, and only the operation says so
 - **Context:** eval set B, InterpretML (1909.09223): smoke runs of an experiment with
@@ -171,6 +206,22 @@ which worked on the first call.
 - **Impact:** GPU experiments become best effort near the deadline; our orchestrator already maps this to the `CAPACITY` error code and reports the verdict as inconclusive for capacity.
 - **Suggestion:** a capacity hint per platform and preset in the API or console.
 - **Severity:** major
+
+### 2026-12-29 — A digest-pinned registry image is refused: "label value length (131) exceeds maximum value (64)"
+- **Context:** H-14 / A-47, spike S5 `--mode isolated` with our own runner image as the probe.
+- **What happened:** `nebius ai job create --image cr.eu-north1.nebius.cloud/<registry>/p2p-runner-cpu@sha256:<64 hex> ...` failed with `InvalidArgument: metadata.labels is invalid ... service compute, violations: metadata.labels: label value length (131) exceeds maximum value (64)`. 131 is the length of the image reference. The same image under a 53-character tag was accepted.
+- **Expected:** a job can use any valid image reference, above all one pinned by digest in the project's own registry. Pinning by digest is the usual supply-chain practice.
+- **Impact:** every GPU job of ours is refused at create. We reference images by digest only, so the GPU path cannot run.
+- **Suggestion:** do not copy the full image reference into a compute label, or truncate or hash it there; document the limit until then.
+- **Severity:** blocker
+
+### 2026-12-29 — A GPU job in a subnet without internet stays in STARTING forever, with no error
+- **Context:** H-14 / A-47, spike S5 `--mode isolated`: exec subnet whose default route points at an allocation nobody holds, so jobs have no egress.
+- **What happened:** the job's VM started (RUNNING, private IP only), and the job stayed in STARTING with "Provisioning resources for the workload" for 12 to 15 minutes, until we cancelled it. This happened both with a public Docker Hub image and with an image from the project's own Container Registry. `nebius ai job create` blocked the whole time. In October the same setup failed at once with a bare `code=13`.
+- **Expected:** either the registry is reachable from a private subnet (a private endpoint), or the job fails fast with "image pull failed: no route to <registry>".
+- **Impact:** network-isolated GPU jobs, which our design requires for running untrusted code, cannot run. We paid for about 30 minutes of idle L40S time to find out.
+- **Suggestion:** document how a job in a subnet without internet egress pulls its image (a private registry endpoint, or a NAT only for Nebius services), and surface image pull errors in the job status.
+- **Severity:** blocker
 
 ## Networking, IAM, Storage, KMS
 

@@ -374,6 +374,12 @@ export interface components {
             /** Events */
             events: components["schemas"]["EventEnvelope"][];
         };
+        /**
+         * ExecTarget
+         * @description Where a run's experiment executes (A-47): a Token Factory Sandbox on CPU, or one GPU.
+         * @enum {string}
+         */
+        ExecTarget: "cpu" | "gpu";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -459,6 +465,8 @@ export interface components {
             scale: components["schemas"]["Scale"];
             /** Seeds */
             seeds: number[];
+            /** Setup */
+            setup?: components["schemas"]["SetupItem"][];
         };
         /**
          * PlanMode
@@ -467,17 +475,24 @@ export interface components {
         PlanMode: "REPO_FIRST" | "FROM_SCRATCH";
         /** PlanReadyPayload */
         PlanReadyPayload: {
+            cpu_plan?: components["schemas"]["Plan"] | null;
+            /** Est Cost Max Usd */
+            est_cost_max_usd?: number | null;
             /** Est Cost Usd */
             est_cost_usd: number;
+            /** Gpu Skipped */
+            gpu_skipped?: string | null;
             /** Needs Approval */
             needs_approval: boolean;
             plan: components["schemas"]["Plan"];
+            /** @default cpu */
+            target: components["schemas"]["ExecTarget"];
         };
         /**
          * ReasonCode
          * @enum {string}
          */
-        ReasonCode: "BUDGET" | "CAPACITY" | "MISSING_DATA" | "RUNTIME_ERROR" | "UNDERSPECIFIED_CLAIM" | "INSUFFICIENT_SEEDS" | "HIGH_VARIANCE" | "REDUCED_SCALE_ABSOLUTE" | "REDUCED_SCALE_CONTRADICTS" | "IMPLAUSIBLE_GAP" | "NOT_MEASURED";
+        ReasonCode: "BUDGET" | "CAPACITY" | "MISSING_DATA" | "RUNTIME_ERROR" | "UNDERSPECIFIED_CLAIM" | "INSUFFICIENT_SEEDS" | "HIGH_VARIANCE" | "REDUCED_SCALE_ABSOLUTE" | "REDUCED_SCALE_CONTRADICTS" | "IMPLAUSIBLE_GAP" | "BASELINE_MISMATCH" | "NOT_MEASURED";
         /** RunCard */
         RunCard: {
             /** Arxiv Id */
@@ -490,6 +505,8 @@ export interface components {
             /** Id */
             id: string;
             status: components["schemas"]["RunStatus"];
+            /** Title */
+            title?: string | null;
             /** Verdict Summary */
             verdict_summary: string | null;
         };
@@ -505,8 +522,15 @@ export interface components {
              * @enum {string}
              */
             exit_reason: "completed" | "experiment_error" | "budget_timeout" | "contract_error" | "capacity";
+            /** Gpu Fallback */
+            gpu_fallback?: string | null;
             hardware: components["schemas"]["HardwareView"];
             scale: components["schemas"]["ScaleView"];
+            /**
+             * Seeds Not Started
+             * @default []
+             */
+            seeds_not_started: number[];
             /** Seeds Planned */
             seeds_planned: number[];
             /** Seeds Used */
@@ -515,6 +539,8 @@ export interface components {
             seeds_used_by_claim: {
                 [key: string]: number[];
             };
+            /** Setup */
+            setup: components["schemas"]["SetupRecord"][];
         };
         /**
          * RunStatus
@@ -550,6 +576,8 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Steps */
             steps: components["schemas"]["StepView"][];
+            /** Title */
+            title?: string | null;
             /** Verdicts */
             verdicts: components["schemas"]["VerdictView"][];
         };
@@ -586,6 +614,55 @@ export interface components {
         SessionRequest: {
             /** Invite Code */
             invite_code: string;
+        };
+        /**
+         * SetupItem
+         * @description One condition of the experiment that the paper states (the Planner lists them; code
+         *     compares). Every text field is model text read from the paper: untrusted, bounded.
+         */
+        SetupItem: {
+            /** Id */
+            id: string;
+            kind: components["schemas"]["SetupKind"];
+            /** Name */
+            name: string;
+            /** Paper */
+            paper: string;
+            /** Planned */
+            planned?: string | null;
+            /**
+             * Source Ref
+             * @default
+             */
+            source_ref: string;
+        };
+        /**
+         * SetupKind
+         * @enum {string}
+         */
+        SetupKind: "NUMBER" | "CHOICE";
+        /**
+         * SetupRecord
+         * @description What the run used for one SetupItem, as SMOKE_TESTING recorded it at finish
+         *     (smoke_result.json `setup`). Code writes `matches_paper`: for a number by comparing it
+         *     with the paper's, for a choice from the Coder's own declaration.
+         */
+        SetupRecord: {
+            /** Id */
+            id: string;
+            kind: components["schemas"]["SetupKind"];
+            /** Matches Paper */
+            matches_paper: boolean;
+            /** Name */
+            name: string;
+            /** Paper */
+            paper: string;
+            /** Planned */
+            planned: string;
+            /** Used */
+            used: string;
+            /** Where */
+            where: string;
         };
         /** Stats */
         Stats: {

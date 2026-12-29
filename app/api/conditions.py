@@ -11,10 +11,21 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from app.domain.contracts import ExecManifest
-from app.domain.models import Plan, PlanMode, Scale, StepName
+from app.domain.models import (
+    GpuFallback,
+    Plan,
+    PlanArtifact,
+    PlanMode,
+    Scale,
+    SetupRecord,
+    StepName,
+)
+from app.orchestrator.fallback import fallback_key
+from app.orchestrator.setup_check import clean
 from app.storage.artifacts import ArtifactStore
 from app.storage.store import StepRecord, Store
 from app.verdict.explanation import mentions_verdict
+from app.verdict.limitations import WITHHELD
 from app.verdict.results import Analysis, ExitReason
 
 log = logging.getLogger(__name__)
@@ -40,10 +51,17 @@ class RunConditions(BaseModel):
     seeds_planned: list[int]
     seeds_used: list[int]  # seeds that gave at least one claim a value
     seeds_used_by_claim: dict[str, list[int]]  # by claim id: a seed may fail one claim only
+    # the planned seeds the time rule left out (A-46): never run, so never failed
+    seeds_not_started: list[int] = []
     hardware: HardwareView
     code: PlanMode | None  # None when the plan can't be read
     deviations: list[str]  # deviations from the paper recorded in the plan
+    # what the run used for each condition of the plan's setup; the name and the values
+    # are the paper's and the Coder's words (model text, bounded): shown as plain text
+    setup: list[SetupRecord]
     exit_reason: ExitReason
+    # A-47: why a run planned for the GPU ran its CPU plan (control-plane text), or None
+    gpu_fallback: str | None = None
 
 
 class _Hardware(BaseModel):
@@ -108,7 +126,8 @@ async def _conditions(store: Store, artifacts: ArtifactStore, run_id: str) -> Ru
         return None
     if not analysis.claims:  # a contract error: nothing was measured
         return None
-    plan = await _plan(artifacts, refs.get(StepName.PLANNING))
+    fallback = await _fallback(artifacts, run_id)
+    plan = await _plan(artifacts, refs.get(StepName.PLANNING), fell_back=fallback is not None)
     hardware = await _hardware(artifacts, refs.get(StepName.EXECUTING), manifest.attempt)
     return RunConditions(
         attempt=manifest.attempt,
@@ -121,22 +140,83 @@ async def _conditions(store: Store, artifacts: ArtifactStore, run_id: str) -> Ru
         seeds_planned=manifest.seeds,
         seeds_used=analysis.used_seeds,
         seeds_used_by_claim={ref: c.used_seeds for ref, c in analysis.claims.items()},
+        seeds_not_started=analysis.seeds_not_started,
         hardware=HardwareView(
             platform=hardware.platform if hardware else None,
             preset=hardware.preset if hardware else None,
             preemptible=hardware.preemptible if hardware else None,
             gpu=_shown_gpu(analysis.gpu),
         ),
-        code=plan.mode if plan else None,
+        code=await _code(artifacts, run_id, plan.mode) if plan else None,
         deviations=plan.notes if plan else [],
+        setup=_setup(await _read(artifacts, refs.get(StepName.SMOKE_TESTING))),
         exit_reason=analysis.exit_reason,
+        gpu_fallback=fallback.message if fallback is not None else None,
     )
 
 
-async def _plan(artifacts: ArtifactStore, key: str | None) -> Plan | None:
+def _setup(smoke: dict[str, Any] | None) -> list[SetupRecord]:
+    """What `finish` recorded for the plan's setup (smoke_result.json); records that cannot be
+    read are left out, like every other part of the conditions."""
+    raw = smoke.get("setup") if smoke else None
+    try:
+        records = [SetupRecord.model_validate(r) for r in raw] if isinstance(raw, list) else []
+    except ValidationError:
+        log.warning("setup records not readable")
+        return []
+    return [
+        record.model_copy(
+            update={
+                "name": _shown(record.name),
+                "paper": _shown(record.paper),
+                "planned": _shown(record.planned),
+                "used": _shown(record.used),
+                "where": _shown(record.where),
+            }
+        )
+        for record in records
+    ]
+
+
+def _shown(text: str) -> str:
+    """A setup record's text is the paper's or the Coder's: shown clean, on one line, and
+    never when it reads like a verdict (as for the GPU name)."""
+    cleaned = clean(text)
+    return WITHHELD if not cleaned or mentions_verdict(cleaned) else cleaned
+
+
+async def _plan(artifacts: ArtifactStore, key: str | None, *, fell_back: bool) -> Plan | None:
+    """The plan that ran: PLANNING's, or its CPU plan after the GPU fallback (A-47)."""
     stored = await _read(artifacts, key)
     try:
-        return Plan.model_validate(stored.get("plan")) if stored else None
+        artifact = PlanArtifact.model_validate(stored) if stored else None
+    except ValidationError:
+        return None
+    if artifact is None:
+        return None
+    return artifact.cpu_plan if fell_back and artifact.cpu_plan is not None else artifact.plan
+
+
+async def _code(artifacts: ArtifactStore, run_id: str, mode: PlanMode) -> PlanMode:
+    """Where the code came from (A-59): a plan that meant to adapt the authors' repository but
+    left it out as too large (PROVISIONING's repo_check.json) had its experiment written from
+    the paper. So did one whose discovery found no repository: the mode is the Planner's word,
+    and nothing was fetched."""
+    if mode is PlanMode.REPO_FIRST:
+        check = await _read(artifacts, f"runs/{run_id}/repo_check.json")
+        if check is not None and check.get("skip") is True:
+            return PlanMode.FROM_SCRATCH
+        discovery = await _read(artifacts, f"runs/{run_id}/discovery.json")
+        if discovery is not None and discovery.get("repo") is None:
+            return PlanMode.FROM_SCRATCH
+    return mode
+
+
+async def _fallback(artifacts: ArtifactStore, run_id: str) -> GpuFallback | None:
+    """EXECUTING's record of a GPU run that ran its CPU plan, if it fell back (A-47)."""
+    stored = await _read(artifacts, fallback_key(run_id))
+    try:
+        return GpuFallback.model_validate(stored) if stored else None
     except ValidationError:
         return None
 

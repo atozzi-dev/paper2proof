@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,35 +21,48 @@ from app.domain.models import (
     ClaimType,
     DatasetReq,
     ErrorCode,
+    ExecTarget,
     PackageReq,
     Plan,
+    PlanArtifact,
     PlanMode,
     RunStatus,
     Scale,
+    SetupItem,
+    SetupKind,
     StepName,
 )
 from app.execution.package_policy import PYPI
 from app.models.client import Message, Role
 from app.models.fake import FakeModelClient
 from app.models.pricing import load_cloud_prices
-from app.orchestrator.budget import BudgetExceeded
+from app.orchestrator.budget import BudgetExceeded, load_budget_limits
 from app.orchestrator.cost_estimate import estimate_plan_cost
 from app.orchestrator.steps.awaiting_approval import AwaitingApprovalStep
 from app.orchestrator.steps.planning import (
-    CPU_HARDWARE,
+    MIN_SEEDS,
     DatasetCheck,
     PackageCheck,
     PlanningStep,
+    PlanTargets,
     correct_plan,
+    cpu_hardware,
+    needs_gpu,
 )
 from app.storage.artifacts import LocalArtifactStore
 from app.storage.store import Store
+from app.verdict.config import load_verdict_config
 from tests.steps.conftest import LLM_FIXTURES, ROOT, RUN, ctx_at
 
 DISCOVERY = f"runs/{RUN}/discovery.json"
 T = TypeVar("T", bound=BaseModel)
 CLOUD = load_cloud_prices(ROOT / "config" / "pricing.yaml")
 OFFICIAL = RepoRef(url="https://github.com/a/b", source="paper", official=True)
+LIMITS = load_budget_limits(ROOT / "config" / "budgets.yaml").per_run
+SANDBOX_ON, L40S_ON = ("sandbox", "4vcpu-4gb"), ("gpu-l40s-a", "1gpu-8vcpu-32gb")
+CPU_ONLY = PlanTargets(cpu=SANDBOX_ON, gpu=None)
+AUTO = PlanTargets(cpu=SANDBOX_ON, gpu=L40S_ON)
+GPU_INVITE = "ab" * 32
 
 
 @pytest.fixture(autouse=True)
@@ -85,17 +99,23 @@ async def _plan(
     dataset_check: DatasetCheck | None = None,
     package_check: PackageCheck | None = None,
     models: FakeModelClient | None = None,
-    hardware: str | None = None,
+    targets: PlanTargets | None = None,
+    gpu_runs: int | None = None,
+    invite: str | None = None,
     repo: RepoRef | None = OFFICIAL,
     dataset: str = "CIFAR-10",
     popular: frozenset[str] = frozenset({"b"}),
+    runs: int = 1,
 ) -> tuple[Plan, StepName | RunStatus, list[object]]:
     artifacts = LocalArtifactStore(tmp_path)
     discovery = Discovery(repo=repo)
     artifacts.put_json(DISCOVERY, discovery.model_dump(mode="json"))
+    if gpu_runs is not None:  # the run's invite and its daily GPU runs (A-47)
+        await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=gpu_runs)
     ctx = await ctx_at(
         store,
         StepName.PLANNING,
+        invite_hash=invite or (GPU_INVITE if gpu_runs is not None else None),
         previous=[
             (StepName.INGESTING, "i"),
             (StepName.EXTRACTING_CLAIMS, "c"),
@@ -112,9 +132,10 @@ async def _plan(
         dataset_check=dataset_check,
         package_check=package_check,
         popular=popular,
-        **({"hardware": hardware} if hardware else {}),
+        **({"targets": targets} if targets else {}),
     )
-    result = await step.run(ctx)
+    for _ in range(runs):  # more than once: the same attempt resumed after a restart
+        result = await step.run(ctx)
     assert result.output_ref is not None
     plan = Plan.model_validate(artifacts.get_json(result.output_ref)["plan"])
     events = [e.payload for e in await store.events_after(RUN, 0)]
@@ -129,20 +150,24 @@ def _prompt(models: FakeModelClient) -> str:
 async def test_the_planner_plans_for_one_l40s_by_default(store: Store, tmp_path: Path) -> None:
     models = FakeModelClient(LLM_FIXTURES, case="two_seeds")
     await _plan(store, tmp_path, "two_seeds", models=models)
-    assert "one L40S GPU (48 GB)" in _prompt(models)
+    assert "one NVIDIA L40S GPU (48 GB, CUDA)" in _prompt(models)
 
 
 async def test_in_sandboxes_the_planner_plans_for_a_cpu(store: Store, tmp_path: Path) -> None:
     models = FakeModelClient(LLM_FIXTURES, case="two_seeds")
-    await _plan(store, tmp_path, "two_seeds", models=models, hardware=CPU_HARDWARE)
+    await _plan(store, tmp_path, "two_seeds", models=models, targets=CPU_ONLY)
     prompt = _prompt(models)
-    assert CPU_HARDWARE in prompt and "L40S" not in prompt
+    assert cpu_hardware(LIMITS.cpu_minutes) in prompt and "L40S" not in prompt
+    assert f'"experiment_minutes": {json.dumps(LIMITS.cpu_minutes)}' in prompt
 
 
-async def test_two_seeds_are_raised_to_three_and_noted(store: Store, tmp_path: Path) -> None:
+async def test_the_plan_lists_up_to_max_seeds_seeds(store: Store, tmp_path: Path) -> None:
+    """The Planner proposed two: the plan lists ten (config/budgets.yaml per_run.max_seeds),
+    the runner runs as many as fit in the time target (A-46). A policy, not a deviation from
+    the paper: no note, so no Limitations line."""
     plan, nxt, events = await _plan(store, tmp_path, "two_seeds")
-    assert len(plan.seeds) == 3
-    assert any("seeds" in n for n in plan.notes)
+    assert len(plan.seeds) == 10
+    assert not any("seeds" in n for n in plan.notes)
     ready = [p for p in events if isinstance(p, PlanReadyPayload)]
     assert ready and not ready[0].needs_approval
     assert nxt is StepName.PROVISIONING  # cheap: auto-approved
@@ -150,7 +175,7 @@ async def test_two_seeds_are_raised_to_three_and_noted(store: Store, tmp_path: P
 
 async def test_over_budget_plans_are_clamped_and_reduced(store: Store, tmp_path: Path) -> None:
     plan, _, _ = await _plan(store, tmp_path, "over_gpu")
-    assert plan.gpu_minutes_est == 30  # config/budgets.yaml per_run.gpu_minutes
+    assert plan.gpu_minutes_est == LIMITS.gpu_minutes  # config/budgets.yaml per_run
     assert plan.scale is Scale.REDUCED
     assert any("GPU" in n for n in plan.notes)
 
@@ -262,7 +287,9 @@ def test_plan_datasets_are_validated_and_capped() -> None:
         datasets=datasets,
         gpu_minutes_est=10,
     )
-    corrected, notes = correct_plan(plan, selected={"c1": ClaimType.RELATIVE}, gpu_cap=30)
+    corrected, notes = correct_plan(
+        plan, selected={"c1": ClaimType.RELATIVE}, gpu_cap=30, max_seeds=3
+    )
     assert [d.id for d in corrected.datasets] == ["org/d0", "org/d1"]  # a third breaks 20 GiB
     assert any("dataset" in n for n in notes)
 
@@ -280,10 +307,10 @@ def test_a_claim_keeps_the_type_the_paper_gives_it() -> None:
         gpu_minutes_est=10,
     )
     paper = {"c1": ClaimType.ABSOLUTE, "c2": ClaimType.RELATIVE}
-    corrected, notes = correct_plan(plan, selected=paper, gpu_cap=30)
+    corrected, notes = correct_plan(plan, selected=paper, gpu_cap=30, max_seeds=3)
     assert corrected.claim_types == paper
     assert notes == ["claim types follow the paper: c1 is tested as ABSOLUTE"]
-    unchanged, none = correct_plan(corrected, selected=paper, gpu_cap=30)
+    unchanged, none = correct_plan(corrected, selected=paper, gpu_cap=30, max_seeds=3)
     assert unchanged.claim_types == paper and none == []
 
 
@@ -697,10 +724,50 @@ MNIST = named_in("MNIST", "")
 RELATIVE = {"c1": ClaimType.RELATIVE, "c2": ClaimType.RELATIVE}
 
 
+def _seeds_plan(seeds: list[int]) -> Plan:
+    return Plan(
+        mode=PlanMode.FROM_SCRATCH,
+        claim_ids=["c1"],
+        claim_types={"c1": ClaimType.RELATIVE},
+        scale=Scale.REDUCED,
+        seeds=seeds,
+        gpu_minutes_est=10,
+    )
+
+
+@pytest.mark.parametrize(
+    ("proposed", "planned"),
+    [
+        ([42, 7, 13], [42, 7, 13, 0, 1, 2, 3, 4, 5, 6]),
+        ([1], [1, 0, 2, 3, 4, 5, 6, 7, 8, 9]),
+        (list(range(20, 35)), list(range(20, 30))),
+        (list(range(10)), list(range(10))),
+        # numpy, torch and random all take a seed below 2**31; the replay's --seeds too
+        ([2**31, 5, 2**31 - 1], [5, 2**31 - 1, 0, 1, 2, 3, 4, 6, 7, 8]),
+    ],
+)
+def test_the_planners_seeds_come_first_then_the_smallest_unused(
+    proposed: list[int], planned: list[int]
+) -> None:
+    corrected, notes = correct_plan(
+        _seeds_plan(proposed), selected=RELATIVE, gpu_cap=30, max_seeds=10
+    )
+    assert corrected.seeds == planned
+    assert notes == []
+
+
+def test_the_minimum_seeds_are_the_verdicts() -> None:
+    """The runner's minimum before the time rule is the verdict's: fewer would decide
+    INSUFFICIENT_SEEDS on a run that stopped by design."""
+    assert load_verdict_config(ROOT / "config" / "verdict.yaml").min_seeds == MIN_SEEDS
+
+
 @pytest.mark.parametrize("planned", ["ylecun/mnist", "YLeCun/MNIST", "mnist"])
 def test_a_known_dataset_already_planned_is_not_added_again(planned: str) -> None:
     plan = _plan_with(DatasetReq(kind="hf", id=planned, split="test"))
-    corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30, named={"c1": MNIST})
+    corrected, notes = correct_plan(
+        plan, selected=RELATIVE, gpu_cap=30, max_seeds=3, named={"c1": MNIST}
+    )
     assert corrected.datasets == plan.datasets and notes == []
 
 
@@ -712,7 +779,7 @@ def test_a_dataset_planned_twice_is_kept_once_with_its_first_split() -> None:
         DatasetReq(kind="hf", id="uoft-cs/cifar10"),
         DatasetReq(kind="hf", id="YLeCun/MNIST", split="test"),  # Hugging Face ids ignore case
     )
-    corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30)
+    corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30, max_seeds=3)
     assert [(d.id, d.split) for d in corrected.datasets] == [
         ("ylecun/mnist", "train"),
         ("uoft-cs/cifar10", None),
@@ -726,13 +793,15 @@ def test_a_dataset_planned_twice_is_kept_once_with_its_first_split() -> None:
 def test_two_claims_on_one_known_dataset_add_it_once() -> None:
     plan = _plan_with(claims=("c1", "c2"))
     named = {"c1": MNIST, "c2": MNIST}
-    corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30, named=named)
+    corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30, max_seeds=3, named=named)
     assert [d.id for d in corrected.datasets] == ["ylecun/mnist"] and len(notes) == 1
 
 
 def test_only_the_claims_the_plan_tests_add_known_datasets() -> None:
     plan = _plan_with()  # c2 is selected but the Planner does not test it
-    corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30, named={"c2": MNIST})
+    corrected, notes = correct_plan(
+        plan, selected=RELATIVE, gpu_cap=30, max_seeds=3, named={"c2": MNIST}
+    )
     assert corrected.datasets == [] and notes == []
 
 
@@ -746,7 +815,9 @@ def test_only_the_claims_the_plan_tests_add_known_datasets() -> None:
 )
 def test_known_datasets_respect_the_caps(planned: list[DatasetReq]) -> None:
     plan = _plan_with(*planned)
-    corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30, named={"c1": MNIST})
+    corrected, notes = correct_plan(
+        plan, selected=RELATIVE, gpu_cap=30, max_seeds=3, named={"c1": MNIST}
+    )
     assert corrected.datasets == planned
     assert len(notes) == 1 and "MNIST" in notes[0] and "not added" in notes[0]
 
@@ -774,3 +845,292 @@ async def test_a_huge_claim_field_is_matched_within_a_bound() -> None:
     from app.orchestrator.steps.planning import NAMED_CHARS
 
     assert NAMED_CHARS <= 4096
+
+
+# --- the paper's setup: the scale is derived, never a label (A-43) -------------------------
+
+
+def _setup_plan(scale: Scale, *, planned: str = "200", listed: bool = True) -> Plan:
+    epochs = SetupItem(
+        id="x", name="epochs", kind=SetupKind.NUMBER, paper="200", planned=planned, source_ref="4"
+    )
+    return Plan(
+        mode=PlanMode.FROM_SCRATCH,
+        claim_ids=["c1"],
+        claim_types={"c1": ClaimType.RELATIVE},
+        scale=scale,
+        seeds=[0, 1, 2],
+        gpu_minutes_est=10,
+        setup=[epochs] if listed else [],
+    )
+
+
+async def test_full_scale_needs_every_listed_condition_at_the_paper_s_value(
+    store: Store, tmp_path: Path
+) -> None:
+    plan, _, _ = await _plan(store, tmp_path, "setup_full")
+    assert plan.scale is Scale.FULL
+    assert [(i.id, i.name, i.planned) for i in plan.setup] == [
+        ("s1", "epochs", "200"),
+        ("s2", "optimizer", "SGD"),
+    ]
+    assert not any("scale REDUCED" in n for n in plan.notes)
+
+
+async def test_a_planned_value_below_the_paper_s_makes_the_plan_reduced(
+    store: Store, tmp_path: Path
+) -> None:
+    """Production, 2026-10-30: plans labelled FULL ran 200 steps where the paper runs thousands."""
+    plan, _, _ = await _plan(store, tmp_path, "setup_reduced_by_plan")
+    assert plan.scale is Scale.REDUCED
+    assert "scale REDUCED: epochs planned 20, the paper uses 200" in plan.notes
+
+
+async def test_a_plan_without_conditions_is_reduced(store: Store, tmp_path: Path) -> None:
+    plan, _, _ = await _plan(store, tmp_path, "setup_missing")
+    assert plan.scale is Scale.REDUCED and plan.setup == []
+    assert "scale REDUCED: the plan lists no condition of the paper's setup to check" in plan.notes
+
+
+async def test_a_plan_that_lists_matching_conditions_stays_full(
+    store: Store, tmp_path: Path
+) -> None:
+    plan, _, _ = await _plan(store, tmp_path, "two_seeds")
+    assert plan.scale is Scale.FULL and len(plan.setup) == 2
+
+
+def test_the_code_never_raises_the_scale() -> None:
+    corrected, notes = correct_plan(
+        _setup_plan(Scale.REDUCED), selected={"c1": ClaimType.RELATIVE}, gpu_cap=30, max_seeds=3
+    )
+    assert corrected.scale is Scale.REDUCED and notes == []
+    assert [i.id for i in corrected.setup] == ["s1"]
+
+
+def test_a_reduced_plan_without_conditions_gets_no_extra_note() -> None:
+    """It is reduced already: the missing list changes nothing, so there is nothing to say."""
+    corrected, notes = correct_plan(
+        _setup_plan(Scale.REDUCED, listed=False),
+        selected={"c1": ClaimType.RELATIVE},
+        gpu_cap=30,
+        max_seeds=3,
+    )
+    assert corrected.scale is Scale.REDUCED and notes == []
+
+
+def test_correcting_a_corrected_setup_changes_nothing() -> None:
+    selected = {"c1": ClaimType.RELATIVE}
+    once, notes = correct_plan(
+        _setup_plan(Scale.FULL, planned="20"), selected=selected, gpu_cap=30, max_seeds=3
+    )
+    assert once.scale is Scale.REDUCED
+    assert notes == ["scale REDUCED: epochs planned 20, the paper uses 200"]
+    twice, again = correct_plan(once, selected=selected, gpu_cap=30, max_seeds=3)
+    assert twice == once and again == []
+
+
+async def test_the_planner_is_asked_for_the_paper_s_conditions(
+    store: Store, tmp_path: Path
+) -> None:
+    models = FakeModelClient(LLM_FIXTURES, case="setup_full")
+    await _plan(store, tmp_path, "setup_full", models=models)
+    prompt = _prompt(models)
+    assert "- setup:" in prompt and "`planned`" in prompt
+
+
+def test_a_reduction_stated_on_a_condition_code_cannot_keep_still_reduces_the_plan() -> None:
+    """Security review, 2026-11-13: the gate failed open when the Planner's own reduction sat
+    on a condition that was dropped."""
+    plan = _setup_plan(Scale.FULL)
+    garbage = SetupItem(id="y", name="optimizer", kind=SetupKind.CHOICE, paper="—", planned="Adam")
+    plan = plan.model_copy(update={"setup": [*plan.setup, garbage]})
+    corrected, notes = correct_plan(
+        plan, selected={"c1": ClaimType.RELATIVE}, gpu_cap=30, max_seeds=3
+    )
+    assert corrected.scale is Scale.REDUCED
+    assert any("could not be kept planned something else" in n for n in notes)
+
+
+# --- GPU when needed (A-47) -----------------------------------------------------------------
+
+
+def _artifact(tmp_path: Path) -> PlanArtifact:
+    return PlanArtifact.model_validate(
+        LocalArtifactStore(tmp_path).get_json(f"runs/{RUN}/plan.json")
+    )
+
+
+def _planner_calls(models: FakeModelClient) -> int:
+    return sum(1 for role, _ in models.requests if role is Role.PLANNER)
+
+
+async def _gpu_runs_used(store: Store) -> int:
+    [invite] = [i for i in await store.list_invites() if i.code_hash == GPU_INVITE]
+    return invite.gpu_used_today
+
+
+def _base_plan(**changes: object) -> Plan:
+    data: dict[str, object] = {
+        "mode": PlanMode.REPO_FIRST,
+        "claim_ids": ["c1"],
+        "claim_types": {"c1": ClaimType.RELATIVE},
+        "scale": Scale.FULL,
+        "seeds": [0, 1, 2],
+        "gpu_minutes_est": 10,
+        **changes,
+    }
+    return Plan.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    ("changes", "gpu"),
+    [
+        ({"scale": Scale.REDUCED}, True),
+        ({"gpu_minutes_est": 10}, False),
+        ({"gpu_minutes_est": 15}, False),  # half of the 30 CPU minutes: still the CPU
+        ({"gpu_minutes_est": 15.1}, True),
+    ],
+)
+def test_a_cpu_plan_needs_a_gpu_when_cut_or_close_to_the_cpu_time(
+    changes: dict[str, object], gpu: bool
+) -> None:
+    assert needs_gpu(_base_plan(**changes), LIMITS) is gpu
+
+
+async def test_with_auto_a_plan_that_fits_the_cpu_stays_on_cpu(
+    store: Store, tmp_path: Path
+) -> None:
+    models = FakeModelClient(LLM_FIXTURES, case="cpu_fits")
+    await _plan(store, tmp_path, "cpu_fits", models=models, targets=AUTO, gpu_runs=1)
+    artifact = _artifact(tmp_path)
+    assert (artifact.target, artifact.cpu_plan, artifact.gpu_skipped) == (
+        ExecTarget.CPU,
+        None,
+        None,
+    )
+    assert _planner_calls(models) == 1
+    assert await _gpu_runs_used(store) == 0  # the invite's GPU run is still there
+
+
+async def test_with_auto_a_cut_plan_gets_a_gpu_plan(store: Store, tmp_path: Path) -> None:
+    models = FakeModelClient(LLM_FIXTURES, case="gpu_needed")
+    plan, _, events = await _plan(
+        store, tmp_path, "gpu_needed", models=models, targets=AUTO, gpu_runs=1
+    )
+    artifact = _artifact(tmp_path)
+    assert artifact.target is ExecTarget.GPU
+    assert (plan.scale, plan.gpu_minutes_est) == (Scale.FULL, 25)
+    assert artifact.cpu_plan is not None and artifact.cpu_plan.scale is Scale.REDUCED
+    assert _planner_calls(models) == 2
+    first, second = (m for role, m in models.requests if role is Role.PLANNER)
+    gpu_prompt = "\n".join(str(m.content) for m in second)
+    assert "NVIDIA L40S" in gpu_prompt and "L40S" not in "\n".join(str(m.content) for m in first)
+    assert f'"experiment_minutes": {json.dumps(LIMITS.gpu_minutes)}' in gpu_prompt
+    hourly = CLOUD.hourly(*L40S_ON, preemptible=True)
+    assert artifact.est_cost_max_usd is not None
+    assert artifact.est_cost_max_usd - artifact.est_cost_usd == pytest.approx(
+        (LIMITS.gpu_minutes - 25) / 60 * hourly, abs=1e-3
+    )  # priced on the GPU platform; the worst case is the whole GPU allowance
+    [ready] = [p for p in events if isinstance(p, PlanReadyPayload)]
+    assert (ready.target, ready.cpu_plan) == (ExecTarget.GPU, artifact.cpu_plan)
+    assert ready.est_cost_max_usd == artifact.est_cost_max_usd
+    assert await _gpu_runs_used(store) == 1
+
+
+async def test_with_auto_no_gpu_run_left_keeps_the_cpu_plan(store: Store, tmp_path: Path) -> None:
+    models = FakeModelClient(LLM_FIXTURES, case="gpu_needed")
+    plan, _, events = await _plan(
+        store, tmp_path, "gpu_needed", models=models, targets=AUTO, gpu_runs=0
+    )
+    artifact = _artifact(tmp_path)
+    skipped = "a GPU would help this experiment, but this invite has no GPU runs"  # minor 5
+    assert (artifact.target, artifact.gpu_skipped, plan.scale) == (
+        ExecTarget.CPU,
+        skipped,
+        Scale.REDUCED,
+    )
+    assert _planner_calls(models) == 1
+    [ready] = [p for p in events if isinstance(p, PlanReadyPayload)]
+    assert ready.gpu_skipped == skipped
+
+
+class _GpuPlanFails(FakeModelClient):
+    """The Planner's second answer, the GPU plan, is unusable (a P2PError after repair)."""
+
+    planner_calls = 0
+
+    async def structured(
+        self,
+        role: Role,
+        messages: list[Message],
+        schema: type[T],
+        *,
+        run_id: str | None = None,
+        step: str | None = None,
+        prompt: str | None = None,
+    ) -> T:
+        if prompt == "planner_experiment_plan":
+            self.planner_calls += 1
+            if self.planner_calls == 2:
+                raise P2PError(ErrorCode.SCHEMA_ERROR, "unusable plan")
+        return await super().structured(
+            role, messages, schema, run_id=run_id, step=step, prompt=prompt
+        )
+
+
+async def test_with_auto_a_failed_gpu_plan_keeps_the_cpu_plan(store: Store, tmp_path: Path) -> None:
+    models = _GpuPlanFails(LLM_FIXTURES, case="gpu_needed")
+    await _plan(store, tmp_path, "gpu_needed", models=models, targets=AUTO, gpu_runs=1)
+    artifact = _artifact(tmp_path)
+    assert (artifact.target, artifact.gpu_skipped) == (
+        ExecTarget.CPU,
+        "the GPU plan could not be made: the CPU plan runs",
+    )
+
+
+async def test_in_sandboxes_a_cut_plan_never_asks_for_a_gpu(store: Store, tmp_path: Path) -> None:
+    models = FakeModelClient(LLM_FIXTURES, case="gpu_needed")
+    await _plan(store, tmp_path, "gpu_needed", models=models, targets=CPU_ONLY, gpu_runs=1)
+    artifact = _artifact(tmp_path)
+    assert (artifact.target, artifact.gpu_skipped) == (ExecTarget.CPU, None)
+    assert _planner_calls(models) == 1
+    assert await _gpu_runs_used(store) == 0
+
+
+async def test_the_designed_deploy_plans_once_for_the_gpu(store: Store, tmp_path: Path) -> None:
+    """P2P_EXEC_BACKEND=gpu: every experiment on the GPU, no CPU to fall back to."""
+    models = FakeModelClient(LLM_FIXTURES, case="cpu_fits")
+    targets = PlanTargets(cpu=None, gpu=L40S_ON)
+    await _plan(store, tmp_path, "cpu_fits", models=models, targets=targets)
+    artifact = _artifact(tmp_path)
+    assert (artifact.target, artifact.cpu_plan) == (ExecTarget.GPU, None)
+    assert artifact.est_cost_max_usd is not None
+    assert _planner_calls(models) == 1 and "NVIDIA L40S" in _prompt(models)
+
+
+async def test_planning_resumed_after_a_restart_takes_no_second_gpu_run(
+    store: Store, tmp_path: Path
+) -> None:
+    """The GPU run PLANNING took is recorded on the run: a resumed step uses it again instead
+    of taking another (security review, A-47)."""
+    await _plan(store, tmp_path, "gpu_needed_twice", targets=AUTO, gpu_runs=2, runs=2)
+    assert await _gpu_runs_used(store) == 1
+    assert _artifact(tmp_path).target is ExecTarget.GPU
+
+
+async def test_with_auto_an_invite_s_spent_gpu_runs_are_named_as_such(
+    store: Store, tmp_path: Path
+) -> None:
+    """Minor 5: an invite with GPU runs, all used today, says so (0 says it has none)."""
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=1)
+    await store.create_run(
+        "r_01jb7z0000000000000000000d", "0000.00002", created_by=None, claim_hint=None,
+        budget={}, invite_hash=GPU_INVITE,
+    )  # fmt: skip
+    assert await store.consume_gpu_run("r_01jb7z0000000000000000000d", datetime.now(UTC))
+    models = FakeModelClient(LLM_FIXTURES, case="gpu_needed")
+    await _plan(store, tmp_path, "gpu_needed", models=models, targets=AUTO, gpu_runs=None,
+                invite=GPU_INVITE)  # fmt: skip
+    assert _artifact(tmp_path).gpu_skipped == (
+        "a GPU would help this experiment, but this invite has no GPU runs left today"
+    )

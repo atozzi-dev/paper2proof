@@ -7,6 +7,7 @@ import { GalleryList } from '../src/components/GalleryList'
 import { JobsList } from '../src/components/JobsList'
 import { LogPanel } from '../src/components/LogPanel'
 import { SafeMarkdown } from '../src/components/SafeMarkdown'
+import { SetupTable } from '../src/components/SetupTable'
 import { StatusTimeline } from '../src/components/StatusTimeline'
 import { VerdictCard } from '../src/components/VerdictCard'
 import type { StepEntry } from '../src/run/state'
@@ -14,7 +15,7 @@ import type { Claim, Verdict } from '../src/types/api'
 import { claimAbs, claimRel, notReproduced, plan, reproduced, runConditions } from './fixtures'
 
 const conditions = {
-  plan: { plan, est_cost_usd: 1, needs_approval: false },
+  plan: { plan, est_cost_usd: 1, needs_approval: false, target: 'cpu' as const },
   warnings: [{ code: 'JOB_PREEMPTED', message: 'The GPU job was preempted: retried once on demand.' }],
   jobs: { 'p2p-exec-abc-1': { kind: 'exec' as const, name: 'p2p-exec-abc-1', state: 'SUCCEEDED' } },
 }
@@ -60,6 +61,15 @@ describe('VerdictCard', () => {
     render(<VerdictCard claim={claimRel} verdict={reproduced} explanationMd="" {...conditions} />)
     expect(screen.getByRole('article')).toHaveTextContent('+0.017 vs ResNet-18')
     expect(screen.getByRole('article')).toHaveTextContent('≥ 0.0085')
+    // the baseline is a note under the number, not part of the big figure
+    expect(screen.getByText('+0.017')).toHaveClass('mark')
+  })
+
+  it('says "better than" for a claim with no stated gain, never a gain of 0', () => {
+    const vague: Claim = { ...claimRel, claimed_delta: null }
+    render(<VerdictCard claim={vague} verdict={{ ...reproduced, tolerance: { rho: 0.5, delta: 0 } }} explanationMd="" {...conditions} />)
+    expect(screen.getByRole('article')).toHaveTextContent('better than ResNet-18')
+    expect(screen.getByRole('article')).not.toHaveTextContent('0 vs ResNet-18')
   })
 
   it('shows reduced-scale reproduction with its scale', () => {
@@ -86,6 +96,69 @@ describe('VerdictCard', () => {
     const list = screen.getByRole('list', { name: 'Conditions' })
     expect(list).toHaveTextContent('Hardware: Nebius Token Factory Sandboxes, preset 4vcpu-4gb (on demand) · CPU only, no GPU')
     expect(list).not.toHaveTextContent(/AI Cloud|GPU reported/)
+  })
+
+  it('says how the run stands against the conditions the paper states', () => {
+    const epochs = {
+      id: 's1',
+      name: 'epochs',
+      kind: 'NUMBER' as const,
+      paper: '200',
+      planned: '200',
+      used: '20',
+      where: 'workspace/train.py',
+      matches_paper: false,
+    }
+    const trees = { ...epochs, id: 's2', name: 'trees', used: '200', matches_paper: true }
+    const differing = { ...runConditions, setup: [epochs, trees] }
+    const { unmount } = render(
+      <VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} conditions={differing} />,
+    )
+    expect(screen.getByRole('list', { name: 'Conditions' })).toHaveTextContent(
+      "Paper's setup: 1 of 2 listed conditions differ from the paper: epochs (the paper uses 200, this run used 20)",
+    )
+    unmount()
+    const matching = { ...runConditions, setup: [trees] }
+    render(
+      <VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} conditions={matching} />,
+    )
+    expect(screen.getByRole('list', { name: 'Conditions' })).toHaveTextContent(
+      "Paper's setup: the 1 listed condition matches the paper (1 number found in the code)",
+    )
+  })
+
+  it('never says no deviation was recorded next to a setup difference', () => {
+    const epochs = {
+      id: 's1',
+      name: 'epochs',
+      kind: 'CHOICE' as const,
+      paper: '200 epochs',
+      planned: '200 epochs',
+      used: '20 epochs',
+      where: 'workspace/train.py',
+      matches_paper: false,
+    }
+    const differing = { ...runConditions, deviations: [], setup: [epochs] }
+    render(
+      <VerdictCard
+        claim={claimAbs}
+        verdict={notReproduced}
+        explanationMd=""
+        {...conditions}
+        warnings={[]}
+        conditions={differing}
+      />,
+    )
+    const list = screen.getByRole('list', { name: 'Conditions' })
+    expect(list).not.toHaveTextContent('None recorded')
+    expect(list).toHaveTextContent(`Deviations from the paper: see "Paper's setup"`)
+  })
+
+  it('has no setup line for a run that recorded none', () => {
+    render(
+      <VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} conditions={runConditions} />,
+    )
+    expect(screen.getByRole('list', { name: 'Conditions' })).not.toHaveTextContent("Paper's setup")
   })
 
   it('lists the recorded conditions: scale factor, seeds used and the hardware', () => {
@@ -143,10 +216,10 @@ describe('VerdictCard', () => {
     )
   })
 
-  it('draws the confidence interval against the tolerance band', () => {
+  it('draws the confidence interval against the threshold the rule uses', () => {
     render(<VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} />)
     const chart = screen.getByRole('img', { name: /95% CI/ })
-    expect(chart.getAttribute('aria-label')).toMatch(/0\.907.*0\.917.*0\.9222.*0\.9598/)
+    expect(chart.getAttribute('aria-label')).toMatch(/0\.907.*0\.917.*0\.9222/)
   })
 })
 
@@ -161,6 +234,25 @@ describe('SafeMarkdown', () => {
     expect(container.querySelector('img, script, a, iframe')).toBeNull()
     expect(container.innerHTML).not.toMatch(/onerror|javascript:/)
     expect(container).toHaveTextContent('click')
+  })
+
+  it('keeps the underscores of code names in model text', () => {
+    const text = 'The Coder used _load_breast_cancer_, train_test_split and __init__; the score is *low*.'
+    const { container } = render(<SafeMarkdown text={text} />)
+    expect(container).toHaveTextContent('The Coder used _load_breast_cancer_, train_test_split and __init__; the score is low.')
+    expect(container.querySelector('strong')).toBeNull()
+    expect(container.querySelector('em')).toHaveTextContent('low') // emphasis with * still works
+  })
+
+  it('reads underscores the model already escaped as one underscore', () => {
+    const { container } = render(<SafeMarkdown text={String.raw`dataset load\_breast\_cancer`} />)
+    expect(container).toHaveTextContent(/^dataset load_breast_cancer$/)
+  })
+
+  it('leaves code spans and blocks exactly as written', () => {
+    const { container } = render(<SafeMarkdown text={'Call `__init__` once.\n\n```\nx = load_breast_cancer()\n```'} />)
+    expect(container.querySelector('p code')).toHaveTextContent(/^__init__$/)
+    expect(container.querySelector('pre')).toHaveTextContent(/^x = load_breast_cancer\(\)$/)
   })
 })
 
@@ -349,7 +441,7 @@ describe('GalleryList', () => {
   it('points a "not reproduced" card at the conditions it was reached under', () => {
     render(<GalleryList cards={[{ ...card, verdict_summary: '1 NOT_REPRODUCED' }]} />)
     const item = screen.getByRole('listitem')
-    expect(item).toHaveTextContent('1 Not reproduced under our conditions')
+    expect(item).toHaveTextContent('1 not reproduced under our conditions')
     expect(item).not.toHaveTextContent('NOT_REPRODUCED')
     expect(within(item).getByRole('link', { name: 'Conditions: scale, seeds and hardware' })).toHaveAttribute(
       'href',
@@ -360,6 +452,41 @@ describe('GalleryList', () => {
   it('adds no conditions link to a card that has no such verdict', () => {
     render(<GalleryList cards={[{ ...card, verdict_summary: '1 REPRODUCED' }]} />)
     expect(screen.queryByRole('link', { name: /Conditions/ })).toBeNull()
+  })
+
+  it('shows one pill per verdict, the most cautionary first, and the conditions link', () => {
+    render(<GalleryList cards={[{ ...card, verdict_summary: '2 REPRODUCED · 1 NOT_REPRODUCED · +1 more' }]} />)
+    const item = screen.getByRole('listitem')
+    expect(item).toHaveTextContent(/1 not reproduced under our conditions.*2 reproduced.*\+1 more/)
+    expect(within(item).getByRole('link', { name: /Conditions/ })).toBeInTheDocument()
+  })
+
+  it('keeps the conditions link when the server folded verdicts into "+n more"', () => {
+    // app/verdict/summary.py folds the tail: a NOT_REPRODUCED may be hidden in it
+    render(<GalleryList cards={[{ ...card, verdict_summary: '1 REPRODUCED · 1 REPRODUCED_AT_REDUCED_SCALE · +2 more' }]} />)
+    const item = screen.getByRole('listitem')
+    expect(within(item).getByRole('link', { name: /Conditions/ })).toBeInTheDocument()
+    expect(within(item).getByText('+2 more')).toHaveClass('pill-more')
+  })
+
+  it("heads a card with the paper's title, the arXiv ID under it", () => {
+    const title = 'Do Kernel Machines Need Feature Scaling? <b>Evidence</b>'
+    render(<GalleryList cards={[{ ...card, verdict_summary: '1 REPRODUCED', title }]} />)
+    const item = screen.getByRole('listitem')
+    expect(within(item).getByRole('heading', { level: 3 })).toHaveTextContent(title) // as text, not markup
+    expect(item.querySelector('b')).toBeNull()
+    expect(item).toHaveTextContent('arXiv 2106.09685')
+  })
+
+  it('links to the report and to its replay, named after the paper', () => {
+    render(<GalleryList cards={[{ ...card, verdict_summary: null }]} />)
+    const item = screen.getByRole('listitem')
+    expect(item).toHaveTextContent('No verdict recorded')
+    expect(within(item).getByRole('link', { name: 'Read the report on arXiv 2106.09685' })).toHaveAttribute('href', `#/runs/${card.id}`)
+    expect(within(item).getByRole('link', { name: 'Replay the run on arXiv 2106.09685' })).toHaveAttribute(
+      'href',
+      `#/runs/${card.id}?replay=1`,
+    )
   })
 })
 
@@ -417,5 +544,20 @@ describe('StatusTimeline', () => {
     render(<StatusTimeline steps={failed} status="FAILED" mode="closed" replay={false} />)
     expect(row(/Verdict/)).toHaveTextContent('skipped')
     expect(row(/Extracting claims/)).toHaveTextContent('failed')
+  })
+})
+
+describe('SetupTable', () => {
+  it('says the setup comes later while the run is going', () => {
+    render(<SetupTable setup={[]} finished={false} />)
+    expect(document.body).toHaveTextContent('The setup is recorded once the results are analyzed.')
+  })
+
+  it('does not promise a setup a finished run never recorded', () => {
+    // Runs from before the setup check (30 Oct 2026) still said "recorded once the results are
+    // analyzed" (browser review, 2026-12-29, A-63).
+    render(<SetupTable setup={[]} finished />)
+    expect(document.body).toHaveTextContent('This run did not record the paper’s setup.')
+    expect(document.body).not.toHaveTextContent('once the results are analyzed')
   })
 })

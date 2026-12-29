@@ -28,7 +28,7 @@ from app.models.router import resolve_roles
 from app.models.structured import request_args
 from app.orchestrator.budget import Budget, BudgetExceeded, SpendKind, load_budget_limits
 from app.storage.store import Store
-from tests.models.conftest import BASE, FIXTURES, NANO, ROOT, SUPER, ULTRA, config, models_list
+from tests.models.conftest import BASE, FIXTURES, NANO, ROOT, SUPER, config, models_list
 
 USER = [Message(role="user", content="hello")]
 
@@ -128,7 +128,7 @@ def test_lines_carry_the_routed_model_and_role_settings() -> None:
     assert reader["chat_template_kwargs"] == {"enable_thinking": False}
     assert utility["model"] == NANO
     assert "tools" not in utility and "tool_choice" not in utility
-    assert judge["model"] == ULTRA
+    assert judge["model"] == SUPER  # Ultra retired on 2026-12-21 (A-55)
     assert judge["max_tokens"] == 50
     assert judge["chat_template_kwargs"] == {"enable_thinking": True}
 
@@ -154,7 +154,7 @@ def test_output_and_error_files_map_back_by_custom_id() -> None:
     ids = [line.custom_id for line in lines]
     output = _jsonl(
         [
-            _ok_line(ids[2], _body(ULTRA, content="why", tokens=(30, 7))),  # any order
+            _ok_line(ids[2], _body(SUPER, content="why", tokens=(30, 7))),  # any order
             _ok_line(ids[0], _body(SUPER, content=None, args='{"answer": 4}', tokens=(10, 5))),
         ]
     )
@@ -352,7 +352,7 @@ async def test_budget_is_checked_before_anything_is_uploaded(store: Store) -> No
         BatchRequest(
             case_id=f"p{i}", role=Role.JUDGE, messages=[Message(role="user", content="x" * 400_000)]
         )
-        for i in range(40)
+        for i in range(140)  # priced as Super VL since A-55 (Ultra cost 3x more)
     ]
     with pytest.raises(BudgetExceeded):
         await _runner(store, Recorded(), Sleeps()).run(big)

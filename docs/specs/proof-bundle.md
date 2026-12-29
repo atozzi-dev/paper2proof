@@ -24,6 +24,7 @@ bundle/
 ├── paper/metadata.json              # arXiv ID, title, sha256 and kind of the source: never the PDF/LaTeX
 ├── claims.json                      # every extracted claim (+ `selected`), with its source reference
 ├── plan.json                        # the Planner's plan as approved
+├── gpu_fallback.json                # only when a GPU run ran its CPU plan: why (A-47)
 ├── env/provision_report.json        # validated provision report (archive digests, repo commit)
 ├── env/lock.txt                     # full install lock with hashes (checked against lock_sha256)
 ├── code/workspace.tar               # the exact workspace the GPU job ran (checked against workspace_sha256)
@@ -123,7 +124,11 @@ with one `FAIL <path>: <problem>` line per problem, `2` on usage errors. It chec
 
 ## 6. `reproduce.sh`
 
-`./reproduce.sh <staging dir>` re-runs the judged attempt with the runner image by digest:
+`./reproduce.sh <staging dir>` re-runs the judged attempt with the runner image by digest: the
+image the judged job ran, `p2p-runner-cpu` for a run judged in a Sandbox when the deploy has
+both runners (`P2P_EXEC_BACKEND=auto`, A-47), else the one runner; the digest is the manifest's.
+A run planned for a GPU that ran its CPU plan carries `gpu_fallback.json` (why) and its CPU
+attempt (`results/3/`):
 
 - `<staging dir>` holds `overlay.tar.zst`, `repo.tar.zst` (when the run used the repository)
   and `data/<name>.tar.zst`. They are not in the bundle (size); within 24 h of the run they are
@@ -136,6 +141,9 @@ with one `FAIL <path>: <problem>` line per problem, `2` on usage errors. It chec
   (read-only), `results/` at `/mnt/run/results`, the exec manifest at `/etc/p2p/manifest.json`
   (read-only) and a tmpfs at `/mnt/cache`, and runs `docker run --rm --gpus all --network none
   --cap-drop ALL --security-opt no-new-privileges --pids-limit 4096 <runner>@sha256:…`.
+- For a manifest with the time rule (A-46: `min_seeds`, `target_seconds`) it appends
+  `--seeds <the seeds the judged job ran>` after the image, so a slower or faster machine
+  replays the same seeds; a manifest without it gets no flag (its runner image predates it).
 - Results land in `<staging dir>/results/<attempt>/results.json`.
 
 ## 7. Content rules

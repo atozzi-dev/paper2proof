@@ -12,20 +12,24 @@ control plane never reuses a name), and a smoke job left running by a restart is
 
 import asyncio
 import json
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
-from app.domain.contracts import ArchiveDigests
-from app.execution.backend import JobKind, JobSpec, JobState, VolumeMount
+from app.domain.contracts import ARCHIVE_NAME_PATTERN, ArchiveDigests
+from app.domain.errors import P2PError
+from app.domain.models import ErrorCode
+from app.execution.backend import JobKind, JobSpec, JobState, ReportsFailures, VolumeMount
 from app.execution.config import ExecutionConfig
 from app.execution.naming import job_name, run_slug
 from app.execution.nebius_backend import InputUploadError
 from app.execution.run_storage import RunStorage
 from app.execution.smoke import (
     SmokeContractError,
+    SmokeDiskFull,
     SmokeResult,
     SmokeUnavailable,
     pack_with_digest,
@@ -45,7 +49,8 @@ SMOKE_QUEUE_CAP_S = 600  # waiting for CPU capacity: the Coder loop waits on eve
 MAX_RESULT_BYTES = 256 * 1024
 
 
-def _parse(raw: bytes, nonce: str) -> SmokeResult:
+def _parse(raw: bytes, nonce: str) -> tuple[SmokeResult, object]:
+    """The result, and the folder the runner says it extracted the subset to (A-50)."""
     try:
         data: Any = json.loads(raw)
     except (ValueError, RecursionError):
@@ -53,7 +58,7 @@ def _parse(raw: bytes, nonce: str) -> SmokeResult:
     if not isinstance(data, dict) or data.get("nonce") != nonce:
         raise SmokeUnavailable("the smoke result does not belong to this job")
     try:
-        return parse_smoke_result(data)
+        return parse_smoke_result(data), data.get("data_folder")
     except SmokeContractError as err:
         raise SmokeUnavailable(f"the smoke job left an invalid result: {err}") from None
 
@@ -67,12 +72,17 @@ class JobSmokeExecutor:
         storage: RunStorage,
         config: ExecutionConfig,
         cloud: CloudPrices,
+        smoke_folder: str | None = None,
         poll_s: float = 5,
         clock: Callable[[], datetime] = utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._ctx = ctx
         self._archives = archives  # what the smoke runner may extract, with digests
+        # the subset's dataset folder (A-50), an archive name: checked here and by the runner
+        if smoke_folder is not None and not re.fullmatch(ARCHIVE_NAME_PATTERN, smoke_folder):
+            raise ValueError("invalid smoke folder")
+        self._folder = smoke_folder if archives.data else None
         self._storage = storage
         self._config = config
         self.usd_per_hour = cloud.hourly(config.smoke_platform, config.smoke_preset)
@@ -139,6 +149,8 @@ class JobSmokeExecutor:
             "nonce": nonce,
             "archives": self._archives.model_dump(mode="json"),
         }
+        if self._folder is not None:  # never null: a runner from before A-50 ignores the key
+            manifest["smoke_folder"] = self._folder
         bucket = await ctx.jobs.ensure_run_bucket(env_id)
         spec = JobSpec(
             name=job_name(JobKind.SMOKE, env_id, iteration),
@@ -183,6 +195,13 @@ class JobSmokeExecutor:
                 f"the smoke job did not finish within {timeout_s + SMOKE_SETUP_S} s"
             )
         if outcome.state is not JobState.SUCCEEDED:
+            jobs = ctx.jobs
+            if (
+                outcome.state is JobState.FAILED
+                and isinstance(jobs, ReportsFailures)
+                and await jobs.failure_reason(outcome.handle) == "disk_full"
+            ):
+                raise SmokeDiskFull("the sandbox ran out of disk")
             raise SmokeUnavailable(f"the smoke job ended {outcome.state.value}")
         try:
             raw = await self._storage.get_bytes(
@@ -192,7 +211,15 @@ class JobSmokeExecutor:
             raw = None
         if not raw:
             raise SmokeUnavailable("the smoke job succeeded without a result")
-        result = await ctx.run_cpu(_parse, raw, nonce)
+        result, folder = await ctx.run_cpu(_parse, raw, nonce)
+        if self._folder is not None and folder != self._folder:
+            # A runner from before A-50 put the subset in data/smoke, where no script looks:
+            # every smoke run would fail the same way, so the run stops here (infra review).
+            raise P2PError(
+                ErrorCode.INTERNAL_ERROR,
+                "the runner-cpu image predates the smoke data folder (A-50): deploy its new "
+                "digest with this control plane",
+            )
         if result.duration_s == 0.0:
             result = result.model_copy(update={"duration_s": time.monotonic() - started})
         return result

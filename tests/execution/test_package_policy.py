@@ -262,3 +262,106 @@ def test_deeply_nested_repo_files_contribute_nothing() -> None:
     deep_toml = "x = " + "[" * 5000 + "]" * 5000 + "\n"
     assert parse_repo_requirements({"environment.yml": deep_yaml}) == set()
     assert parse_repo_requirements({"pyproject.toml": deep_toml}) == set()
+
+
+# --- A-51: CPU builds of heavy packages -------------------------------------------------------
+
+
+def test_the_cpu_substitutes_are_configured() -> None:
+    assert load_policy_config(ROOT / "config").cpu_substitutes == {
+        "xgboost": "xgboost-cpu",
+        "interpret": "interpret-core",
+    }
+
+
+def test_a_heavy_package_without_a_version_gets_its_cpu_build() -> None:
+    from app.execution.package_policy import cpu_substitutes
+
+    table = {"xgboost": "xgboost-cpu", "interpret": "interpret-core"}
+    requested = [
+        PackageReq(name="XGBoost"),  # PEP 503 names: the same package
+        PackageReq(name="interpret", specifier="==0.6.1"),  # its own versions: kept
+        PackageReq(name="lightgbm"),
+    ]
+    packages, swapped = cpu_substitutes(requested, table)
+    assert packages == [
+        PackageReq(name="xgboost-cpu"),
+        PackageReq(name="interpret", specifier="==0.6.1"),
+        PackageReq(name="lightgbm"),
+    ]
+    assert swapped == [("XGBoost", "xgboost-cpu")]
+    assert cpu_substitutes(requested, {}) == (requested, [])
+
+
+@pytest.mark.parametrize("name", ["XGBoost ", "xgboost!", "xgb" + chr(0x212A)])
+def test_a_name_the_policy_would_refuse_is_never_substituted(name: str) -> None:
+    """Security review of A-51: the swap must not turn an invalid name into a valid one."""
+    from app.execution.package_policy import cpu_substitutes
+
+    requested = [PackageReq.model_construct(name=name, specifier=None)]
+    assert cpu_substitutes(requested, {"xgboost": "xgboost-cpu"}) == (requested, [])
+
+
+# --- the PyPI answer is bounded (A-52) --------------------------------------------------------
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, content=b"{" + b" " * (32 * 1024 * 1024) + b"}"),  # over the cap
+        httpx.Response(200, content=b"<html>maintenance</html>"),  # not JSON
+        httpx.Response(200, json=["not", "an", "object"]),
+    ],
+    ids=["huge", "html", "list"],
+)
+async def test_an_unusable_pypi_answer_is_no_package_and_not_cached(
+    store: Store, response: httpx.Response
+) -> None:
+    """A security review Low (pre-existing): the answer was read whole, without a cap."""
+    from app.execution.package_policy import MAX_PYPI_BYTES
+
+    assert MAX_PYPI_BYTES < 32 * 1024 * 1024
+    route = respx.get("https://pypi.org/pypi/torch/json").mock(return_value=response)
+    client = PyPIClient(store)
+    assert await client.info("torch") is None
+    assert await client.info("torch") is None
+    assert route.call_count == 2  # not cached: PyPI is asked again next time
+
+
+@respx.mock
+async def test_a_malformed_package_answer_is_not_cached(store: Store) -> None:
+    bad = {"releases": {"1.0": [{"upload_time_iso_8601": 7, "packagetype": "bdist_wheel"}]}}
+    route = respx.get("https://pypi.org/pypi/torch/json").mock(
+        return_value=httpx.Response(200, json=bad)
+    )
+    client = PyPIClient(store)
+    assert await client.info("torch") is None and await client.info("torch") is None
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_a_missing_package_is_still_cached(store: Store) -> None:
+    route = respx.get("https://pypi.org/pypi/nope/json").mock(return_value=httpx.Response(404))
+    client = PyPIClient(store)
+    assert await client.info("nope") is None and await client.info("nope") is None
+    assert route.call_count == 1
+
+
+async def test_an_answer_that_never_ends_is_no_package(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security review of A-52: the client's timeout bounds each read, not the whole answer."""
+    import asyncio
+
+    from app.execution import package_policy
+
+    async def drip() -> Any:
+        while True:
+            yield b" "
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(package_policy, "PYPI_DEADLINE_S", 0.2)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=drip()))
+    async with httpx.AsyncClient(transport=transport) as http:
+        assert await PyPIClient(store, http).info("torch") is None

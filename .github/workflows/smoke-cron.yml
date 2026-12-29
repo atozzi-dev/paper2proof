@@ -1,5 +1,8 @@
-# Daily canary smoke on the live demo during judging (architecture §13.2), 2026-10-30 to
-# 2026-12-15 at 07:00 UTC. A failure opens (or comments on) one issue.
+# Daily canary smoke on the live service (architecture §13.2), every day at 07:17 UTC. A failure
+# opens (or comments on) one issue. Before A-57 it ran only in the judging window
+# (2026-10-30..2026-12-23) and reported success while skipping, so the outage that began on
+# 2026-12-24 went unnoticed. It checks /readyz, which catches a service that is down or failed
+# to start, not a model retired while the process keeps running (A-58).
 # Environment `smoke`: main only, no reviewer (a scheduled run cannot wait for an approval). It
 # holds only P2P_SMOKE_INVITE (a low-quota, expiring invite), never the admin token.
 name: smoke-cron
@@ -8,11 +11,6 @@ on:
   schedule:
     - cron: "17 7 * * *" # off the hour: GitHub delays or drops fewer runs
   workflow_dispatch:
-    inputs:
-      force:
-        description: Run even outside the judging window
-        type: boolean
-        default: false
 
 permissions: {}
 
@@ -31,29 +29,12 @@ jobs:
       actions: read # the endpoint URL artifact of the last successful deploy
       contents: read
     steps:
-      - name: Check the judging window
-        id: window
-        env:
-          FORCE: ${{ inputs.force }}
-        run: |
-          today=$(date -u +%F)
-          if [ "$FORCE" = true ]; then
-            echo "active=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$today" < "2026-10-30" || "$today" > "2026-12-15" ]]; then
-            echo "outside the judging window (2026-10-30..2026-12-15): nothing to do"
-            echo "active=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "active=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.window.outputs.active == 'true'
         with:
           persist-credentials: false
 
       # One retry after 5 minutes: a deploy restarting the endpoint must not open an issue.
       - name: Smoke test
-        if: steps.window.outputs.active == 'true'
         timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}

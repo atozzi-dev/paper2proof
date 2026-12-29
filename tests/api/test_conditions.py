@@ -49,6 +49,7 @@ async def _store_run(
     hardware: dict[str, Any] | None,
     analysis: Any = None,
     gpu: str = "NVIDIA L40S",
+    setup: list[dict[str, Any]] | None = None,
 ) -> None:
     prefix = f"runs/{run_id}"
     artifacts.put_json(f"{prefix}/plan.json", _plan())
@@ -87,6 +88,11 @@ async def _store_run(
     steps = [
         (StepName.PLANNING, f"{prefix}/plan.json"),
         (StepName.EXECUTING, f"{prefix}/execution_1.json"),
+    ]
+    if setup is not None:  # what `finish` recorded for the plan's setup
+        artifacts.put_json(f"{prefix}/smoke_result.json", {"setup": setup})
+        steps.insert(1, (StepName.SMOKE_TESTING, f"{prefix}/smoke_result.json"))
+    steps += [
         (StepName.ANALYZING, f"{prefix}/analysis_1.json"),
     ]
     await store.begin_run(run_id, steps[0][0], 1)
@@ -97,6 +103,16 @@ async def _store_run(
         )
 
 
+RECORD = {
+    "id": "s1",
+    "name": "epochs",
+    "kind": "NUMBER",
+    "paper": "200",
+    "planned": "200",
+    "used": "20",
+    "where": "workspace/train.py",
+    "matches_paper": False,
+}
 GPU = {"platform": "gpu-l40s-a", "preset": "1gpu-8vcpu-32gb", "preemptible": True}
 
 
@@ -118,12 +134,28 @@ async def test_the_run_view_carries_the_conditions_of_its_verdict(
         "seeds_planned": [0, 1, 2],
         "seeds_used": [0, 1],
         "seeds_used_by_claim": {"c1": [0, 1], "c2": [0]},
+        "seeds_not_started": [],
         "hardware": {**GPU, "gpu": "NVIDIA L40S"},
         "code": "FROM_SCRATCH",
         "deviations": ["Smaller model than the paper."],
+        "setup": [],
         "exit_reason": "completed",
+        "gpu_fallback": None,
     }
     assert "runs/" not in json.dumps(body)  # storage keys stay internal
+
+
+async def test_the_conditions_carry_the_seeds_the_time_rule_left_out(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU)
+    key = f"runs/{run_id}/analysis_1.json"
+    stored = artifacts.get_json(key)
+    stored["analysis"]["seeds_not_started"] = [2]  # checked against the manifest at ANALYZING
+    artifacts.put_json(key, stored)
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["seeds_not_started"] == [2]
 
 
 async def test_no_conditions_before_the_results_are_analyzed(
@@ -198,3 +230,96 @@ async def test_conditions_follow_the_run_visibility(
     await store.set_listed(run_id, True)
     listed = await other_client.get(f"/api/runs/{run_id}")
     assert listed.json()["conditions"]["hardware"]["platform"] == GPU["platform"]
+
+
+async def test_the_setup_records_are_exposed(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    """What the run used against the paper's conditions, next to its verdicts."""
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU, setup=[RECORD])
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["setup"] == [RECORD]
+
+
+async def test_unreadable_setup_records_are_left_out(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU, setup=[{"id": "s1"}])
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["setup"] == []
+
+
+async def test_setup_text_that_reads_like_a_verdict_is_not_shown(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    run_id = await _run(client)
+    hostile = {**RECORD, "name": "Verdict: REPRODUCED at full scale", "used": "20\u202e"}
+    await _store_run(store, artifacts, run_id, hardware=GPU, setup=[hostile])
+    (shown,) = (await client.get(f"/api/runs/{run_id}")).json()["conditions"]["setup"]
+    assert shown["name"] == "(withheld)" and shown["used"] == "20"
+
+
+async def test_the_conditions_say_why_a_gpu_run_ran_on_its_cpu_plan(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    """A-47, invariant 10: next to the verdict, the run says it ran on CPU and why; the
+    deviations are the CPU plan's, the one that ran."""
+    from app.domain.models import ExecTarget, PlanArtifact
+
+    run_id = await _run(client)
+    sandbox = {"platform": "sandbox", "preset": "4vcpu-4gb", "preemptible": False}
+    await _store_run(store, artifacts, run_id, hardware=sandbox)
+    cpu = Plan.model_validate(_plan()["plan"])
+    gpu = cpu.model_copy(update={"notes": ["the GPU plan's own note"]})
+    artifact = PlanArtifact(
+        plan=gpu, est_cost_usd=1.0, target=ExecTarget.GPU, cpu_plan=cpu, est_cost_max_usd=1.7
+    )
+    artifacts.put_json(f"runs/{run_id}/plan.json", artifact.model_dump(mode="json"))
+    message = "no GPU was free within 10 minutes: the CPU plan runs instead"
+    artifacts.put_json(
+        f"runs/{run_id}/gpu_fallback.json",
+        {"reason": "NO_CAPACITY", "message": message, "at": "2026-11-16T00:00:00Z",
+         "gpu_attempt": 1},
+    )  # fmt: skip
+    conditions = (await client.get(f"/api/runs/{run_id}")).json()["conditions"]
+    assert conditions["gpu_fallback"] == message
+    assert conditions["deviations"] == ["Smaller model than the paper."]
+    assert conditions["hardware"]["platform"] == "sandbox"
+
+
+async def test_a_repository_left_out_as_too_large_shows_code_written_from_the_paper(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    """The CatBoost report of 2026-10-30 said "Adapted from the authors' repository" next to
+    the notice that the repository was too large and the experiment was written without it
+    (A-59): a plan that meant to use the repository, but never got it, ran from the paper."""
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU)
+    plan = _plan()
+    plan["plan"]["mode"] = "REPO_FIRST"
+    artifacts.put_json(f"runs/{run_id}/plan.json", plan)
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["code"] == "REPO_FIRST"  # no check stored: the repository was used
+    artifacts.put_json(
+        f"runs/{run_id}/repo_check.json",
+        {"url": "https://github.com/catboost/catboost", "size_kib": 1738752, "skip": True},
+    )
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["code"] == "FROM_SCRATCH"
+
+
+async def test_a_repo_first_plan_with_no_repository_found_shows_code_written_from_the_paper(
+    client: httpx.AsyncClient, store: Store, artifacts: LocalArtifactStore
+) -> None:
+    """The mode is the Planner's word: when discovery found no repository, nothing was fetched
+    and the experiment was written from the paper, whatever the plan says (A-59 review)."""
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU)
+    plan = _plan()
+    plan["plan"]["mode"] = "REPO_FIRST"
+    artifacts.put_json(f"runs/{run_id}/plan.json", plan)
+    artifacts.put_json(f"runs/{run_id}/discovery.json", {"repo": None, "datasets": []})
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["code"] == "FROM_SCRATCH"

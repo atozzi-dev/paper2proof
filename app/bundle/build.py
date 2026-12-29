@@ -33,17 +33,19 @@ from app.domain.contracts import ARCHIVE_NAME_PATTERN, RUN_ID_PATTERN, ExecManif
 from app.domain.paper import IngestedPaper
 from app.execution.config import DIGEST_REF
 from app.execution.run_storage import RunStorage
+from app.execution.sandbox_jobs import SANDBOX_PLATFORM
 from app.execution.smoke import MAX_WORKSPACE_BYTES
+from app.ingestion.title import display_title
 from app.models.prompt_files import PROMPTS_DIR, load_prompt
 from app.orchestrator.budget import SpendKind
 from app.orchestrator.context import RunContext
 from app.storage.artifacts import ArtifactStore
-from app.verdict.results import MAX_RESULTS_BYTES
+from app.verdict.results import MAX_RESULTS_BYTES, Analysis
 
 log = logging.getLogger(__name__)
 
 BUNDLE_SCHEMA = "p2p.bundle/v2"
-MAX_ATTEMPTS = 2  # the first GPU job and one on-demand retry (EXECUTING)
+MAX_ATTEMPTS = 3  # the first GPU job, one on-demand retry, the CPU fallback's (EXECUTING)
 MAX_JSON_BYTES = MAX_RESULTS_BYTES  # results.json and env.json
 MAX_LOG_BYTES = 4 * 1024 * 1024
 MAX_LOCK_BYTES = 1024 * 1024
@@ -186,13 +188,22 @@ def pack(files: Mapping[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def render_reproduce(manifest: ExecManifest, runner_image: str, *, run_id: str) -> bytes:
+def render_reproduce(
+    manifest: ExecManifest, runner_image: str, *, run_id: str, seeds: list[int] | None = None
+) -> bytes:
     """reproduce.sh for one exec manifest. Every value is validated against its pattern: the
-    script is generated code that people run."""
+    script is generated code that people run. `seeds`: the ones the judged job ran, so a
+    replay on a slower machine runs the same ones, not fewer by the time rule (A-46). Passed
+    only to a runner that knows the flag: one whose manifest has the time rule."""
     if not re.fullmatch(DIGEST_REF, runner_image):
         raise ValueError("the runner image must be a digest reference")
     if not re.fullmatch(RUN_ID_PATTERN, run_id):
         raise ValueError("invalid run id")
+    runner_args = ""
+    if seeds is not None and manifest.min_seeds is not None:
+        if not seeds or seeds != manifest.seeds[: len(seeds)]:
+            raise ValueError("the replay seeds must be a prefix of the manifest's seeds")
+        runner_args = " --seeds " + ",".join(str(int(s)) for s in seeds)
     image = f"{runner_image.rsplit('@', 1)[0]}@{manifest.image_digest}"
     archives = manifest.archives
     sums = [f"{archives.overlay}  overlay.tar.zst"]
@@ -208,6 +219,7 @@ def render_reproduce(manifest: ExecManifest, runner_image: str, *, run_id: str) 
         "attempt": str(int(manifest.attempt)),
         "runner_image": image,
         "checksums": "\n".join(sums),
+        "runner_args": runner_args,
     }
     template = TEMPLATE.read_text(encoding="utf-8")
     names = set(_PLACEHOLDER.findall(template))
@@ -262,6 +274,7 @@ class Bundler:
         signer: Signer | None,
         runner_image: str,
         known_secrets: Sequence[str],
+        runner_cpu_image: str | None = None,
         public_key_pem: bytes | None = None,
         commit: str | None = None,
         clock: Callable[[], datetime] = _utcnow,
@@ -271,6 +284,7 @@ class Bundler:
         self._bundles = bundles
         self._signer = signer
         self._runner_image = runner_image
+        self._runner_cpu_image = runner_cpu_image  # A-47: a run judged in Sandboxes
         self._known = tuple(s.encode() for s in known_secrets)
         self._pinned = public_key_pem  # the published key (docs/bundle-public-key.pem)
         self._commit = commit
@@ -321,7 +335,7 @@ class Bundler:
             {
                 "arxiv_id": paper.arxiv_id,
                 "sha256": paper.sha256,
-                "title": paper.title,
+                "title": display_title(paper.title, None),  # as the pages show it
                 "source_kind": paper.source_kind,
                 "sections": len(paper.sections),
                 "tables": len(paper.tables),
@@ -353,6 +367,20 @@ class Bundler:
                     ctx, out, f"results/{n}/{leaf}", f"results/{n}/{leaf}", cap, json=is_json
                 )
 
+    async def _runner(self, prefix: str, attempt: int) -> str:
+        """The image the judged job ran: runner-cpu when it ran in a Sandbox and the deploy
+        has both runners (auto, A-47); otherwise the one runner (its digest is the
+        manifest's either way)."""
+        execution = await self._artifact(f"{prefix}/execution_{attempt}.json")
+        recorded = execution.get("runner_image") if isinstance(execution, dict) else None
+        if isinstance(recorded, str) and re.fullmatch(DIGEST_REF, recorded):
+            return recorded  # what the job ran, whatever the deploy is now
+        hardware = execution.get("hardware") if isinstance(execution, dict) else None
+        platform = hardware.get("platform") if isinstance(hardware, dict) else None
+        if platform == SANDBOX_PLATFORM and self._runner_cpu_image is not None:
+            return self._runner_cpu_image
+        return self._runner_image
+
     async def _judged(self, prefix: str, attempt: int) -> ExecManifest | None:
         """The manifest the judged GPU job received (kept before submission by EXECUTING)."""
         raw = await self._artifact(f"{prefix}/exec_manifest_{attempt}.json")
@@ -363,6 +391,23 @@ class Bundler:
             return ExecManifest.model_validate(raw)
         except ValidationError:
             return None
+
+    async def _seeds_ran(
+        self, prefix: str, attempt: int, manifest: ExecManifest
+    ) -> list[int] | None:
+        """The seeds the judged job ran: the manifest's minus the tail the time rule left out
+        (checked at ANALYZING). None when the analysis cannot be read: the replay then applies
+        the time rule itself."""
+        raw = await self._artifact(f"{prefix}/analysis_{attempt}.json")
+        try:
+            analysis = Analysis.model_validate(
+                raw.get("analysis") if isinstance(raw, dict) else None
+            )
+        except ValidationError:
+            return None
+        skipped = analysis.seeds_not_started
+        ran = manifest.seeds[: len(manifest.seeds) - len(skipped)]
+        return ran if ran and ran + skipped == manifest.seeds else None
 
     async def _receipt(self, ctx: RunContext) -> tuple[dict[str, Any], dict[str, list[str]]]:
         calls = await ctx.store.list_model_calls(ctx.run_id)
@@ -429,6 +474,9 @@ class Bundler:
             ],
         )
         await self._copy(out, f"{prefix}/plan.json", "plan.json")
+        fallback = await self._artifact(f"{prefix}/gpu_fallback.json")
+        if fallback is not None:  # A-47: why the GPU plan's run ran its CPU plan
+            out.add_json("gpu_fallback.json", fallback)
         report = await self._copy(
             out, f"{prefix}/provision_report.json", "env/provision_report.json"
         )
@@ -439,6 +487,7 @@ class Bundler:
         smoke = await self._copy(out, f"{prefix}/smoke_result.json", "code/smoke_result.json")
         await self._attempts(ctx, out, prefix)
         judged = await self._judged(prefix, attempt)
+        runner = await self._runner(prefix, attempt)
         if judged is None:
             out.omit("reproduce.sh", Reason.MISSING)
         workspace_sha = (
@@ -454,8 +503,9 @@ class Bundler:
         else:
             out.omit("code/workspace.tar", Reason.MISSING)
         if judged is not None:
+            seeds = await self._seeds_ran(prefix, attempt, judged)
             script = await asyncio.to_thread(
-                render_reproduce, judged, self._runner_image, run_id=run_id
+                render_reproduce, judged, runner, run_id=run_id, seeds=seeds
             )
             out.files.append(BundleFile("reproduce.sh", script, Origin.CONTROL_PLANE))
         out.add_json(
@@ -486,7 +536,7 @@ class Bundler:
             "models": models,
             "prompts": await ctx.run_cpu(prompt_versions),
             "images": (
-                {"runner": f"{self._runner_image.rsplit('@', 1)[0]}@{judged.image_digest}"}
+                {"runner": f"{runner.rsplit('@', 1)[0]}@{judged.image_digest}"}
                 if judged is not None
                 else {}
             ),

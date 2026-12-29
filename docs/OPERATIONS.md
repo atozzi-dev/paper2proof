@@ -21,13 +21,14 @@ token in argv ends up in the shell history and the process list. Unset it when d
 
 | Command | What it does |
 |---|---|
-| `invite create [--quota N] [--expires ISO]` | New invite code, printed **once** (only its sha256 is stored). Default quota: 3 runs per day |
+| `invite create [--quota N] [--expires ISO] [--gpu N]` | New invite code, printed **once** (only its sha256 is stored). Default quota: 3 runs per day; `--gpu N` GPU runs a day (default 0, CPU only; A-47) |
 | `invite list` | Every invite by id (first 12 hex characters of the code's sha256), quota, use today, expiry, active |
 | `invite revoke --id <id>` / `invite revoke --code-stdin` | The invite expires now. With `--code-stdin` the code is read from stdin and hashed locally |
 | `runs [--listed \| --unlisted] [--limit N]` | Recent runs with their verdict kinds, newest first (curation candidates) |
 | `gallery add <run_id> [--reviewed]` | List a finished run in the public gallery |
 | `gallery remove <run_id>` | Take a run down from the gallery (always succeeds) |
 | `drain on\|off`, `kill-switch on\|off` | Stop accepting new runs (deploy) / pause new runs for the day (budget) |
+| `titles backfill` | Fill the title of runs ingested before titles were kept (migration 0008) from the paper INGESTING stored, cleaned as the pages show it; prints how many were filled. Run once after the deploy that brings 0008 |
 
 A refused request exits with status 1 and prints the HTTP status and the server's message.
 
@@ -41,9 +42,10 @@ A refused request exits with status 1 and prints the HTTP status and the server'
 - Codes are shown once and never stored: only `sha256(code)` is. Lost codes cannot be
   recovered; create a new one and revoke the old one by its id.
 - Give every invite an expiry. For the judges: one code in the Devpost testing instructions,
-  `invite create --expires 2026-12-16T00:00:00Z` (the day after judging ends). For
-  `smoke-cron`: a separate code with `--quota 1` and the same expiry, stored only as the
-  `P2P_SMOKE_INVITE` secret of the GitHub environment `smoke`.
+  `invite create --expires 2026-12-24T00:00:00Z` (the day after judging ends). For
+  `smoke-cron`, which runs every day (A-57): a separate code with `--quota 1` and an expiry of
+  at most 90 days, stored only as the `P2P_SMOKE_INVITE` secret of the GitHub environment
+  `smoke`. Rotate it before it expires.
 - One invite per person or group, so one leaked code can be revoked alone.
 - **Revoking** (`invite revoke`) makes the invite expire now: no new session and no new run,
   for existing sessions too. Runs already started continue; cancel one with the owner's
@@ -109,7 +111,7 @@ For paper authors (README, "For paper authors") and anyone named in a run:
 
 ## Rotate after judging
 
-Judging ends on 2026-12-15. Afterwards every credential that existed during judging is replaced
+Judging ends on 2026-12-23. Afterwards every credential that existed during judging is replaced
 or deleted, in one maintenance window. Values are generated and loaded in a shell, never
 written to a file, a ticket or a chat. The order matters: **load every new value, redeploy
 once, verify, and only then delete the old credentials.**
@@ -189,10 +191,11 @@ public key and say which bundles the old one signed.
 
 - [ ] `P2P_ADMIN_TOKEN` (environment `prod`): `gh secret set P2P_ADMIN_TOKEN --env prod` with
       the new `ADMIN_TOKEN` (it reads the value from stdin).
-- [ ] `P2P_SMOKE_INVITE` (environment `smoke`): `smoke-cron` stops after 2026-12-15. Revoke
-      the invite (`invite revoke --code-stdin`) and delete the secret
-      (`gh secret delete P2P_SMOKE_INVITE --env smoke`); create a new one only if the demo stays
-      up.
+- [ ] `P2P_SMOKE_INVITE` (environment `smoke`): create a new invite with `--quota 1` and an
+      expiry of at most 90 days, set it with `gh secret set P2P_SMOKE_INVITE --env smoke`, then
+      revoke the old one (`invite revoke --code-stdin`). `smoke-cron` runs every day (A-57).
+      GitHub disables a scheduled workflow after 60 days without activity in the repository:
+      check it with `gh workflow view smoke-cron`.
 - [ ] `TFSTATE_ACCESS_KEY_ID`, `TFSTATE_SECRET_ACCESS_KEY` (S3 key of sa-tfstate, for the
       Terraform state): create a new access key as in `infra/README.md` (bootstrap step 2, with
       `--expires-at`), set both secrets with `gh secret set ... --env prod`, run a plan, then

@@ -203,6 +203,17 @@ async def test_claims_and_verdicts_round_trip(store: Store) -> None:
     assert await store.get_verdict(RUN, "c1") == verdict
 
 
+async def test_a_run_keeps_the_title_of_its_paper(store: Store) -> None:
+    await store.create_run(RUN, "2106.09685", created_by=None, claim_hint=None, budget={})
+    run = await store.get_run(RUN)
+    assert run is not None and run.title is None
+    await store.set_title(RUN, "LoRA: Low-Rank Adaptation of Large Language Models")
+    run = await store.get_run(RUN)
+    assert run is not None and run.title == "LoRA: Low-Rank Adaptation of Large Language Models"
+    await store.set_listed(RUN, True)
+    assert [r.title for r in await store.list_gallery()] == [run.title]
+
+
 def test_migrations_upgrade_and_downgrade_on_an_empty_db(tmp_path: Path) -> None:
     db_path = tmp_path / "fresh.db"
     cfg = _alembic(db_path)
@@ -272,3 +283,130 @@ async def test_trusted_overlays_first_writer_wins_newest_first(store: Store) -> 
     await store.trust_overlay("b" * 64, "3" * 64, RUN, at=t0 + timedelta(hours=2))
     assert await store.trusted_overlays() == {"a" * 64: "1" * 64, "b" * 64: "3" * 64}
     assert await store.trusted_overlays(limit=1) == {"b" * 64: "3" * 64}
+
+
+GPU_INVITE = "9f" * 32
+GPU_DAY = datetime(2026, 11, 16, 9, tzinfo=UTC)
+
+
+async def _gpu_run(store: Store, run_id: str = RUN, invite: str | None = GPU_INVITE) -> None:
+    await store.create_run(
+        run_id, "2106.09685", created_by="sid", claim_hint=None, budget={}, invite_hash=invite
+    )
+
+
+async def test_a_run_keeps_the_invite_it_was_created_with(store: Store) -> None:
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=1)
+    await _gpu_run(store)
+    run = await store.get_run(RUN)
+    assert run is not None and run.invite_hash == GPU_INVITE
+
+
+async def test_an_invite_without_gpu_runs_gets_no_gpu(store: Store) -> None:
+    await store.create_invite(GPU_INVITE, 3, None)  # the default: CPU only
+    await _gpu_run(store)
+    assert not await store.consume_gpu_run(RUN, GPU_DAY)
+
+
+async def test_gpu_runs_are_counted_per_utc_day(store: Store) -> None:
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=1)
+    runs = [f"r_01jb7z000000000000000000{n}" for n in ("0a", "0b", "0c")]
+    for run_id in runs:
+        await _gpu_run(store, run_id)
+    assert await store.consume_gpu_run(runs[0], GPU_DAY)
+    assert not await store.consume_gpu_run(runs[1], GPU_DAY + timedelta(hours=1))
+    assert await store.consume_gpu_run(runs[2], GPU_DAY + timedelta(days=1))
+
+
+async def test_an_expired_invite_gets_no_gpu(store: Store) -> None:
+    await store.create_invite(GPU_INVITE, 3, GPU_DAY - timedelta(days=1), gpu_runs_per_day=5)
+    await _gpu_run(store)
+    assert not await store.consume_gpu_run(RUN, GPU_DAY)
+
+
+async def test_a_run_without_an_invite_gets_no_gpu(store: Store) -> None:
+    """Runs created before A-47 have no invite_hash; an unknown run has nothing at all."""
+    await _gpu_run(store, invite=None)
+    assert not await store.consume_gpu_run(RUN, GPU_DAY)
+    assert not await store.consume_gpu_run("r_" + "9" * 26, GPU_DAY)
+
+
+async def test_two_runs_racing_for_the_last_gpu_run_get_one(store: Store) -> None:
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=1)
+    runs = ["r_01jb7z0000000000000000000a", "r_01jb7z0000000000000000000b"]
+    for run_id in runs:
+        await _gpu_run(store, run_id)
+    got = await asyncio.gather(*(store.consume_gpu_run(r, GPU_DAY) for r in runs))
+    assert sorted(got) == [False, True]
+
+
+async def test_the_gpu_quota_is_listed_with_the_invite(store: Store) -> None:
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=2)
+    await _gpu_run(store)
+    await store.consume_gpu_run(RUN, GPU_DAY)
+    [invite] = [i for i in await store.list_invites() if i.code_hash == GPU_INVITE]
+    assert (invite.gpu_runs_per_day, invite.gpu_used_today, invite.gpu_used_on) == (
+        2,
+        1,
+        GPU_DAY.date(),
+    )
+
+
+async def test_a_run_takes_one_gpu_run_however_often_it_asks(store: Store) -> None:
+    """Minor 4: the grant is recorded on the run in the same transaction: a resumed PLANNING
+    gets it again, never a second one."""
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=2)
+    await _gpu_run(store)
+    assert await store.consume_gpu_run(RUN, GPU_DAY)
+    assert await store.consume_gpu_run(RUN, GPU_DAY)
+    [invite] = [i for i in await store.list_invites() if i.code_hash == GPU_INVITE]
+    assert invite.gpu_used_today == 1
+
+
+async def test_the_gpu_quota_of_a_run_s_invite(store: Store) -> None:
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=2)
+    await _gpu_run(store)
+    assert await store.gpu_quota(RUN) == 2
+    await _gpu_run(store, "r_01jb7z0000000000000000000c", invite=None)
+    assert await store.gpu_quota("r_01jb7z0000000000000000000c") == 0
+
+
+async def test_a_gpu_run_refused_by_the_invite_leaves_the_run_without_a_grant(
+    store: Store,
+) -> None:
+    await store.create_invite(GPU_INVITE, 3, None)  # no GPU runs
+    await _gpu_run(store)
+    assert not await store.consume_gpu_run(RUN, GPU_DAY)
+    await store.create_invite("8e" * 32, 3, None, gpu_runs_per_day=1)
+    run = await store.get_run(RUN)
+    assert run is not None
+    assert not await store.consume_gpu_run(RUN, GPU_DAY)  # still refused: no grant was kept
+
+
+async def test_two_tries_of_one_run_racing_take_one_gpu_run(store: Store) -> None:
+    """A-60: CI on 2026-12-29 saw two racing tries count 2 GPU runs. Eight runs of one invite,
+    eight racing tries each: every run gets its grant and counts once."""
+    await store.create_invite(GPU_INVITE, 3, None, gpu_runs_per_day=8)
+    runs = [f"r_01jb7z00000000000000000{i:03d}" for i in range(8)]
+    for run_id in runs:
+        await _gpu_run(store, run_id)
+    tries = [store.consume_gpu_run(run_id, GPU_DAY) for run_id in runs for _ in range(8)]
+    got = await asyncio.gather(*tries)
+    assert all(got)
+    [invite] = [i for i in await store.list_invites() if i.code_hash == GPU_INVITE]
+    assert invite.gpu_used_today == len(runs)
+
+
+async def test_a_read_cut_off_by_a_cancel_scope_leaves_the_pool_usable(store: Store) -> None:
+    """Starlette stops an SSE stream with an anyio cancel scope when the client goes away, and
+    that scope cancels every await inside it, the pool's own cleanup included. A cut-off read
+    must neither leave a dead connection in the pool ("no active connection" on the next
+    request) nor hang."""
+    import anyio
+
+    await store.create_run(RUN, "2106.09685", created_by=None, claim_hint=None, budget={})
+    for i in range(200):
+        with anyio.move_on_after((i % 40) * 0.0001):
+            await store.events_after(RUN, 0)
+        with anyio.fail_after(3):
+            assert await store.get_run(RUN) is not None
