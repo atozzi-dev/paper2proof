@@ -1948,3 +1948,32 @@ async def test_a_call_that_failed_once_is_not_refused_after_a_change(
     results = _tool_results(models)
     assert results[0].startswith("ERROR:")  # the file does not exist yet
     assert not results[2].startswith("ERROR:")  # same read, after the write: it runs
+
+
+async def test_a_long_file_is_read_in_line_windows(store: Store, tmp_path: Path) -> None:
+    """A read shows whole lines up to the result limit and says where to read on; offset and
+    limit, sent as strings, read further (A-62)."""
+    ctx, artifacts = await _setup(store, tmp_path)
+    step, models = _step(
+        "read_long_in_windows", artifacts, FakeSmokeExecutor([PASS]), FakeRunStorage()
+    )
+    result = await step.run(ctx)
+    assert result.next is StepName.EXECUTING
+    results = _tool_results(models)
+    first, window = results[1], results[2]
+    assert "import argparse" in first and "read on with offset=" in first
+    assert "# note 0400" not in first
+    assert "[lines 300-304 of 407; read on with offset=305]" in window
+    assert "import argparse" not in window
+
+
+async def test_a_repeated_failing_read_forces_a_rewrite(store: Store, tmp_path: Path) -> None:
+    """InterpretML (production, 2026-12-29) sent the same refused read 20 times: after any
+    repeated failing call, the next turn must write the file (A-62)."""
+    ctx, artifacts = await _setup(store, tmp_path)
+    step, models = _step("read_repeated", artifacts, FakeSmokeExecutor([PASS]), FakeRunStorage())
+    result = await step.run(ctx)
+    assert result.next is StepName.EXECUTING
+    assert "just failed" in _tool_results(models)[1]
+    forced = {"type": "function", "function": {"name": "write_file"}}
+    assert models.tool_choices[2] == forced
