@@ -1,0 +1,73 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+      "object": "model"
+    },
+    {
+      "id": "Qwen/Qwen3-Embedding-8B",
+      "object": "model"
+    },
+    {
+      "id": "Qwen/Qwen3.8-27B",
+      "object": "model"
+    },
+    {
+      "id": "deepseek-ai/DeepSeek-V4-Pro-0813",
+      "object": "model"
+    },
+    {
+      "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "object": "model"
+    },
+    {
+      "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
+      "object": "model"
+    },
+    {
+      "id": "meta-models/muse-spark-open",
+      "object": "model"
+    },
+    {
+      "id": "moonshotai/Kimi-K3",
+      "object": "model"
+    },
+    {
+      "id": "moonshotai/Kimi-K3.1-Pro",
+      "object": "model"
+    },
+    {
+      "id": "nvidia/Nemotron-3.5-Super-VL",
+      "object": "model"
+    },
+    {
+      "id": "nvidia/Nemotron-3_5-Lightning",
+      "object": "model"
+    },
+    {
+      "id": "openai/gpt-oss-120b",
+      "object": "model"
+    },
+    {
+      "id": "reflection/beam",
+      "object": "model"
+    },
+    {
+      "id": "thinkingmachines/Inkling-2-Small",
+      "object": "model"
+    },
+    {
+      "id": "zai-org/GLM-5.3",
+      "object": "model"
+    },
+    {
+      "id": "zai-org/GLM-5.3-Flash",
+      "object": "model"
+    },
+    {
+      "id": "zai-org/GLM-5.4",
+      "object": "model"
+    }
+  ]
+}

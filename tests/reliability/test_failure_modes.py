@@ -71,7 +71,7 @@ from app.storage.artifacts import LocalArtifactStore
 from app.storage.store import Store
 from tests.api.conftest import INVITE, login
 from tests.discovery.test_discovery import ARXIV_ID, CODE_ATOM, NO_CODE_ATOM, _routes
-from tests.models.conftest import BASE, SUPER, ULTRA, Sleeps, completion, config, models_list
+from tests.models.conftest import BASE, NANO, SUPER, Sleeps, completion, config, models_list
 from tests.steps.conftest import CPU_POOL, LLM_FIXTURES, ROOT, RUN, ctx_at
 from tests.steps.test_execute_to_verdict import _results as verdict_results
 from tests.steps.test_execute_to_verdict import _setup as verdict_setup
@@ -188,11 +188,12 @@ async def _judge_verdict(
     return await store.get_verdict(RUN, "c1"), str(explanation)
 
 
-def test_the_judge_falls_back_to_the_reader_in_config() -> None:
+def test_the_judge_falls_back_to_the_utility_in_config() -> None:
+    # Super VL is the only large model left (A-55): a fallback must be a different model
     fallbacks = load_models_config(ROOT / "config" / "models.yaml").fallbacks
-    assert fallbacks[Role.JUDGE] is Role.READER
-    assert fallbacks[Role.PLANNER] is Role.READER
-    assert fallbacks[Role.CODER] is Role.PLANNER
+    assert fallbacks[Role.JUDGE] is Role.UTILITY
+    assert fallbacks[Role.PLANNER] is None
+    assert fallbacks[Role.CODER] is None
 
 
 @respx.mock
@@ -201,14 +202,14 @@ async def test_a_429_storm_switches_the_judge_to_its_fallback_role(
 ) -> None:
     sleeps = Sleeps()
     prose = "Inconclusive: at reduced scale the method trailed its baseline on every seed."
-    route = _storm(ULTRA, content=prose)
+    route = _storm(SUPER, content=prose)
     verdict, explanation = await _judge_verdict(store, tmp_path, _token_factory(store, sleeps))
 
     models = [json.loads(call.request.content)["model"] for call in route.calls]
-    assert models == [ULTRA] * 4 + [SUPER]  # max_retries on the judge, then one on the reader
+    assert models == [SUPER] * 4 + [NANO]  # max_retries on the judge, then one on the utility
     assert sleeps.calls == [2.0, 2.0, 2.0]  # retry-after honoured between the judge's attempts
     calls = await store.list_model_calls(RUN)
-    assert [(c.step, c.role, c.model_id) for c in calls] == [("VERDICT", "reader", SUPER)]
+    assert [(c.step, c.role, c.model_id) for c in calls] == [("VERDICT", "utility", NANO)]
     assert verdict is not None and verdict.reason is ReasonCode.REDUCED_SCALE_CONTRADICTS
     assert explanation.startswith(prose)  # the fallback wrote the prose, decide() the verdict
 
@@ -217,10 +218,10 @@ async def test_a_429_storm_switches_the_judge_to_its_fallback_role(
 async def test_a_429_storm_on_the_fallback_too_keeps_the_verdict(
     store: Store, tmp_path: Path
 ) -> None:
-    route = _storm(ULTRA, SUPER, content="unused")
+    route = _storm(SUPER, NANO, content="unused")
     verdict, explanation = await _judge_verdict(store, tmp_path, _token_factory(store, Sleeps()))
 
-    assert route.call_count == 8  # 4 on the judge, 4 on the reader: then MODEL_UNAVAILABLE
+    assert route.call_count == 8  # 4 on the judge, 4 on the utility: then MODEL_UNAVAILABLE
     assert verdict is not None
     assert (verdict.kind, verdict.reason) == (
         VerdictKind.INCONCLUSIVE,

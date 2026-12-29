@@ -1,4 +1,4 @@
-"""PLANNING: the Planner (Ultra) proposes an experiment; deterministic code corrects it to the
+"""PLANNING: the Planner proposes an experiment; deterministic code corrects it to the
 budget and invariants, estimates the cost and decides auto-approval (architecture §6, A-18)."""
 
 import asyncio

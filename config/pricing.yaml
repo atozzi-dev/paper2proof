@@ -3,6 +3,7 @@
 # Keys are resolved model IDs (case-insensitive match).
 currency: USD
 models:
+  # Retired on 2026-12-21 (A-55): kept so the costs of older runs still resolve
   nvidia/nemotron-3-super-120b-a12b:      { input: 0.30, output: 0.90 }
   nvidia/Nemotron-3-Ultra-550b-a55b:      { input: 1.00, output: 3.00 }
   nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B:  { input: 0.06, output: 0.24 }

@@ -1,5 +1,6 @@
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest import mock
 
@@ -165,10 +166,9 @@ async def test_admin_routes_are_not_in_the_public_schema() -> None:
 async def test_invite_creation_returns_the_code_once(
     client: httpx.AsyncClient, other_client: httpx.AsyncClient
 ) -> None:
+    expires = (datetime.now(UTC) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     response = await client.post(
-        "/admin/invites",
-        json={"quota_per_day": 2, "expires_at": "2026-12-15T00:00:00Z"},
-        headers=HEAD,
+        "/admin/invites", json={"quota_per_day": 2, "expires_at": expires}, headers=HEAD
     )
     assert response.status_code == 201
     code = response.json()["code"]

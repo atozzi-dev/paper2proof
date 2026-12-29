@@ -11,7 +11,7 @@ from app.domain.models import ErrorCode
 from app.models.client import Message, Role, TokenFactoryClient, ToolDef
 from app.orchestrator.budget import BudgetExceeded, SpendKind
 from app.storage.store import Store
-from tests.models.conftest import BASE, SUPER, ULTRA, Sleeps, completion, config, make_client
+from tests.models.conftest import BASE, NANO, SUPER, Sleeps, completion, config, make_client
 
 RUN = "r_01jb7z00000000000000000000"
 USER = [Message(role="user", content="hello")]
@@ -84,16 +84,25 @@ async def test_four_503s_fall_back_to_the_fallback_role(
     client: TokenFactoryClient, sleeps: Sleeps
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
-        if ULTRA in request.read().decode():
+        if SUPER in request.read().decode():
             return httpx.Response(503, json={"error": "busy"})
-        return completion("from reader", model=SUPER)
+        return completion("from utility", model=NANO)
 
     route = respx.post(f"{BASE}chat/completions").mock(side_effect=respond)
-    result = await client.complete(Role.PLANNER, USER)
-    assert result.model_id == SUPER
-    assert result.content == "from reader"
-    assert route.call_count == 5  # 4 attempts on planner, 1 on the reader fallback
-    assert len(sleeps.calls) == 3  # backoff between the 4 planner attempts
+    result = await client.complete(Role.JUDGE, USER)
+    assert result.model_id == NANO
+    assert result.content == "from utility"
+    assert route.call_count == 5  # 4 attempts on the judge, 1 on the utility fallback
+    assert len(sleeps.calls) == 3  # backoff between the 4 judge attempts
+
+
+@respx.mock
+async def test_the_planner_has_no_fallback_on_the_same_model(client: TokenFactoryClient) -> None:
+    route = respx.post(f"{BASE}chat/completions").mock(return_value=httpx.Response(503, json={}))
+    with pytest.raises(P2PError) as err:
+        await client.complete(Role.PLANNER, USER)
+    assert err.value.code is ErrorCode.MODEL_UNAVAILABLE
+    assert route.call_count == 4  # Super VL only: no second round on the same model
 
 
 @respx.mock
