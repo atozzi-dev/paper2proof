@@ -63,4 +63,22 @@ describe('Privacy notice', () => {
     expect(main).toHaveTextContent('No analytics')
     expect(main).toHaveTextContent('Garante per la protezione dei dati personali')
   })
+
+  it('names Cloudflare, its transfer outside the EU and the proxy log with its retention', () => {
+    window.location.hash = '#/privacy'
+    render(<App />)
+    const main = screen.getByRole('main')
+    expect(main).toHaveTextContent('Cloudflare, Inc.')
+    expect(main).toHaveTextContent('EU-US Data Privacy Framework')
+    expect(main).toHaveTextContent('standard contractual clauses')
+    expect(main).toHaveTextContent('at most 30 days')
+    expect(main).not.toHaveTextContent('Everything stays in the EU')
+    expect(main).not.toHaveTextContent('never written to disk')
+  })
+
+  it('says that runs started with an invite we handed out can be linked to its holder', () => {
+    window.location.hash = '#/privacy'
+    render(<App />)
+    expect(screen.getByRole('main')).toHaveTextContent('we know whom we gave each invite code to')
+  })
 })

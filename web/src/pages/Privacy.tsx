@@ -12,7 +12,7 @@ export function PrivacyPage() {
         Paper2Proof collects as little as it can: no account, no name, no email
         address, and no tracking.
       </p>
-      <p className="muted">Last updated: 2 November 2026</p>
+      <p className="muted">Last updated: 29 December 2026</p>
 
       <section aria-labelledby="privacy-who-h">
         <h2 id="privacy-who-h">Who is responsible</h2>
@@ -26,12 +26,24 @@ export function PrivacyPage() {
         <h2 id="privacy-visit-h">When you visit the site</h2>
         <ul>
           <li>
-            Like every web server, ours receives your IP address with each
-            request. We use it only to send you the page and to limit how many
-            requests one address can make per minute. It is kept only in the
-            server&rsquo;s memory, never written to disk or to the logs, and
-            cleared once it has been idle for a minute: the clean-up runs with
-            the next request the server handles, and a restart clears it all.
+            The site is delivered through Cloudflare, Inc. (USA), which protects
+            it from attacks and passes each request on to our server. Cloudflare
+            receives your IP address and the request (page, browser, time) to do
+            that, as our processor under its data processing addendum. Your
+            browser may also send Cloudflare a short report when a page fails to
+            load (Network Error Logging).
+          </li>
+          <li>
+            Our server limits how many requests can come from one address per
+            minute. It keeps the addresses it uses for that only in memory, and
+            clears each one after a minute of inactivity; a restart clears them
+            all.
+          </li>
+          <li>
+            The reverse proxy in front of our server keeps logs for security and
+            troubleshooting only. An entry may hold the time, the page
+            requested, the browser&rsquo;s user agent and the IP address the
+            request came from. The logs are deleted after at most 30 days.
           </li>
           <li>
             No analytics, no advertising, no third-party scripts, fonts or
@@ -56,6 +68,12 @@ export function PrivacyPage() {
           cookie banner. Browsing the gallery and the public runs sets no
           cookie.
         </p>
+        <p>
+          Cloudflare sets no cookie of its own on this site. Only if it has to
+          check a request that looks automated may it set a strictly necessary
+          security cookie (<code>cf_clearance</code>) to remember that the check
+          was passed.
+        </p>
       </section>
 
       <section aria-labelledby="privacy-runs-h">
@@ -64,9 +82,11 @@ export function PrivacyPage() {
           We store the arXiv ID you entered and what the run produces: the
           extracted claims, the plan, the experiment code, the measurements, the
           verdicts and the Proof Bundle. They are linked to the random session
-          ID, not to you; the invite code itself is stored only as a
-          fingerprint. Runs are private: one appears in the public gallery only
-          if an administrator selects it.
+          ID and to the invite code, which is stored only as a fingerprint.
+          Invite codes are handed out by us, so we know whom we gave each invite
+          code to: a run can therefore be linked to the person who received
+          that code. Runs are private: one appears in the public gallery only if
+          an administrator selects it.
         </p>
         <p>
           The paper&rsquo;s text and the experiment are processed by Nebius
@@ -82,15 +102,23 @@ export function PrivacyPage() {
           <li>
             The site and its database run on a virtual server in Poland. A
             continuous backup of the database and the run files are kept in
-            Nebius AI Cloud in Finland. Everything stays in the EU.
+            Nebius AI Cloud in Finland. Both are in the EU.
           </li>
           <li>
-            The hosting provider and Nebius process the data only on our behalf.
+            Cloudflare may handle your requests on servers outside the EU,
+            including in the USA. Cloudflare is certified under the EU-US Data
+            Privacy Framework, and its data processing addendum includes the
+            EU standard contractual clauses.
           </li>
           <li>
-            IP addresses: in memory only, cleared after a minute of inactivity.
-            The session cookie: 7 days. Runs: while the service runs, or until
-            you ask us to delete them.
+            The hosting provider, Cloudflare and Nebius process the data only on
+            our behalf.
+          </li>
+          <li>
+            IP addresses used for rate limiting: in memory only, cleared after a
+            minute of inactivity. The proxy logs: at most 30 days. The session
+            cookie: 7 days. Runs: while the service runs, or until you ask us to
+            delete them.
           </li>
         </ul>
         <p>
