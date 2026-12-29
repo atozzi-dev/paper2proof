@@ -39,6 +39,14 @@ which worked on the first call.
 
 ## Token Factory (inference API)
 
+### 2026-12-29 — A tool choice forced by name never returns when the schema has a long maxLength
+- **Context:** A-62, the Coder step forcing `write_file` after a repeated failing call, on `nvidia/Nemotron-3.5-Super-VL`.
+- **What happened:** with `tool_choice: {"type": "function", "function": {"name": "write_file"}}`, where the parameter `content` has `"maxLength": 102400`, the request got no answer in 120 s (`APITimeoutError`). This happened with all seven tools and with `write_file` alone. The same request with `tool_choice: "required"` answered in 36 to 44 s. With the choice forced by name and the `maxLength` removed, it answered in **1.9 s**. In production this cost 8 minutes of timeouts and retries, and the run failed with MODEL_UNAVAILABLE.
+- **Expected:** a long string limit costs nothing at decoding time, or the request is refused at once with a clear error such as "maxLength too large for guided decoding".
+- **Impact:** one failed production run, and a probe to find the cause. Workaround: no `maxLength` above 2000 in a tool schema sent to the model; the limit is checked on our side instead.
+- **Suggestion:** document the limits of constrained decoding (which JSON Schema keywords, and what sizes), and fail fast instead of hanging.
+- **Severity:** major
+
 ### 2026-10-17 — Batch API wire format and batch pricing not pinned down for us yet
 - **Context:** A-30, building `app/models/batch.py` for the extraction eval (set C) and the routing ablation. Offline only: no paid call made yet.
 - **What happened:** Our model-routing spec only says "Files API upload, create a batch, poll, download output and error files, map by `custom_id`". To write the client we had to assume the OpenAI Batch format: input lines `{custom_id, method, url, body}` with `url = /v1/chat/completions`, `completion_window = "24h"`, output lines `{id, custom_id, response: {status_code, request_id, body}, error}`, a separate error file, and per-line `usage`. Not yet verified against Token Factory: whether `response` wraps the completion in `status_code`/`body`, whether failed lines go to the error file or inline, which `completion_window` values are accepted, whether `chat_template_kwargs` (reasoning on/off) is honoured in batch bodies, and the batch discount (`batch_discount: 0.5` in `config/pricing.yaml` is indicative).

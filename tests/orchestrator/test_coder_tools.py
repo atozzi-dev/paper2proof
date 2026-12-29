@@ -456,3 +456,24 @@ def test_a_long_file_is_read_in_whole_lines_with_where_to_read_on() -> None:
     assert (short, note) == ("a\nb\n", "")
     with pytest.raises(ToolError, match="1000 lines"):
         read_window(text, offset=1001, limit=None, max_chars=8000)
+
+
+def _max_lengths(schema: object) -> list[int]:
+    if isinstance(schema, dict):
+        found = [v for k, v in schema.items() if k == "maxLength" and isinstance(v, int)]
+        return found + [n for v in schema.values() for n in _max_lengths(v)]
+    if isinstance(schema, list):
+        return [n for v in schema for n in _max_lengths(v)]
+    return []
+
+
+def test_no_tool_schema_sent_to_the_model_has_a_long_string_limit() -> None:
+    """With the choice forced to write_file, Super VL never answered: Token Factory constrains the
+    output to the schema, and a maxLength of 102400 stalled it past 120 s, where the same call
+    without it took 1.9 s (live probe, 2026-12-29, A-62). The limits stay in the pydantic models,
+    checked when a call is parsed."""
+    assert all(n <= 2000 for t in TOOL_DEFS for n in _max_lengths(t.parameters))
+    write = next(t for t in TOOL_DEFS if t.name == "write_file")
+    assert write.parameters["properties"]["path"]["maxLength"] == 300  # short limits are kept
+    with pytest.raises(ToolError):
+        parse_args("write_file", json.dumps({"path": "workspace/a.py", "content": "x" * 200_000}))

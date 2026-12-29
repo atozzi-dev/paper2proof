@@ -167,8 +167,34 @@ _DESCRIPTIONS = {
     "`value` the full run uses, `where` that value is written (a workspace/ or repo/ "
     "file) and `as_paper` (true when it is the value or the choice of the paper).",
 }
+# Token Factory constrains a forced tool call to its schema, and a long maxLength stalls it: with
+# write_file's 102400 Super VL never answered in 120 s, without it in 1.9 s (live probe,
+# 2026-12-29, A-62). Longer limits stay in the models above, checked by parse_args.
+SCHEMA_MAX_LENGTH = 2000
+
+
+def _strip(value: object) -> object:
+    if isinstance(value, dict):
+        return _model_schema(value)
+    if isinstance(value, list):
+        return [_strip(v) for v in value]
+    return value
+
+
+def _model_schema(schema: dict[str, object]) -> dict[str, object]:
+    return {
+        k: _strip(v)
+        for k, v in schema.items()
+        if not (k == "maxLength" and isinstance(v, int) and v > SCHEMA_MAX_LENGTH)
+    }
+
+
 TOOL_DEFS = [
-    ToolDef(name=name, description=_DESCRIPTIONS[name], parameters=model.model_json_schema())
+    ToolDef(
+        name=name,
+        description=_DESCRIPTIONS[name],
+        parameters=_model_schema(model.model_json_schema()),
+    )
     for name, model in ARGS.items()
 ]
 
