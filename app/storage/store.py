@@ -882,7 +882,8 @@ class Store:
     async def consume_gpu_run(self, run_id: str, now: datetime) -> bool:
         """Count one GPU run against the daily GPU quota of the run's invite (A-47); False when
         the run has no invite (created before A-47), the invite expired or has no GPU run left
-        today. The same two conditional UPDATEs as consume_invite: no read-modify-write race."""
+        today. Checked at the first grant only: a run that holds its grant keeps it. The grant is
+        claimed first, then the same two conditional UPDATEs as consume_invite (A-60)."""
         today = now.astimezone(UTC).date()
         async with self._session() as s, s.begin():
             # The grant is claimed first, by a write: SQLite then serializes two tries of one
