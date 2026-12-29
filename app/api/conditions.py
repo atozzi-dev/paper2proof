@@ -147,7 +147,7 @@ async def _conditions(store: Store, artifacts: ArtifactStore, run_id: str) -> Ru
             preemptible=hardware.preemptible if hardware else None,
             gpu=_shown_gpu(analysis.gpu),
         ),
-        code=plan.mode if plan else None,
+        code=await _code(artifacts, run_id, plan.mode) if plan else None,
         deviations=plan.notes if plan else [],
         setup=_setup(await _read(artifacts, refs.get(StepName.SMOKE_TESTING))),
         exit_reason=analysis.exit_reason,
@@ -195,6 +195,17 @@ async def _plan(artifacts: ArtifactStore, key: str | None, *, fell_back: bool) -
     if artifact is None:
         return None
     return artifact.cpu_plan if fell_back and artifact.cpu_plan is not None else artifact.plan
+
+
+async def _code(artifacts: ArtifactStore, run_id: str, mode: PlanMode) -> PlanMode:
+    """Where the code came from (A-59): a plan that meant to adapt the authors' repository but
+    left it out as too large (PROVISIONING's repo_check.json) had its experiment written from
+    the paper."""
+    if mode is PlanMode.REPO_FIRST:
+        check = await _read(artifacts, f"runs/{run_id}/repo_check.json")
+        if check is not None and check.get("skip") is True:
+            return PlanMode.FROM_SCRATCH
+    return mode
 
 
 async def _fallback(artifacts: ArtifactStore, run_id: str) -> GpuFallback | None:
