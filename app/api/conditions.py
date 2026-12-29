@@ -11,10 +11,12 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from app.domain.contracts import ExecManifest
-from app.domain.models import Plan, PlanMode, Scale, StepName
+from app.domain.models import Plan, PlanMode, Scale, SetupRecord, StepName
+from app.orchestrator.setup_check import clean
 from app.storage.artifacts import ArtifactStore
 from app.storage.store import StepRecord, Store
 from app.verdict.explanation import mentions_verdict
+from app.verdict.limitations import WITHHELD
 from app.verdict.results import Analysis, ExitReason
 
 log = logging.getLogger(__name__)
@@ -43,6 +45,9 @@ class RunConditions(BaseModel):
     hardware: HardwareView
     code: PlanMode | None  # None when the plan can't be read
     deviations: list[str]  # deviations from the paper recorded in the plan
+    # what the run used for each condition of the plan's setup; the name and the values
+    # are the paper's and the Coder's words (model text, bounded): shown as plain text
+    setup: list[SetupRecord]
     exit_reason: ExitReason
 
 
@@ -129,8 +134,39 @@ async def _conditions(store: Store, artifacts: ArtifactStore, run_id: str) -> Ru
         ),
         code=plan.mode if plan else None,
         deviations=plan.notes if plan else [],
+        setup=_setup(await _read(artifacts, refs.get(StepName.SMOKE_TESTING))),
         exit_reason=analysis.exit_reason,
     )
+
+
+def _setup(smoke: dict[str, Any] | None) -> list[SetupRecord]:
+    """What `finish` recorded for the plan's setup (smoke_result.json); records that cannot be
+    read are left out, like every other part of the conditions."""
+    raw = smoke.get("setup") if smoke else None
+    try:
+        records = [SetupRecord.model_validate(r) for r in raw] if isinstance(raw, list) else []
+    except ValidationError:
+        log.warning("setup records not readable")
+        return []
+    return [
+        record.model_copy(
+            update={
+                "name": _shown(record.name),
+                "paper": _shown(record.paper),
+                "planned": _shown(record.planned),
+                "used": _shown(record.used),
+                "where": _shown(record.where),
+            }
+        )
+        for record in records
+    ]
+
+
+def _shown(text: str) -> str:
+    """A setup record's text is the paper's or the Coder's: shown clean, on one line, and
+    never when it reads like a verdict (as for the GPU name)."""
+    cleaned = clean(text)
+    return WITHHELD if not cleaned or mentions_verdict(cleaned) else cleaned
 
 
 async def _plan(artifacts: ArtifactStore, key: str | None) -> Plan | None:

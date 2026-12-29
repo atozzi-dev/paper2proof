@@ -88,6 +88,69 @@ describe('VerdictCard', () => {
     expect(list).not.toHaveTextContent(/AI Cloud|GPU reported/)
   })
 
+  it('says how the run stands against the conditions the paper states', () => {
+    const epochs = {
+      id: 's1',
+      name: 'epochs',
+      kind: 'NUMBER' as const,
+      paper: '200',
+      planned: '200',
+      used: '20',
+      where: 'workspace/train.py',
+      matches_paper: false,
+    }
+    const trees = { ...epochs, id: 's2', name: 'trees', used: '200', matches_paper: true }
+    const differing = { ...runConditions, setup: [epochs, trees] }
+    const { unmount } = render(
+      <VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} conditions={differing} />,
+    )
+    expect(screen.getByRole('list', { name: 'Conditions' })).toHaveTextContent(
+      "Paper's setup: 1 of 2 listed conditions differ from the paper: epochs (the paper uses 200, this run used 20)",
+    )
+    unmount()
+    const matching = { ...runConditions, setup: [trees] }
+    render(
+      <VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} conditions={matching} />,
+    )
+    expect(screen.getByRole('list', { name: 'Conditions' })).toHaveTextContent(
+      "Paper's setup: the 1 listed condition matches the paper (1 number found in the code)",
+    )
+  })
+
+  it('never says no deviation was recorded next to a setup difference', () => {
+    const epochs = {
+      id: 's1',
+      name: 'epochs',
+      kind: 'CHOICE' as const,
+      paper: '200 epochs',
+      planned: '200 epochs',
+      used: '20 epochs',
+      where: 'workspace/train.py',
+      matches_paper: false,
+    }
+    const differing = { ...runConditions, deviations: [], setup: [epochs] }
+    render(
+      <VerdictCard
+        claim={claimAbs}
+        verdict={notReproduced}
+        explanationMd=""
+        {...conditions}
+        warnings={[]}
+        conditions={differing}
+      />,
+    )
+    const list = screen.getByRole('list', { name: 'Conditions' })
+    expect(list).not.toHaveTextContent('None recorded')
+    expect(list).toHaveTextContent(`Deviations from the paper: see "Paper's setup"`)
+  })
+
+  it('has no setup line for a run that recorded none', () => {
+    render(
+      <VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} conditions={runConditions} />,
+    )
+    expect(screen.getByRole('list', { name: 'Conditions' })).not.toHaveTextContent("Paper's setup")
+  })
+
   it('lists the recorded conditions: scale factor, seeds used and the hardware', () => {
     render(
       <VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} conditions={runConditions} />,

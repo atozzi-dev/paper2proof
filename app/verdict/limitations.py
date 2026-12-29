@@ -3,14 +3,17 @@
 percent/fraction conversion and deviations from the paper's setup."""
 
 import re
+from collections.abc import Sequence
 
 from app.domain.contracts import ScaleSpec
-from app.domain.models import Measurements
+from app.domain.models import Measurements, SetupKind, SetupRecord
+from app.verdict.explanation import mentions_verdict
 from app.verdict.scale import ScaleNote
 
 DEVIATION_CHARS = 300
 _SPACE = re.compile(r"\s+")
 _MARKUP = re.compile(r"[#*_`>|\[\]<]")
+_PATH = re.compile(r"(?:workspace|repo)/[A-Za-z0-9._/-]{1,190}")  # printed as it is
 
 _EXIT = {
     "completed": None,
@@ -36,12 +39,16 @@ def limitations(
     preset: str | None = None,
     measurements: Measurements | None = None,
     stand_in_flags: list[str] | None = None,
+    setup: Sequence[SetupRecord] = (),
 ) -> str:
     """`gpu` is what the job reported (results.json: "cpu" without a GPU); `platform` and
     `preset` are where EXECUTING submitted it (None for runs recorded before they were kept).
     `measurements` are the claim's decided values, one per used seed (None: not measured)."""
     lines: list[str] = []
-    if scale.full:
+    differ = [record for record in setup if not record.matches_paper]
+    if scale.full and setup:  # EXECUTING made it full because every record matches
+        lines.append(f"Run at full scale: {matched_text(setup)}.")
+    elif scale.full:  # a run from before the setup was listed
         lines.append("Run at full scale (the paper's data and schedule).")
     else:
         parts = []
@@ -50,6 +57,8 @@ def limitations(
         if scale.epochs is not None:
             of = f" of {scale.paper_epochs}" if scale.paper_epochs else ""
             parts.append(f"{scale.epochs}{of} epochs")
+        if differ:
+            parts.append(f"{len(differ)} of {len(setup)} listed conditions differ from the paper")
         detail = f": {', '.join(parts)}" if parts else ""
         lines.append(f"Run at reduced scale{detail}.")
     if unmeasured_reason is not None:  # the Coder's reason is model text: plain, bounded
@@ -74,6 +83,7 @@ def limitations(
             + ", ".join(stand_in_flags)
             + ") and was changed before the experiment ran: check the code in the Proof Bundle."
         )
+    lines += [f"Setup: {setup_line(r)}." for r in differ]
     lines += [f"Deviation: {_plain(d)}" for d in deviations if _plain(d)]
     return "\n".join(f"- {line}" for line in lines)
 
@@ -111,6 +121,53 @@ def _hardware(gpu: str | None, platform: str | None, preset: str | None) -> str:
     if platform or gpu:
         return f"CPU only, no GPU{where}"
     return "not reported"
+
+
+WITHHELD = "(withheld)"
+
+
+def shown(text: str) -> str:
+    """Model text inside a code-written line: one plain bounded line, and never a verdict word
+    (a hostile paper can name a condition "Verdict: REPRODUCED at full scale")."""
+    plain = _plain(text)
+    return WITHHELD if not plain or mentions_verdict(plain) else plain
+
+
+def _shown_path(where: str) -> str:
+    """A plain workspace or repository path is printed as code, so its underscores stay as
+    they are; anything else is cleaned like other model text."""
+    if mentions_verdict(where):
+        return WITHHELD
+    return f"`{where}`" if _PATH.fullmatch(where) else _plain(where) or WITHHELD
+
+
+def matched_text(setup: Sequence[SetupRecord]) -> str:
+    """How a run whose every listed condition matches stands against the paper's setup, without
+    claiming more than was checked: numbers were found in the code, choices are the Coder's
+    declaration."""
+    numbers = sum(record.kind is SetupKind.NUMBER for record in setup)
+    choices = len(setup) - numbers
+    parts = []
+    if numbers:
+        parts.append(f"{numbers} number{'s' if numbers != 1 else ''} found in the code")
+    if choices:
+        parts.append(f"{choices} choice{'s' if choices != 1 else ''} as declared by the Coder")
+    head = (
+        "the 1 listed condition matches the paper"
+        if len(setup) == 1
+        else f"all {len(setup)} listed conditions match the paper"
+    )
+    return f"{head} ({', '.join(parts)})"
+
+
+def setup_line(record: SetupRecord) -> str:
+    """One difference between the run and the paper's setup, in the words used everywhere it
+    is shown (the Limitations, the SETUP_DEVIATION warning). The quoted parts are the paper's
+    and the Coder's text."""
+    return (
+        f'"{shown(record.name)}": the paper uses "{shown(record.paper)}", this run used '
+        f'"{shown(record.used)}" ({_shown_path(record.where)})'
+    )
 
 
 def _plain(text: str) -> str:

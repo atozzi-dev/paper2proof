@@ -31,6 +31,8 @@ export const REASON_TEXT: Record<ReasonCode, string> = {
   REDUCED_SCALE_CONTRADICTS: 'The claimed trend was not observed at reduced scale.',
   IMPLAUSIBLE_GAP:
     "The measured value is several times off the paper's: more likely a broken experiment or a unit mismatch than a wrong claim.",
+  BASELINE_MISMATCH:
+    "Our baseline did not reach the paper's own baseline, so the run is not at the paper's level and its result cannot count against the claim.",
 }
 
 /** Plain-words titles of the warning codes (docs/specs/api-and-events.md, `warning` event). */
@@ -44,6 +46,7 @@ const WARNING_TITLE: Readonly<Record<string, string>> = {
   REPO_SNAPSHOT_UNAVAILABLE: 'Repository files unavailable',
   REPO_TOO_LARGE: 'Repository too large to fetch',
   STAND_IN_FLAGGED: 'Stand-in refused',
+  SETUP_DEVIATION: "Not the paper's setup",
   VISION_PAGE_SKIPPED: 'A page could not be read',
   JOB_PREEMPTED: 'GPU job preempted',
   NO_GPU_CAPACITY: 'No capacity for the experiment',
@@ -123,6 +126,18 @@ function hardwareText(
   return exec.length ? `Nebius job ${exec.map((j) => j.name).join(', ')}` : 'Not reported for this run'
 }
 
+/** As app/verdict/limitations.py::matched_text: numbers were found in the code, choices are declared. */
+function matchedText(setup: { kind: string }[]): string {
+  const numbers = setup.filter((s) => s.kind === 'NUMBER').length
+  const choices = setup.length - numbers
+  const parts = []
+  if (numbers) parts.push(`${numbers} number${numbers === 1 ? '' : 's'} found in the code`)
+  if (choices) parts.push(`${choices} choice${choices === 1 ? '' : 's'} as declared by the Coder`)
+  const head =
+    setup.length === 1 ? 'the 1 listed condition matches the paper' : `all ${setup.length} listed conditions match the paper`
+  return `${head} (${parts.join(', ')})`
+}
+
 /** The conditions a verdict was reached under: scale, seeds, hardware, code, deviations. */
 export function verdictConditions(
   verdict: Verdict,
@@ -148,6 +163,17 @@ export function verdictConditions(
       value: mode === 'REPO_FIRST' ? "Adapted from the authors' repository" : 'Written from the paper (no official code used)',
     })
   }
+  const setup = c?.setup ?? []
+  if (setup.length) {
+    const differ = setup.filter((s) => !s.matches_paper)
+    out.push({
+      label: "Paper's setup",
+      value: differ.length
+        ? `${differ.length} of ${setup.length} listed conditions differ from the paper: ` +
+          differ.map((s) => `${s.name} (the paper uses ${s.paper}, this run used ${s.used})`).join(' · ')
+        : matchedText(setup),
+    })
+  }
   const known = c !== null || p !== undefined
   const deviations = [
     ...(c?.deviations ?? p?.notes ?? []),
@@ -157,7 +183,13 @@ export function verdictConditions(
   out.push({
     label: 'Deviations from the paper',
     // Without the plan we can't know: never claim there were none.
-    value: unique.length ? unique.join(' · ') : known ? 'None recorded' : 'not available yet',
+    value: unique.length
+      ? unique.join(' · ')
+      : setup.some((s) => !s.matches_paper)
+        ? `see "Paper's setup"` // never "None recorded" next to a setup difference
+        : known
+          ? 'None recorded'
+          : 'not available yet',
   })
   return out
 }

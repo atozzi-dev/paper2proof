@@ -459,6 +459,8 @@ export interface components {
             scale: components["schemas"]["Scale"];
             /** Seeds */
             seeds: number[];
+            /** Setup */
+            setup?: components["schemas"]["SetupItem"][];
         };
         /**
          * PlanMode
@@ -477,7 +479,7 @@ export interface components {
          * ReasonCode
          * @enum {string}
          */
-        ReasonCode: "BUDGET" | "CAPACITY" | "MISSING_DATA" | "RUNTIME_ERROR" | "UNDERSPECIFIED_CLAIM" | "INSUFFICIENT_SEEDS" | "HIGH_VARIANCE" | "REDUCED_SCALE_ABSOLUTE" | "REDUCED_SCALE_CONTRADICTS" | "IMPLAUSIBLE_GAP" | "NOT_MEASURED";
+        ReasonCode: "BUDGET" | "CAPACITY" | "MISSING_DATA" | "RUNTIME_ERROR" | "UNDERSPECIFIED_CLAIM" | "INSUFFICIENT_SEEDS" | "HIGH_VARIANCE" | "REDUCED_SCALE_ABSOLUTE" | "REDUCED_SCALE_CONTRADICTS" | "IMPLAUSIBLE_GAP" | "BASELINE_MISMATCH" | "NOT_MEASURED";
         /** RunCard */
         RunCard: {
             /** Arxiv Id */
@@ -515,6 +517,8 @@ export interface components {
             seeds_used_by_claim: {
                 [key: string]: number[];
             };
+            /** Setup */
+            setup: components["schemas"]["SetupRecord"][];
         };
         /**
          * RunStatus
@@ -586,6 +590,55 @@ export interface components {
         SessionRequest: {
             /** Invite Code */
             invite_code: string;
+        };
+        /**
+         * SetupItem
+         * @description One condition of the experiment that the paper states (the Planner lists them; code
+         *     compares). Every text field is model text read from the paper: untrusted, bounded.
+         */
+        SetupItem: {
+            /** Id */
+            id: string;
+            kind: components["schemas"]["SetupKind"];
+            /** Name */
+            name: string;
+            /** Paper */
+            paper: string;
+            /** Planned */
+            planned?: string | null;
+            /**
+             * Source Ref
+             * @default
+             */
+            source_ref: string;
+        };
+        /**
+         * SetupKind
+         * @enum {string}
+         */
+        SetupKind: "NUMBER" | "CHOICE";
+        /**
+         * SetupRecord
+         * @description What the run used for one SetupItem, as SMOKE_TESTING recorded it at finish
+         *     (smoke_result.json `setup`). Code writes `matches_paper`: for a number by comparing it
+         *     with the paper's, for a choice from the Coder's own declaration.
+         */
+        SetupRecord: {
+            /** Id */
+            id: string;
+            kind: components["schemas"]["SetupKind"];
+            /** Matches Paper */
+            matches_paper: boolean;
+            /** Name */
+            name: string;
+            /** Paper */
+            paper: string;
+            /** Planned */
+            planned: string;
+            /** Used */
+            used: string;
+            /** Where */
+            where: string;
         };
         /** Stats */
         Stats: {
