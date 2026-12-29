@@ -33,6 +33,8 @@ export const REASON_TEXT: Record<ReasonCode, string> = {
     "The measured value is several times off the paper's: more likely a broken experiment or a unit mismatch than a wrong claim.",
   BASELINE_MISMATCH:
     "Our baseline did not reach the paper's own baseline, so the run is not at the paper's level and its result cannot count against the claim.",
+  TIE_EXCEEDED:
+    'The method was clearly better than the baseline, while the paper claims a tie. Nothing to hold against the paper.',
 }
 
 /** Plain-words titles of the warning codes (docs/specs/api-and-events.md, `warning` event). */

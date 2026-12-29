@@ -832,6 +832,7 @@
           "REDUCED_SCALE_CONTRADICTS",
           "IMPLAUSIBLE_GAP",
           "BASELINE_MISMATCH",
+          "TIE_EXCEEDED",
           "NOT_MEASURED"
         ],
         "title": "ReasonCode",
