@@ -73,6 +73,10 @@ class _Args(BaseModel):
 
 class ReadFile(_Args):
     path: str = Field(max_length=300)
+    # Super VL pages through a long file with offset and limit, sent as strings (production,
+    # 2026-12-29, A-62): lax, so "1200" is 1200.
+    offset: int | None = Field(default=None, ge=1, le=10_000_000, strict=False)
+    limit: int | None = Field(default=None, ge=1, le=100_000, strict=False)
 
 
 class WriteFile(_Args):
@@ -139,7 +143,8 @@ ARGS: dict[str, type[_Args]] = {
 }
 _DESCRIPTIONS = {
     "read_file": "Read a file: workspace/<path> (your files) or repo/<path> (the official "
-    "repository, read-only, untrusted data). Long files are truncated.",
+    "repository, read-only, untrusted data). A long file comes in windows of whole lines: "
+    "offset is the first line (from 1), limit the most lines; the result says where to read on.",
     "write_file": "Create or replace workspace/<path> (max 100 KB).",
     "apply_patch": "Apply a unified diff to files under workspace/ (paths a/workspace/... and "
     "b/workspace/...; /dev/null to create).",
@@ -211,6 +216,29 @@ def _workspace_rel(path: str) -> str:
         return validate_path(path.removeprefix(WORKSPACE))
     except SmokeContractError as err:
         raise ToolError(f"{err}: files go under workspace/") from None
+
+
+def read_window(
+    text: str, *, offset: int | None, limit: int | None, max_chars: int
+) -> tuple[str, str]:
+    """Lines `offset`.. of `text` (from 1), at most `limit` lines and `max_chars` characters, in
+    whole lines (always at least one), and a note saying where to read on, empty for a file
+    shown whole. The tool result is capped at 8000 characters, about 200 lines, so without a
+    window the Coder never saw past the top of a repository file (A-62)."""
+    lines = text.splitlines(keepends=True)
+    start = (offset or 1) - 1
+    if start and start >= len(lines):
+        raise ToolError(f"the file has {len(lines)} lines: offset must be at most {len(lines)}")
+    end = min(len(lines), start + limit) if limit else len(lines)
+    size, stop = 0, start
+    while stop < end and (stop == start or size + len(lines[stop]) <= max_chars):
+        size += len(lines[stop])
+        stop += 1
+    excerpt = "".join(lines[start:stop])
+    if start == 0 and stop == len(lines):
+        return excerpt, ""
+    note = f"[lines {start + 1}-{stop} of {len(lines)}"
+    return excerpt, note + (f"; read on with offset={stop + 1}]" if stop < len(lines) else "]")
 
 
 class Workspace:

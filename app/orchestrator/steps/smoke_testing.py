@@ -70,6 +70,7 @@ from app.orchestrator.coder_tools import (
     failing_lines,
     loss_broadcast,
     parse_args,
+    read_window,
 )
 from app.orchestrator.context import RunContext
 from app.orchestrator.fallback import package_requests
@@ -532,8 +533,9 @@ class SmokeTestingStep:
                 signature = (call.name, call.arguments)
                 try:
                     if signature == failed:
-                        if call.name == "apply_patch":
-                            choice = REWRITE
+                        # After any repeat, not only a patch's: InterpretML sent the same
+                        # refused read 20 times (production, 2026-12-29, A-62).
+                        choice = REWRITE
                         raise ToolError(
                             "this is the exact call that just failed, and it fails the same way "
                             "again: do not send it again. Copy the lines exactly from the file "
@@ -547,10 +549,16 @@ class SmokeTestingStep:
                                 "the experiment under workspace/ and call run_smoke now"
                             )
                         reads += 1
-                        text = ws.read(args.path)
+                        text, note = read_window(
+                            ws.read(args.path),
+                            offset=args.offset,
+                            limit=args.limit,
+                            max_chars=TOOL_RESULT_CHARS,
+                        )
                         # The workspace is model-written, often from paper text: data, too.
                         source = "repository" if args.path.startswith("repo/") else "workspace"
                         result = wrap_untrusted(text, source=source, max_chars=TOOL_RESULT_CHARS)
+                        result += f"\n{note}" if note else ""
                     elif isinstance(args, WriteFile | ApplyPatch):
                         before = dict(ws.files)
                         if isinstance(args, WriteFile):

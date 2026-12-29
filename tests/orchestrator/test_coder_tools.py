@@ -14,6 +14,7 @@ from app.orchestrator.coder_tools import (
     describe_change,
     failing_lines,
     parse_args,
+    read_window,
 )
 
 
@@ -428,3 +429,30 @@ def test_runner_owned_flags_are_rejected(args: list[str]) -> None:
 def test_other_flags_pass() -> None:
     allowed = ["--epochs", "2", "--lr=0.1", "--outdir-name", "x", "-v", "-3", "-0.5"]
     assert check_user_args(allowed) == allowed
+
+
+def test_read_file_takes_a_line_window_sent_as_strings() -> None:
+    """Super VL pages through a long repository file with offset and limit, as strings
+    (InterpretML on production, 2026-12-29); both were refused and it looped until the turns ran
+    out (A-62)."""
+    args = parse_args("read_file", '{"path": "repo/a.py", "offset": "1200", "limit": "400"}')
+    assert (args.offset, args.limit) == (1200, 400)
+    with pytest.raises(ToolError):
+        parse_args("read_file", '{"path": "repo/a.py", "offset": 0}')
+
+
+def test_a_long_file_is_read_in_whole_lines_with_where_to_read_on() -> None:
+    text = "".join(f"line {i:04d} " + "x" * 30 + "\n" for i in range(1, 1001))
+    first, note = read_window(text, offset=None, limit=None, max_chars=8000)
+    assert first.startswith("line 0001") and len(first) <= 8000 and first.endswith("\n")
+    shown = first.count("\n")
+    assert note == f"[lines 1-{shown} of 1000; read on with offset={shown + 1}]"
+    middle, note = read_window(text, offset=500, limit=10, max_chars=8000)
+    assert middle.splitlines()[0].startswith("line 0500") and len(middle.splitlines()) == 10
+    assert note == "[lines 500-509 of 1000; read on with offset=510]"
+    last, note = read_window(text, offset=995, limit=None, max_chars=8000)
+    assert len(last.splitlines()) == 6 and note == "[lines 995-1000 of 1000]"
+    short, note = read_window("a\nb\n", offset=None, limit=None, max_chars=8000)
+    assert (short, note) == ("a\nb\n", "")
+    with pytest.raises(ToolError, match="1000 lines"):
+        read_window(text, offset=1001, limit=None, max_chars=8000)
