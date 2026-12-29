@@ -64,6 +64,10 @@ MANIFEST_KEYS = {
 }  # fmt: skip
 TIME_KEYS = {"min_seeds", "target_seconds"}  # optional, both or neither (A-46)
 DEADLINE_KEY = "seed_seconds"  # optional, only with TIME_KEYS (A-65)
+# A-65: the script's deadline is this long before the seed's limit (time to evaluate and write
+# metrics.json); a seed that ran until CUT_TOLERANCE_S before its deadline was cut by the clock.
+DEADLINE_MARGIN_S = 60.0
+CUT_TOLERANCE_S = 5.0
 # The next seed may run a little longer than the longest so far; the margin covers starting
 # the process, reading its metrics and writing results.json.
 SEED_TIME_FACTOR = 1.25
@@ -623,6 +627,9 @@ def run(
     only_seeds: list[int] | None = None,
     kill_grace_s: float = 30.0,
     log_cap_chars: int = LOG_CAP_CHARS,
+    seed_override_s: float | None = None,
+    deadline_margin_s: float = DEADLINE_MARGIN_S,
+    cut_tolerance_s: float = CUT_TOLERANCE_S,
 ) -> int:
     """`only_seeds` (a replay, `--seeds`): exactly those seeds, a prefix of the manifest's,
     without the time rule."""
@@ -644,6 +651,7 @@ def run(
     # Seeds never started: a replay's tail now, the time rule's tail once it stops the loop.
     not_started: list[int] = manifest["seeds"][len(to_run) :]
     seeds_done: list[int] = []
+    cut: list[int] = []  # seeds the clock stopped at their own deadline (A-65)
     values: dict[str, list[dict[str, Any]]] = {c["claim_ref"]: [] for c in claims}
     baselines: dict[str, list[dict[str, Any]]] = {c["claim_ref"]: [] for c in claims}
     gpu = "unknown"
@@ -689,6 +697,8 @@ def run(
         # the key, and a manifest without min_seeds may come from one
         if "min_seeds" in manifest or not_started:
             report["seeds_not_started"] = list(not_started)
+        if DEADLINE_KEY in manifest:  # only when asked: an older control plane refuses the key
+            report["seeds_cut"] = sorted(cut)
         tmp = results / "results.json.tmp"
         tmp.write_text(json.dumps(report, indent=1), encoding="utf-8")
         tmp.replace(results / "results.json")
@@ -739,6 +749,11 @@ def run(
         target = float(
             target_override_s if target_override_s is not None else manifest["target_seconds"]
         )
+    seed_limit: float | None = None
+    if DEADLINE_KEY in manifest:  # replays too: the judged job ran under the same limit
+        seed_limit = float(
+            seed_override_s if seed_override_s is not None else manifest[DEADLINE_KEY]
+        )
     longest = 0.0  # the longest seed so far, in seconds: the time rule's only input
     status = EXIT_OK
     # Logs go to local disk while running (the mount is slow) and are copied at the end.
@@ -768,12 +783,26 @@ def run(
                     sys.executable, str(script), "--seed", str(seed), "--out", str(seed_dir),
                     *manifest["args"],
                 ]  # fmt: skip
+                limit, seed_env, deadline_at, tolerance = remaining, env, 0, 0.0
+                if seed_limit is not None and seed_limit < remaining:
+                    limit = seed_limit
+                if seed_limit is not None:  # the script stops by this Unix time (A-65)
+                    offset = max(limit - deadline_margin_s, limit / 2)
+                    deadline_at = int(time.time() + offset)  # never later than the offset
+                    tolerance = min(cut_tolerance_s, offset / 10)
+                    seed_env = {**env, "P2P_SEED_DEADLINE": str(deadline_at)}
                 seed_started = time.monotonic()
                 code, timed_out = run_seed(
-                    argv, env=env, cwd=run_dir, budget_s=remaining, kill_grace_s=kill_grace_s,
+                    argv, env=seed_env, cwd=run_dir, budget_s=limit, kill_grace_s=kill_grace_s,
                     stdout=out, stderr=err, live=live,
                 )  # fmt: skip
-                longest = max(longest, time.monotonic() - seed_started)
+                took = time.monotonic() - seed_started
+                longest = max(longest, took)
+                # only the clock decides (A-65): killed at its own limit, or ran into its deadline
+                if seed_limit is not None and (timed_out or time.time() >= deadline_at - tolerance):
+                    cut.append(seed)
+                # a seed killed at its own limit leaves the rest of the budget to the next one
+                own_limit = timed_out and limit < remaining
                 metrics = _read_metrics(seed_dir / "metrics.json") if code == 0 else None
                 measured = False
                 for claim in claims:
@@ -794,7 +823,7 @@ def run(
                 write_results(EXIT_BUDGET)  # not done yet: a stopped job never shows an ending
                 if on_seed is not None:
                     on_seed(len(seeds_done))
-                if timed_out:
+                if timed_out and not own_limit:
                     break
         except Terminated:
             status = EXIT_BUDGET

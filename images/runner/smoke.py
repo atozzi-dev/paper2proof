@@ -46,6 +46,7 @@ SCHEMA = "p2p.smoke/v1"
 SCRIPT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}\.py$")
 MAX_ARGS = 32
 MAX_TIMEOUT_S = 240
+SMOKE_DEADLINE_MARGIN_S = 30
 TAIL_BYTES = 48 * 1024  # per stream, as encoded in result.json (< 256 KiB in total)
 METRICS = "out/metrics.json"
 NONCE = re.compile(r"^[0-9a-f]{32}$")
@@ -235,6 +236,8 @@ def run(
     }
     argv = [sys.executable, *manifest["argv"][1:]]
     timeout = timeout_override_s if timeout_override_s is not None else manifest["timeout_s"]
+    # the exec job's deadline (A-65), 30 s before the timeout: the smoke run exercises it too
+    env["P2P_SEED_DEADLINE"] = str(int(time.time() + max(timeout - SMOKE_DEADLINE_MARGIN_S, 1)))
     stdout, stderr = Tail(TAIL_BYTES), Tail(TAIL_BYTES)
     terminated = False
     with LiveLog(work / "live.log", 10.0, None) as live:

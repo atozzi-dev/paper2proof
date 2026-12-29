@@ -40,6 +40,13 @@ if a.mode == "fail" and a.seed == 1:
     raise SystemExit("boom on seed 1")
 if a.mode == "slow":
     time.sleep(30)
+if a.mode == "hang1" and a.seed == 1:
+    time.sleep(30)
+if a.mode == "deadline":  # trains until the runner's deadline, then evaluates
+    deadline = os.environ.get("P2P_SEED_DEADLINE")
+    print(f"deadline {deadline}", flush=True)
+    while deadline is not None and time.time() < int(deadline):
+        time.sleep(0.05)
 if a.mode == "chatty":
     for i in range(8):
         print(f"step {i}", flush=True); time.sleep(0.1)
@@ -796,6 +803,53 @@ def _ran(data: dict[str, Any]) -> list[list[int]]:
 
 def test_the_stdlib_validator_accepts_a_time_target() -> None:
     entrypoint.validate({**_fixture("manifest_valid.json"), **TARGET})
+
+
+DEADLINE = {**TARGET, "seeds": [0, 1, 2], "seed_seconds": 60}
+FAST = {"deadline_margin_s": 1.0, "cut_tolerance_s": 0.5, "kill_grace_s": 0.5}
+
+
+def test_each_seed_gets_its_deadline_and_is_cut_when_it_uses_it(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, mode="deadline", **DEADLINE)
+    assert _run(manifest, tmp_path, seed_override_s=3.0, **FAST) == 0
+    data = _results(results)
+    assert data["seeds_cut"] == [0, 1, 2]
+    assert [s["ok"] for s in data["claims"][0]["per_seed"]] == [True, True, True]
+    out = (results / "stdout.log").read_text()
+    assert out.count("deadline 1") == 3  # a Unix time in whole seconds, every seed
+
+
+def test_a_seed_killed_at_its_limit_is_cut_and_the_next_seed_runs(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, mode="hang1", **DEADLINE)
+    started = time.monotonic()
+    code = _run(manifest, tmp_path, seed_override_s=2.0, **FAST)
+    assert time.monotonic() - started < 15
+    data = _results(results)
+    assert [s["ok"] for s in data["claims"][0]["per_seed"]] == [True, False, True]
+    assert data["seeds_cut"] == [1]
+    assert code == 20 and data["exit_reason"] == "budget_timeout"
+
+
+def test_a_fast_seed_is_not_cut(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, **DEADLINE)
+    assert _run(manifest, tmp_path) == 0
+    assert _results(results)["seeds_cut"] == []
+
+
+def test_without_a_seed_deadline_there_is_no_deadline_and_no_seeds_cut(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, mode="deadline", **{**TARGET, "seeds": [0, 1, 2]})
+    assert _run(manifest, tmp_path) == 0
+    data = _results(results)
+    assert "seeds_cut" not in data
+    assert (results / "stdout.log").read_text().count("deadline None") == 3
+
+
+def test_a_replay_keeps_the_seed_limit(tmp_path: Path) -> None:
+    manifest, results = _setup(tmp_path, mode="slow", **DEADLINE)
+    started = time.monotonic()
+    _run(manifest, tmp_path, only_seeds=[0], seed_override_s=1.5, **FAST)
+    assert time.monotonic() - started < 15
+    assert _results(results)["seeds_cut"] == [0]
 
 
 def test_the_stdlib_validator_accepts_a_seed_deadline() -> None:
