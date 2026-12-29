@@ -60,6 +60,15 @@ describe('VerdictCard', () => {
     render(<VerdictCard claim={claimRel} verdict={reproduced} explanationMd="" {...conditions} />)
     expect(screen.getByRole('article')).toHaveTextContent('+0.017 vs ResNet-18')
     expect(screen.getByRole('article')).toHaveTextContent('≥ 0.0085')
+    // the baseline is a note under the number, not part of the big figure
+    expect(screen.getByText('+0.017')).toHaveClass('mark')
+  })
+
+  it('says "better than" for a claim with no stated gain, never a gain of 0', () => {
+    const vague: Claim = { ...claimRel, claimed_delta: null }
+    render(<VerdictCard claim={vague} verdict={{ ...reproduced, tolerance: { rho: 0.5, delta: 0 } }} explanationMd="" {...conditions} />)
+    expect(screen.getByRole('article')).toHaveTextContent('better than ResNet-18')
+    expect(screen.getByRole('article')).not.toHaveTextContent('0 vs ResNet-18')
   })
 
   it('shows reduced-scale reproduction with its scale', () => {
@@ -206,10 +215,10 @@ describe('VerdictCard', () => {
     )
   })
 
-  it('draws the confidence interval against the tolerance band', () => {
+  it('draws the confidence interval against the threshold the rule uses', () => {
     render(<VerdictCard claim={claimAbs} verdict={notReproduced} explanationMd="" {...conditions} />)
     const chart = screen.getByRole('img', { name: /95% CI/ })
-    expect(chart.getAttribute('aria-label')).toMatch(/0\.907.*0\.917.*0\.9222.*0\.9598/)
+    expect(chart.getAttribute('aria-label')).toMatch(/0\.907.*0\.917.*0\.9222/)
   })
 })
 
@@ -412,7 +421,7 @@ describe('GalleryList', () => {
   it('points a "not reproduced" card at the conditions it was reached under', () => {
     render(<GalleryList cards={[{ ...card, verdict_summary: '1 NOT_REPRODUCED' }]} />)
     const item = screen.getByRole('listitem')
-    expect(item).toHaveTextContent('1 Not reproduced under our conditions')
+    expect(item).toHaveTextContent('1 not reproduced under our conditions')
     expect(item).not.toHaveTextContent('NOT_REPRODUCED')
     expect(within(item).getByRole('link', { name: 'Conditions: scale, seeds and hardware' })).toHaveAttribute(
       'href',
@@ -423,6 +432,41 @@ describe('GalleryList', () => {
   it('adds no conditions link to a card that has no such verdict', () => {
     render(<GalleryList cards={[{ ...card, verdict_summary: '1 REPRODUCED' }]} />)
     expect(screen.queryByRole('link', { name: /Conditions/ })).toBeNull()
+  })
+
+  it('shows one pill per verdict, the most cautionary first, and the conditions link', () => {
+    render(<GalleryList cards={[{ ...card, verdict_summary: '2 REPRODUCED · 1 NOT_REPRODUCED · +1 more' }]} />)
+    const item = screen.getByRole('listitem')
+    expect(item).toHaveTextContent(/1 not reproduced under our conditions.*2 reproduced.*\+1 more/)
+    expect(within(item).getByRole('link', { name: /Conditions/ })).toBeInTheDocument()
+  })
+
+  it('keeps the conditions link when the server folded verdicts into "+n more"', () => {
+    // app/verdict/summary.py folds the tail: a NOT_REPRODUCED may be hidden in it
+    render(<GalleryList cards={[{ ...card, verdict_summary: '1 REPRODUCED · 1 REPRODUCED_AT_REDUCED_SCALE · +2 more' }]} />)
+    const item = screen.getByRole('listitem')
+    expect(within(item).getByRole('link', { name: /Conditions/ })).toBeInTheDocument()
+    expect(within(item).getByText('+2 more')).toHaveClass('pill-more')
+  })
+
+  it("heads a card with the paper's title, the arXiv ID under it", () => {
+    const title = 'Do Kernel Machines Need Feature Scaling? <b>Evidence</b>'
+    render(<GalleryList cards={[{ ...card, verdict_summary: '1 REPRODUCED', title }]} />)
+    const item = screen.getByRole('listitem')
+    expect(within(item).getByRole('heading', { level: 3 })).toHaveTextContent(title) // as text, not markup
+    expect(item.querySelector('b')).toBeNull()
+    expect(item).toHaveTextContent('arXiv 2106.09685')
+  })
+
+  it('links to the report and to its replay, named after the paper', () => {
+    render(<GalleryList cards={[{ ...card, verdict_summary: null }]} />)
+    const item = screen.getByRole('listitem')
+    expect(item).toHaveTextContent('No verdict recorded')
+    expect(within(item).getByRole('link', { name: 'Read the report on arXiv 2106.09685' })).toHaveAttribute('href', `#/runs/${card.id}`)
+    expect(within(item).getByRole('link', { name: 'Replay the run on arXiv 2106.09685' })).toHaveAttribute(
+      'href',
+      `#/runs/${card.id}?replay=1`,
+    )
   })
 })
 
