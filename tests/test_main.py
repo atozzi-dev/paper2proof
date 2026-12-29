@@ -820,3 +820,73 @@ def test_auto_refuses_the_cpu_runner_as_its_gpu_runner(
     cpu = "cr.example/p2p-runner-cpu@sha256:" + "c" * 64
     with pytest.raises(main.ConfigError, match=r"P2P_RUNNER_IMAGE .*P2P_RUNNER_CPU_IMAGE"):
         main.prod_adapters(_auto(tmp_path, monkeypatch, p2p_runner_image=cpu))
+
+
+MODELS_URL = "https://api.tokenfactory.nebius.com/v1/models"
+WITHOUT_SUPER_VL = {"data": [m for m in MODELS["data"] if "super-vl" not in m["id"].lower()]}
+
+
+async def _ready(app: object) -> httpx.Response:
+    transport = httpx.ASGITransport(app=app)  # type: ignore[arg-type]
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return await client.get("/readyz")
+
+
+@respx.mock
+async def test_a_model_retired_while_running_turns_readyz_false(tmp_path: Path) -> None:
+    """Token Factory retired the Planner's model on 2026-12-21 while the service kept running,
+    and /readyz stayed green (A-58): the periodic re-check turns it false, and back."""
+    route = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr("k" * 20)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        assert (await _ready(app)).status_code == 200
+        route.mock(return_value=httpx.Response(200, json=WITHOUT_SUPER_VL))
+        await runtime.recheck_models()
+        ready = await _ready(app)
+        assert ready.status_code == 503 and ready.json()["checks"]["models"] is False
+        route.mock(return_value=httpx.Response(200, json=MODELS))
+        await runtime.recheck_models()
+        assert runtime.state.models_ready
+
+
+@respx.mock
+async def test_a_model_list_that_cannot_be_read_keeps_readiness(tmp_path: Path) -> None:
+    """A transient error reading the list says nothing about the models: readiness stays."""
+    route = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr("k" * 20)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        route.mock(return_value=httpx.Response(502))
+        await runtime.recheck_models()
+        assert runtime.state.models_ready
+
+
+@respx.mock
+async def test_a_role_resolving_to_another_model_is_not_ready(tmp_path: Path) -> None:
+    """The client keeps calling the IDs resolved at startup: a list where a role now resolves
+    to another ID means those calls will fail, so readiness goes false until a restart."""
+    route = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr("k" * 20)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        renamed = {
+            "data": [
+                {**m, "id": m["id"] + "-v2"} if "super-vl" in m["id"].lower() else m
+                for m in MODELS["data"]
+            ]
+        }
+        route.mock(return_value=httpx.Response(200, json=renamed))
+        await runtime.recheck_models()
+        assert not runtime.state.models_ready
+
+
+@respx.mock
+async def test_the_model_watch_runs_while_serving(tmp_path: Path) -> None:
+    respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=MODELS))
+    runtime = main.build_runtime(_settings(tmp_path, nebius_api_key=SecretStr("k" * 20)))
+    app = main.create(runtime)
+    async with app.router.lifespan_context(app):
+        names = {t.get_name() for t in asyncio.all_tasks()}
+        assert "models-watch" in names
+    assert "models-watch" not in {t.get_name() for t in asyncio.all_tasks() if not t.done()}

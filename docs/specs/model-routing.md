@@ -22,6 +22,7 @@ Token Factory retired Nemotron 3 Super, Ultra and Nano on 2026-12-21 and recomme
 1. `GET {base_url}models` → list of IDs (plus context length if exposed).
 2. For each role, pick the **single** ID containing `match` (case-insensitive). Zero or more than one match → startup fails with a clear message listing the candidates. `exact_id` in YAML overrides `match`.
 3. Store the resolved `{role: model_id, context_window}` and expose it in `/readyz` and in the bundle.
+4. Every hour, while the service runs, resolve again (A-58). If a role no longer resolves, or resolves to a different ID from the one stored, `/readyz` reports `models: false` and an ERROR log names the roles, until a restart routes them again. If the list cannot be read, readiness is left unchanged.
 
 ## Client (`app/models/client.py`)
 
