@@ -623,3 +623,28 @@ def test_only_a_few_arguments_are_named() -> None:
     call = ", ".join(f"{n}=0" for n in names)
     (hint,) = _called(f"import m\nm.fit({call})\n".encode(), "fit", f"f({', '.join(names[:40])})")
     assert len(hint) < 500
+
+
+# --- the same error again (A-78) ------------------------------------------------------------------
+
+
+def test_an_error_is_the_same_whatever_its_sizes() -> None:
+    from app.orchestrator.coder_tools import error_signature
+
+    def stderr(size: int, line: str = "a = m @ W2.T", number: int = 253) -> str:
+        return (
+            f'  File "/work/workspace/train.py", line {number}, in backward\n    {line}\n'
+            f"        ~~^~~\nValueError: size 1 is different from {size}\n\n 0%| | 0/200\n"
+        )
+
+    assert error_signature(stderr(100)) == error_signature(stderr(450, number=260)) is not None
+    assert error_signature(stderr(100)) != error_signature(stderr(100, line="a = m @ W2"))
+
+
+def test_what_has_no_error_line_has_no_signature() -> None:
+    from app.orchestrator.coder_tools import error_signature
+
+    for stderr in ("", "Killed\n", "warning: slow\n" * 500, "ValueError: no frame\n"):
+        assert error_signature(stderr) is None
+    long = '  File "/work/workspace/train.py", line 1, in f\n    x\nValueError: ' + "y" * 900
+    assert len(error_signature(long) or "") <= 64
