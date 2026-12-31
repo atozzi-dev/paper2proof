@@ -22,8 +22,17 @@ describe('App', () => {
       'Reproducibility reports for ML papers',
     )
     const nav = screen.getByRole('navigation', { name: 'Main' })
-    expect(within(nav).getAllByRole('link').map((a) => a.textContent)).toEqual(['Gallery', 'About'])
+    expect(within(nav).getAllByRole('link').map((a) => a.textContent)).toEqual(['Gallery', 'About', ''])
     expect(within(nav).getByRole('link', { name: 'Gallery' })).toHaveAttribute('aria-current', 'page')
+  })
+
+  it('links to the public repository from the header', () => {
+    window.location.hash = '#/'
+    render(<App />)
+    const link = within(screen.getByRole('banner')).getByRole('link', { name: 'Paper2Proof on GitHub (new tab)' })
+    expect(link).toHaveAttribute('href', 'https://github.com/atozzi-dev/paper2proof')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noreferrer')
   })
 
   it('keeps Gallery current on a run page', () => {

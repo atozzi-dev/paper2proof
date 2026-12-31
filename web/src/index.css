@@ -254,6 +254,12 @@ code,
   text-decoration: none;
 }
 
+.site-nav .site-nav-icon {
+  justify-content: center;
+  min-width: 48px;
+  margin-inline: -12px;
+}
+
 .site-nav a:hover {
   border-bottom-color: var(--rule);
 }
