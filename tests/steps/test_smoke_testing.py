@@ -306,12 +306,13 @@ async def test_finish_needs_a_passing_smoke_and_runs_are_capped(
     store: Store, tmp_path: Path
 ) -> None:
     ctx, artifacts = await _setup(store, tmp_path)
-    smoke = FakeSmokeExecutor([FAIL] * 8)
+    limit = ctx.limits.per_run.fix_iterations
+    smoke = FakeSmokeExecutor([FAIL] * limit)
     step, models = _step("finish_early_then_exhaust", artifacts, smoke, FakeRunStorage())
     with pytest.raises(P2PError) as err:
         await step.run(ctx)
     assert err.value.code is ErrorCode.SMOKE_EXHAUSTED
-    assert len(smoke.runs) == 8  # config/budgets.yaml per_run.fix_iterations
+    assert len(smoke.runs) == limit == 14  # config/budgets.yaml per_run.fix_iterations
     assert any("must pass right before finish" in r for r in _tool_results(models))
 
 
@@ -636,7 +637,7 @@ async def test_a_smoke_run_without_metrics_points_at_the_out_directory(
 ) -> None:
     ctx, artifacts = await _setup(store, tmp_path)
     no_metrics = PASS.model_copy(update={"metrics": None})
-    smoke = FakeSmokeExecutor([no_metrics] * 8)
+    smoke = FakeSmokeExecutor([no_metrics] * ctx.limits.per_run.fix_iterations)
     step, models = _step("finish_early_then_exhaust", artifacts, smoke, FakeRunStorage())
     with pytest.raises(P2PError):
         await step.run(ctx)

@@ -99,7 +99,7 @@ flowchart LR
   on. Details: [docs/specs/hybrid-deploy.md](docs/specs/hybrid-deploy.md),
   [docs/FEEDBACK.md](docs/FEEDBACK.md).
 - **The orchestrator is an explicit state machine** with a single bounded agentic loop: the
-  Coder, with at most 8 smoke runs, told how many it has left. Installing packages, creating
+  Coder, with at most 14 smoke runs, told how many it has left. Installing packages, creating
   jobs and touching buckets are done by deterministic code after validation. The Coder can only
   *ask* for a package.
 - **Every model call and every job is checked against a budget before it is made:** per-run
