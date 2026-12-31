@@ -6,6 +6,7 @@ untrusted model output: parsed here, validated, and any problem goes back to the
 tool error instead of being executed (invariant 3).
 """
 
+import ast
 import bisect
 import difflib
 import json
@@ -23,6 +24,7 @@ from app.execution.smoke import (
 )
 from app.models.client import ToolDef
 from app.models.untrusted import wrap_untrusted
+from app.orchestrator.script_checks import parsed
 from app.verdict.scale import MetricUnit
 
 MAX_READ_CHARS = 200 * 1024
@@ -675,7 +677,59 @@ def error_hints(files: dict[str, bytes], stderr: str) -> list[str]:
             f"note: the installed `{match.group(2)}` has no `{match.group(1)}` to import: "
             f"{_NEWER}. Import what this version offers instead (search_docs can tell)"
         ]
-    return []
+    return _argument_hint(files, lines)
+
+
+_LIBRARY_FRAME = re.compile(r'^File "([^"]{1,300})", line (\d{1,7}), in (\w{1,60})$')
+
+
+def _argument_hint(files: dict[str, bytes], lines: list[str]) -> list[str]:
+    """The arguments of the Coder's call that the library's failing line uses: KAN spent five
+    smoke runs on a ZeroDivisionError with `grid_update_num=0` in its own call (A-77). Only when
+    the library's function was called straight from the workspace, and only names the Coder
+    wrote, with their values when they are plain numbers."""
+    frames = [(i, m) for i, line in enumerate(lines) if (m := _LIBRARY_FRAME.match(line))]
+    if len(frames) < 2:
+        return []
+    (_, caller), (at, callee) = frames[-2:]
+    if WORKSPACE in callee.group(1) or WORKSPACE not in caller.group(1):
+        return []
+    failing = set(re.findall(r"\w+", lines[at + 1])) if at + 1 < len(lines) else set()
+    data = files.get(caller.group(1).rsplit(WORKSPACE, 1)[1])
+    tree = parsed(data.decode("utf-8", "replace")) if data is not None else None
+    if tree is None:
+        return []
+    number, function = int(caller.group(2)), callee.group(3)
+    blamed: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+        inside = node.lineno <= number <= (node.end_lineno or node.lineno)
+        if inside and function in (name, "__init__"):
+            for keyword in node.keywords:
+                argument = keyword.arg
+                if argument is not None and argument in failing and len(argument) <= 60:
+                    blamed[argument] = f"`{argument}{_plain_value(keyword.value)}`"
+    if not blamed:
+        return []
+    return [
+        f"note: the library's line that failed uses {', '.join(blamed.values())} of your call of "
+        f"`{function}`. Check first what the library expects there; the rest of the script is "
+        "not what failed"
+    ]
+
+
+def _plain_value(node: ast.expr) -> str:
+    """ "=0" for a number, True, False or None; nothing for a text, which may be the paper's."""
+    inner = node.operand if isinstance(node, ast.UnaryOp) else node
+    if not isinstance(inner, ast.Constant) or isinstance(inner.value, str | bytes):
+        return ""
+    try:
+        text = ast.unparse(node)
+    except ValueError:  # an integer too long to print
+        return ""
+    return f"={text}" if len(text) <= 40 else ""
 
 
 def failing_lines(files: dict[str, bytes], stderr: str) -> str | None:

@@ -80,7 +80,10 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   one of the paper's two numbers is, so it never takes a *Reproduced* away.
   A claimed tie is the exception: its baseline is the value the paper states, not a derived one.
 - **Smoke runs.** The Coder has at most 14 smoke runs to get a passing script, and is told how
-  many it has left after each one. A run that never gets a passing smoke run fails
+  many it has left after each one. After three passing smoke runs, or with a passing one and
+  less than 20% of the run's model budget left, it must finish with the script as it is: a
+  mistake it was still looking for stays in, and only the script's review may point at it. A
+  run that never gets a passing smoke run fails
   (`SMOKE_EXHAUSTED`) without a verdict. A script that starts processes or runs other files is
   refused before it spends a smoke run, and so is one that looks for a dataset's parquet files
   with a non-recursive pattern: Hugging Face keeps them in subfolders, and smoke runs only see
