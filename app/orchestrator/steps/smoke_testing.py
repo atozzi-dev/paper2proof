@@ -118,7 +118,12 @@ DETERMINISTIC = frozenset({"apply_patch", "write_file", "read_file"})
 MAX_REVIEWS = 2  # A-74: the script the Coder finished, and once more if it then changed it
 # Ends of the loop that a hint may have led to: the script that had passed every check runs then.
 _KEEP_REVIEWED = frozenset(
-    {ErrorCode.SMOKE_EXHAUSTED, ErrorCode.PACKAGE_REJECTED, ErrorCode.MODEL_UNAVAILABLE}
+    {
+        ErrorCode.SMOKE_EXHAUSTED,
+        ErrorCode.PACKAGE_REJECTED,
+        ErrorCode.MODEL_UNAVAILABLE,
+        ErrorCode.NO_CLAIMS,
+    }
 )
 DISK_FULL_STOP = 2  # A-51: a full sandbox disk this many times in a row stops the step
 TOOL_RESULT_CHARS = 8_000
@@ -916,6 +921,7 @@ class SmokeTestingStep:
                 "provides it (the names can differ)"
             )
         state.last_smoke = None  # ran in the old environment: its ImportError is being fixed
+        state.passed = None  # so did this one: only a script that passed in the new one may run
         await save()
         key = f"runs/{ctx.run_id}/package_request_{ctx.attempt}.json"
         await self._put(
@@ -1022,7 +1028,7 @@ class SmokeTestingStep:
                 f"runs/{ctx.run_id}/untestable.json",
                 {"unmeasured": reasons, "smoke_runs": state.smoke_runs},
             )
-            for r in reasons:
+            for r in reasons if state.passed is None else []:  # else the kept script runs
                 await ctx.emit(
                     EventType.WARNING,
                     {

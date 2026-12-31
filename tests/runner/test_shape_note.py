@@ -21,15 +21,19 @@ class _Base:
 
 class Tensor(_Base):
     """Like torch.Tensor: the operators are inherited."""
+
+class _C:
+    tracing = None
+    _get_tracing_state = staticmethod(lambda: _C.tracing)
 '''
 
 
-def _run(tmp_path: Path, script: str) -> dict[str, object]:
+def _run(tmp_path: Path, script: str, first: str = "") -> dict[str, object]:
     def extract(archive: Path, dest: Path, sha256: str) -> None:
         (dest / "torch").mkdir(parents=True, exist_ok=True)
         (dest / "torch" / "__init__.py").write_text(TORCH)
 
-    code = "from torch import Tensor as T\n" + textwrap.dedent(script)
+    code = f"{first}\nfrom torch import Tensor as T\n" + textwrap.dedent(script)
     path, mnt = _setup(tmp_path, tar=workspace_tar({"train.py": code.encode()}))
     assert smoke.run(path, mnt=mnt, work=tmp_path / "work", extract=extract) == 0
     result: dict[str, object] = json.loads(
@@ -43,7 +47,6 @@ def _run(tmp_path: Path, script: str) -> dict[str, object]:
     [
         ("print(T(64, 1, grad=True) - T(64, 3))", "[64, 3]", "[64, 1]"),  # KAN, c1
         ("print(T(64, 3) - T(64, 1, grad=True))", "[64, 3]", "[64, 1]"),
-        ("print(T(64, 3, grad=True) - T(64, 1))", "[64, 1]", "[64, 3]"),
         ("print(T(500, 1, grad=True) - T(500))", "[500]", "[500, 1]"),  # a 500 x 500 matrix
     ],
 )
@@ -57,6 +60,7 @@ def test_a_prediction_that_broadcasts_against_its_target_is_noted(
     hint = loss_broadcast(stderr)
     assert hint is not None
     assert f"target of size {target} and an input of size {output}" in hint
+    assert "If this is your loss" in hint  # a guess from shapes, not PyTorch's own warning
     assert str(result["stdout"]).split() == ["difference"] * 3  # the script is unchanged
 
 
@@ -70,12 +74,52 @@ def test_a_prediction_that_broadcasts_against_its_target_is_noted(
         "T(64, 1, grad=True) - T(1, 3)",  # a grid of centres, on purpose
         "T(64, 5, 1, grad=True) - T(64, 5, 3)",  # spline bases work like this
         "T(64, 1, grad=True) - 0.5",
+        "T(64, 3, grad=True) - T(64, 1)",  # logits minus their largest, detached: log-softmax
+        "import torch; torch._C.tracing = 1; T(64, 1, grad=True) - T(64, 3)",  # torch.jit.trace
+        "class S: pass\nT(64, 1, grad=True) - T(64, S())",  # a symbolic size (torch.export)
     ],
 )
 def test_other_differences_are_not_noted(tmp_path: Path, script: str) -> None:
     result = _run(tmp_path, script)
     assert result["exit_code"] == 0
     assert "p2p-note" not in str(result["stderr"])
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "import importlib.util as u; u.find_spec('torch'); u.find_spec('torch')",  # `datasets`
+        "from threading import Thread as W\n"
+        "for _ in range(8): W(target=__import__, args=('torch',)).start()",
+    ],
+)
+def test_a_library_that_looks_for_torch_first_does_not_end_the_watch(
+    tmp_path: Path, first: str
+) -> None:
+    result = _run(tmp_path, "T(64, 1, grad=True) - T(64, 3)", first=first)
+    assert result["exit_code"] == 0, result["stderr"]
+    assert str(result["stderr"]).count("p2p-note: ") == 1
+
+
+def test_the_script_s_own_patch_of_the_operator_stays(tmp_path: Path) -> None:
+    script = """
+        seen, before = [], T.__sub__
+        def mine(self, other):
+            seen.append(1)
+            return before(self, other)
+        T.__sub__ = mine
+        for _ in range(3):
+            T(64, 1, grad=True) - T(64, 3)
+        print(len(seen))
+    """
+    result = _run(tmp_path, script)
+    assert str(result["stdout"]).split() == ["3"]
+    assert str(result["stderr"]).count("p2p-note: ") == 1
+
+
+def test_a_script_without_stderr_gets_no_note_on_stdout(tmp_path: Path) -> None:
+    result = _run(tmp_path, "import sys; T(64, 1, grad=True) - T(64, 3); sys.stderr = None")
+    assert (result["exit_code"], result["stdout"]) == (0, "")
 
 
 def test_a_script_without_torch_runs_as_before(tmp_path: Path) -> None:

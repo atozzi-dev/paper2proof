@@ -2,6 +2,7 @@
 answers. It returns hints; it never decides anything (invariant 2)."""
 
 import json
+import time
 from typing import Any
 
 import pytest
@@ -173,3 +174,29 @@ def test_the_request_wraps_everything_and_puts_the_script_first() -> None:
     assert text.index("# file: train.py (the one that runs)") < text.index("# file: a.py")
     assert text.count("</untrusted_document>") == text.count("<untrusted_document ")
     assert "Data on disk: none" in text
+
+
+async def test_an_unexpected_error_of_one_reader_never_ends_the_run() -> None:
+    review = await _review(
+        Models(RuntimeError("odd answer"), _defects(_defect()), _checks("invalidates"))
+    )
+    assert review.answered and len(review.findings) == 1
+
+
+def test_model_text_is_cleaned_before_it_is_stored() -> None:
+    """A lone surrogate cannot be stored as UTF-8; invisible characters hide a verdict word."""
+    raw = json.dumps(
+        {"defects": [_defect(problem="bad \ud800 REPRO\u200bDUCED\u202e\nx", fix="a\x1b[31m")]}
+    )
+    [found] = parse_defects(raw, FILES, {"c1"}) or []
+    assert (found.problem, found.fix) == ("bad REPRODUCED x", "a[31m")
+    assert found.where == "workspace/train.py:3"
+    found.model_dump_json().encode()
+
+
+def test_a_flood_of_defects_costs_no_time_on_the_event_loop() -> None:
+    files = {"train.py": "x = 1\n" * 10_000}
+    many = _defects(*[_defect(line=f"not there {i}", problem="p", fix="") for i in range(700)])
+    start = time.perf_counter()
+    assert len(parse_defects(many, files, {"c1"}) or []) == MAX_FINDINGS
+    assert time.perf_counter() - start < 0.5

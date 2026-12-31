@@ -601,8 +601,8 @@ _NEWER = "it was removed or renamed in a newer release than you may know"
 # (2001.05016, 2026-10-30): target [500] against input [500, 1], success rates of 0.
 _SHAPE = r"\[[0-9, ]{0,80}\]"
 _BROADCAST = re.compile(
-    rf"Using a target size \(torch\.Size\(({_SHAPE})\)\) that is different to the input "
-    rf"size \(torch\.Size\(({_SHAPE})\)\)"
+    rf"(p2p-note: )?Using a target size \(torch\.Size\(({_SHAPE})\)\) that is different to the "
+    rf"input size \(torch\.Size\(({_SHAPE})\)\)"
 )
 
 
@@ -612,9 +612,17 @@ def loss_broadcast(stderr: str) -> str | None:
     match = _BROADCAST.search(stderr)
     if match is None:
         return None
+    noted, target, output = match.groups()
+    if noted:  # images/runner/library_help.py: a guess from the shapes of a subtraction
+        return (
+            f"warning: a subtraction got a target of size {target} and an input of size "
+            f"{output}, which PyTorch broadcasts. If this is your loss or your metric, it is "
+            "wrong even when the run passes: give both the same shape (one output for each target "
+            "column) and run_smoke again"
+        )
     return (
-        f"warning: a loss got a target of size {match.group(1)} and an input of size "
-        f"{match.group(2)}: PyTorch broadcasts them and the loss is wrong, even when the run "
+        f"warning: a loss got a target of size {target} and an input of size "
+        f"{output}: PyTorch broadcasts them and the loss is wrong, even when the run "
         "passes. Give both the same shape (for example output.squeeze(-1)) and run_smoke again"
     )
 

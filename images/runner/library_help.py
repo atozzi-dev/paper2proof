@@ -242,10 +242,12 @@ def _misaligned(left, right):
     a, b = tuple(output.shape), tuple(target.shape)
     if a == b or not a or not b or a[0] != b[0] or a[0] < 2:
         return None
+    if not all(type(size) is int for size in a + b):  # symbolic, in torch.export
+        return None
     columns = sorted((a[1:], b[1:]), key=len)
     if columns == [(), (1,)]:  # (N,) against (N, 1): an N x N matrix
         return b, a
-    if len(a) == len(b) == 2 and 1 in (a[1], b[1]):
+    if len(a) == len(b) == 2 and a[1] == 1:  # not (N, k) minus (N, 1): logits minus their largest
         return b, a
     return None
 
@@ -255,8 +257,13 @@ def _watch(torch):
     import atexit
 
     original = torch.Tensor.__sub__
+    # Under torch.jit.trace reading a shape adds nodes to the graph, and the trace check fails.
+    tracing = getattr(getattr(torch, "_C", None), "_get_tracing_state", lambda: None)
+    found = []
 
     def note(target, output):
+        if sys.stderr is None:  # print would write to stdout
+            return
         print(  # PyTorch's own words: the control plane reads both the same way (A-50)
             f"p2p-note: Using a target size (torch.Size({list(target)})) that is different to "
             f"the input size (torch.Size({list(output)}))",
@@ -264,12 +271,16 @@ def _watch(torch):
         )
 
     def subtract(self, other):
+        if found or not isinstance(other, torch.Tensor):
+            return original(self, other)
         try:
-            shapes = _misaligned(self, other) if isinstance(other, torch.Tensor) else None
+            shapes = _misaligned(self, other) if tracing() is None else None
         except Exception:  # a note only, whatever the tensor is
             shapes = None
         if shapes is not None:
-            torch.Tensor.__sub__ = original
+            found.append(shapes)
+            if torch.Tensor.__sub__ is subtract:  # else the script's own patch is on top
+                torch.Tensor.__sub__ = original
             atexit.register(note, *shapes)
         return original(self, other)
 
@@ -277,16 +288,25 @@ def _watch(torch):
 
 
 class _TorchFinder:
-    """Runs _watch once, right after the script (or a library) imports torch."""
+    """Runs _watch right after the script (or a library) imports torch. Looking for torch
+    without importing it, as `datasets` does, changes nothing."""
+
+    def __init__(self):
+        import threading
+
+        self.inner = threading.local()
 
     def find_spec(self, name, path=None, target=None):
-        if name != "torch":
+        if name != "torch" or getattr(self.inner, "busy", False):
             return None
         import contextlib
         import importlib.util
 
-        sys.meta_path.remove(self)
-        spec = importlib.util.find_spec(name)
+        self.inner.busy = True
+        try:
+            spec = importlib.util.find_spec(name)
+        finally:
+            self.inner.busy = False
         load = getattr(getattr(spec, "loader", None), "exec_module", None)
         if load is None:
             return spec

@@ -38,7 +38,7 @@ fallbacks:
   judge: utility
   coder: null
   reader: null
-  reviewer: null       # a run goes on without its review
+  reviewer: null       # a run goes on without its review (startup still needs the model listed)
   reviewer_deep: null
   utility: null
   vision: null      # no text-only substitute: skip figure extraction and log a warning

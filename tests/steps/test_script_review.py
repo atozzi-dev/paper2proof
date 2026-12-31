@@ -1,6 +1,7 @@
 """SMOKE_TESTING with the review of the script (A-74): hints once, never a failed run, and what
 stays open is recorded and shown next to the result."""
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from app.execution.run_storage import FakeRunStorage
 from app.execution.smoke import FakeSmokeExecutor, SmokeResult
 from app.models.client import Role
 from app.models.fake import FakeModelClient
+from app.orchestrator.budget import BudgetExceeded, KillSwitchActive
 from app.orchestrator.context import RunContext
 from app.orchestrator.steps.smoke_testing import SmokeTestingStep
 from app.storage.artifacts import LocalArtifactStore
@@ -203,3 +205,80 @@ async def test_with_no_smoke_run_left_the_coder_is_not_sent_back(
     )
     stored, _ = await _run(ctx, artifacts, models, [*[FAIL] * (limit - 1), PASS])
     assert len(stored["review"]["findings"]) == 1
+
+
+async def test_a_coder_that_gives_up_on_a_hint_does_not_cost_the_run(
+    store: Store, tmp_path: Path
+) -> None:
+    """Without the hint this script would have run: measuring nothing now is no reason to fail."""
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    nothing = {**FINISH, "measures": [], "unmeasured": [{"claim_id": "c1", "reason": "wrong"}]}
+    turns = [_write("1"), SMOKE, DONE, ("finish", nothing)]
+    models = _models(tmp_path / "m", turns, [FOUND], [CLEAN], [SURE])
+    stored, _ = await _run(ctx, artifacts, models, [PASS])
+    assert [m["claim_id"] for m in stored["measures"]] == ["c1"]
+    assert [code for code, _ in await _warnings(store)] == ["REVIEW_FINDING"]  # it is measured
+
+
+class _Stopped(FakeModelClient):
+    """The Coder's call after the hint raises `error`."""
+
+    error: BaseException
+
+    async def complete(self, role: Role, messages: Any, **kw: Any) -> Any:
+        if role is Role.CODER and "a reviewer read the script" in str(messages[-1].content):
+            raise self.error
+        return await super().complete(role, messages, **kw)
+
+
+@pytest.mark.parametrize(
+    ("error", "runs"),
+    [
+        (BudgetExceeded("inference_usd"), True),
+        (P2PError(ErrorCode.MODEL_UNAVAILABLE, "down"), True),
+        (KillSwitchActive(), False),
+        (asyncio.CancelledError(), False),
+        (P2PError(ErrorCode.INTERNAL_ERROR, "bug"), False),
+    ],
+)
+async def test_only_the_ends_a_hint_can_cause_run_the_kept_script(
+    store: Store, tmp_path: Path, error: BaseException, runs: bool
+) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    _models(tmp_path / "m", [_write("1"), SMOKE, DONE], [FOUND], [CLEAN], [SURE])
+    models = _Stopped(tmp_path / "m")
+    models.error = error
+    if runs:
+        stored, _ = await _run(ctx, artifacts, models, [PASS])
+        assert len(stored["review"]["findings"]) == 1
+    else:
+        with pytest.raises(type(error)):
+            await _run(ctx, artifacts, models, [PASS])
+
+
+async def test_new_packages_drop_the_kept_script(store: Store, tmp_path: Path) -> None:
+    """It passed in the old environment: finish asks for a pass in the one that runs."""
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    turns = [_write("1"), SMOKE, DONE, ("request_packages", {"names": ["einops"], "reason": "x"})]
+    models = _models(tmp_path / "m", turns, [FOUND], [CLEAN], [SURE])
+    step = SmokeTestingStep(
+        models, artifacts, FakeRunStorage(), lambda c, a, f: FakeSmokeExecutor([PASS]), review=True
+    )
+    result = await step.run(ctx)
+    assert result.next is StepName.PROVISIONING
+    assert artifacts.get_json(f"runs/{RUN}/workspace.json")["passed"] is None
+
+
+async def test_a_kept_script_that_is_not_the_tested_one_never_runs(
+    store: Store, tmp_path: Path
+) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    step = SmokeTestingStep(
+        FakeModelClient(tmp_path),
+        artifacts,
+        FakeRunStorage(),
+        lambda c, a, f: FakeSmokeExecutor([]),
+    )
+    with pytest.raises(P2PError) as err:
+        await step._hand_over(ctx, {"train.py": b"other"}, {"workspace_sha256": "0" * 64})
+    assert err.value.code is ErrorCode.INTERNAL_ERROR

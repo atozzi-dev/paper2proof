@@ -1611,7 +1611,13 @@ async def _fell_back(artifacts: LocalArtifactStore, *, fallback_seen: bool) -> N
     )
     artifacts.put_json(
         f"runs/{RUN}/workspace.json",
-        {"files": {}, "smoke_runs": 14, "searches": 0, "fallback": fallback_seen},
+        {
+            "files": {},
+            "smoke_runs": 14,
+            "searches": 0,
+            "fallback": fallback_seen,
+            **({} if fallback_seen else {"reviews": [{}], "passed": {"files": {}}}),
+        },
     )
 
 
@@ -1627,6 +1633,7 @@ async def test_after_the_gpu_fallback_the_coder_gets_its_smoke_runs_again(
     assert result.next is StepName.EXECUTING
     state = artifacts.get_json(f"runs/{RUN}/workspace.json")
     assert (state["smoke_runs"], state["fallback"]) == (2, True)
+    assert (state["reviews"], state["passed"]) == ([], None)  # A-74: of the GPU plan's script
     _, first = models.requests[0]
     assert any("No GPU was available" in str(m.content) for m in first)
 

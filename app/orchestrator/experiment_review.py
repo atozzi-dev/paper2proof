@@ -9,6 +9,7 @@ are parsed strictly and bounded here."""
 
 import asyncio
 import json
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -19,8 +20,11 @@ from app.models.client import Message, ModelClient, Role
 from app.models.prompt_files import load_prompt
 from app.models.untrusted import UNTRUSTED_NOTICE, wrap_untrusted
 from app.orchestrator.budget import BudgetExceeded, KillSwitchActive
+from app.orchestrator.setup_check import clean
 
-REVIEW_TIMEOUT_S = 300  # all the calls together; S16: 42 s at most for the slowest reading
+log = logging.getLogger(__name__)
+
+REVIEW_TIMEOUT_S = 120  # all the calls; S16: 42 s at most, and every retry is booked in full
 MAX_FINDINGS = 10  # of one reading
 PROBLEM_CHARS = 600
 LINE_CHARS = 300
@@ -113,13 +117,13 @@ def _rows(text: str | None, key: str) -> list[dict[str, Any]] | None:
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else None
 
 
-def _where(quote: str, files: dict[str, str]) -> str | None:
+def _where(quote: str, files: dict[str, list[str]]) -> str | None:
     """The first line of the workspace that holds the first line of the quote."""
     wanted = next((part.strip() for part in quote.splitlines() if part.strip()), "")
     if len(wanted) < MIN_QUOTE:
         return None
     for path in sorted(files):
-        for number, line in enumerate(files[path].splitlines(), 1):
+        for number, line in enumerate(files[path], 1):
             if wanted in line:
                 return f"workspace/{path}:{number}"
     return None
@@ -132,12 +136,15 @@ def parse_defects(
     rows = _rows(text, "defects")
     if rows is None:
         return None
+    lines = {path: source.splitlines() for path, source in files.items()}
     found: list[Finding] = []
     for row in rows:
+        if len(found) == MAX_FINDINGS:
+            break
         ids, line, problem = row.get("claim_ids"), row.get("line"), row.get("problem")
         if row.get("severity") != "invalidates" or not isinstance(ids, list):
             continue
-        if not isinstance(line, str) or not isinstance(problem, str) or not problem.strip():
+        if not isinstance(line, str) or not isinstance(problem, str) or not clean(problem):
             continue
         named = sorted({i for i in ids if isinstance(i, str)} & measured)
         if not named:  # about a claim this experiment does not measure
@@ -146,13 +153,13 @@ def parse_defects(
         found.append(
             Finding(
                 claim_ids=named,
-                where=_where(line, files),
-                line=line[:LINE_CHARS],
-                problem=problem[:PROBLEM_CHARS],
-                fix=fix[:PROBLEM_CHARS] if isinstance(fix, str) else "",
+                where=_where(line, lines),
+                line=clean(line)[:LINE_CHARS],
+                problem=clean(problem)[:PROBLEM_CHARS],
+                fix=clean(fix)[:PROBLEM_CHARS] if isinstance(fix, str) else "",
             )
         )
-    return found[:MAX_FINDINGS]
+    return found
 
 
 def parse_checks(text: str | None) -> dict[int, str] | None:
@@ -193,6 +200,9 @@ async def _ask(
             prompt=prompt,
         )
     except (P2PError, BudgetExceeded, KillSwitchActive):
+        return None
+    except Exception as err:  # a bug or an odd answer here is no reason to lose the run
+        log.warning("script review call failed: %s", type(err).__name__)
         return None
     return completion.content
 
