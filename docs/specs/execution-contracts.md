@@ -152,7 +152,25 @@ directory is present) clones the repository and downloads the datasets, and writ
 ```
 
 `fetch_report.json`: `{schema: "p2p.fetch-report/v1", run_id, repo, repo_commit,
-requirement_files, repo_files_sha256, repo_sha256, datasets, data_archives, smoke}`.
+requirement_files, repo_files_sha256, repo_sha256, datasets, data_archives, smoke,
+dataset_schemas}`.
+
+`dataset_schemas` (A-69, optional) says what each fetched dataset looks like, so the Coder writes
+its loader without spending smoke runs to find out:
+
+```json
+[{"name": "ylecun__mnist", "files": 1, "rows": 60000, "smoke_rows": 512, "columns_total": 2,
+  "columns": [
+    {"name": "image", "type": "struct<bytes: binary, path: string>",
+     "sample": "{bytes: <349 bytes, PNG 28x28>, path: None}", "smoke_values": null},
+    {"name": "label", "type": "int64", "sample": "5", "smoke_values": 10}]}]
+```
+
+`smoke_rows` is null for a dataset the smoke subset was not cut from; `smoke_values` counts the
+distinct values of an integer, boolean or text column in that subset. At most 40 columns are
+listed; names, types and samples are shortened to 100, 200 and 120 printable characters. A dataset
+that cannot be described is left out: that never fails the job. All of it comes from the dataset's
+bytes: the control plane checks every field again and shows it to the Coder as untrusted text.
 
 The control plane validates both reports (strict shape, whitelisted fields) and stores their
 union as the `p2p.provision-report/v1` artifact that later steps and the bundle read
