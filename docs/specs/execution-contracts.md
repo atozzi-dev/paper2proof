@@ -306,6 +306,20 @@ reason `NOT_MEASURED`, decided by code.
   - `NUMBER`: `value` must be a number written in the cited file as a whole numeric token: a
     text search, a tripwire and not a proof. Code compares it with the paper's value;
     `as_paper` is not read.
+  - **Numbers in use (A-76).** In a Python file of the workspace the number must also be a
+    literal its code uses: not in a comment or a docstring, and not only given to a name that no
+    file of the workspace reads. `finish` says so once per condition; finished again unchanged,
+    the record has `matches_paper: false` and `used` says the number was not found in use, so
+    the run is judged at reduced scale. Not checked: a file that does not parse, a workspace
+    that reads all its names at once (`globals()`, `exec`) or holds over 500,000 characters of
+    Python. A constant that is only printed passes.
+  - **Training rows (A-76).** When the plan has one dataset, provisioning counted its rows and a
+    `NUMBER` condition names the number of training rows ("training cases", "training data
+    size"), a declared value of at least that count is impossible: the test rows come from the
+    same split. `finish` says so once; finished again unchanged, the record has `matches_paper:
+    false` and `used` gives the declared number and the rows on disk, so the run is judged at
+    reduced scale. Rows the paper generates, augments or pre-trains on are not compared. The
+    planned value gets no off-plan hint when it is impossible too.
   - `CHOICE`: `value` says what the script uses and `as_paper` whether that is the paper's
     choice. The declaration decides, as for the metric's unit: code cannot read an optimizer
     or a protocol out of a script.

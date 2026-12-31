@@ -4,8 +4,10 @@ The Planner lists the conditions the paper states (`Plan.setup`) and the Coder d
 finish, what its script uses for each. Everything here is deterministic and pure: models
 supply the facts, this code compares them and decides whether the run is at the paper's scale.
 
-Numbers are compared by value and looked up in the file the declaration cites: a text search,
-a tripwire and not a proof (a value written in a constant the script never uses passes it).
+Numbers are compared by value and looked up in the file the declaration cites: in a Python file
+of the workspace, among the numbers its code uses too (A-76: not a comment, not a constant
+nobody reads; said once, then the number does not count as the paper's). A tripwire and not a
+proof: a constant that is only printed passes it.
 Choices are stated by papers in prose that no text comparison matches with code, so for them
 the Coder's declaration decides, as for a metric's unit (docs/LIMITATIONS.md).
 
@@ -20,15 +22,27 @@ from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from app.domain.models import SetupItem, SetupKind, SetupRecord
+from app.orchestrator.script_checks import constants, names_read, parsed
 
 MAX_SETUP_ITEMS = 8
 MIN_CHOICE_CHARS = 2  # a shorter normalized choice says nothing
 STORED_CHARS = 80  # the bound of SetupRecord's text fields
+# A parsed file takes some 300 bytes a character, and the CPU workers serve every run: a larger
+# workspace is searched as text only.
+MAX_PARSED_CHARS = 500_000
 _UNSIGNED = r"(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _NUMBER = re.compile(rf"[-+]?{_UNSIGNED}")
 # A numeric token of a file: never part of a name or of a longer number, and without commas,
 # which separate arguments in code (`f(1,2)` holds 1 and 2).
 _TOKEN = re.compile(rf"(?<![\w.]){_UNSIGNED}(?![\w.])")
+_ROWS = r"(?:cases|examples|samples|rows|images|instances|points)"
+# "training data size", "number of training examples": never "training batch size"
+_TRAINING_ROWS = re.compile(
+    rf"\btrain(?:ing)?[ -](?:(?:set|data|dataset|split) size|(?:(?:set|data) )?{_ROWS})$"
+    r"|\b(?:size|rows) of (?:the )?train(?:ing)? (?:set|data|dataset|split)$"
+)
+# Rows the script makes, or takes from other data than the plan's dataset.
+_OTHER_ROWS = re.compile(r"synthetic|generated|simulated|augmented|pre-?train")
 
 
 class Declared(NamedTuple):
@@ -206,8 +220,87 @@ def _written(value: str, numbers: Sequence[float]) -> bool:
     return any(math.isclose(n, abs(target), rel_tol=1e-9, abs_tol=0.0) for n in numbers)
 
 
+def _numbers_of(values: Sequence[object]) -> list[float]:
+    """The numbers among a file's literals; a text may hold one ("--epochs=200")."""
+    found: list[float] = []
+    for value in values:
+        if isinstance(value, str):
+            found += _numbers_in(value)
+        elif isinstance(value, int | float) and not isinstance(value, bool):
+            number = as_number(str(value)) if abs(value) < 1e300 else None
+            found += [] if number is None else [abs(number)]
+    return found
+
+
+class _Numbers(NamedTuple):
+    """The numbers of a Python file: those its code uses, and those of names nobody reads."""
+
+    used: list[float]
+    idle: list[tuple[str, list[float]]]
+
+
+def _why_unused(value: str, where: str, code: _Numbers) -> str | None:
+    if _written(value, code.used):
+        return None
+    for name, numbers in code.idle:
+        if _written(value, numbers):
+            name = name[:STORED_CHARS]
+            return f"{value} is only given to {name} in {where}, which nothing reads"
+    return f"{value} is in {where}, but not as a number its code uses"
+
+
+def _code_numbers(cited: set[str], sources: Mapping[str, str]) -> dict[str, _Numbers]:
+    """The numbers of the cited files; empty when they cannot be told apart. One tree at a time
+    is kept, besides the cited ones."""
+    if sum(map(len, sources.values())) > MAX_PARSED_CHARS:
+        return {}
+    read: set[str] = set()
+    trees = {}
+    for path, text in sources.items():
+        tree = parsed(text)
+        if tree is None:
+            continue
+        names = names_read(tree)
+        if names is None:
+            return {}
+        read |= names
+        if path in cited:
+            trees[path] = tree
+    found = {}
+    for path, tree in trees.items():
+        literals = constants(tree, frozenset(read))
+        idle = [(name, _numbers_of([value])) for name, value in literals.idle]
+        found[path] = _Numbers(_numbers_of(literals.used), idle)
+    return found
+
+
+def unused_numbers(
+    items: Sequence[SetupItem],
+    declared: Sequence[Declared],
+    files: Mapping[str, str],
+    sources: Mapping[str, str],
+) -> dict[str, str]:
+    """The declared numbers that the cited workspace Python file states but does not use, with
+    the reason, for a declaration `setup_problems` accepted. `sources` is all the Python of the
+    workspace: what may read a constant. A file that does not parse is left to the text search,
+    like one of the repository, whose names files we do not see may read. The reasons carry the
+    Coder's own words only."""
+    numbers = {item.id for item in items if item.kind is SetupKind.NUMBER}
+    looked = [d for d in declared if d.id in numbers and d.where in files and d.where in sources]
+    code = _code_numbers({d.where for d in looked}, sources) if looked else {}
+    found = {}
+    for d in looked:
+        if d.where in code:
+            why = _why_unused(clean(d.value), clean(d.where), code[d.where])
+            if why is not None:
+                found[d.id] = why
+    return found
+
+
 def setup_problems(
-    items: Sequence[SetupItem], declared: Sequence[Declared], files: Mapping[str, str]
+    items: Sequence[SetupItem],
+    declared: Sequence[Declared],
+    files: Mapping[str, str],
 ) -> list[str]:
     """What is wrong with a finish declaration: ids first, then unknown files, then values
     that are empty, numbers that are not numbers or not written in the file they cite; one
@@ -248,6 +341,25 @@ def setup_problems(
     return problems
 
 
+def impossible_rows(
+    items: Sequence[SetupItem], declared: Sequence[Declared], rows: int | None
+) -> list[str]:
+    """The conditions on the number of training rows declared as large as the only split on disk
+    (A-76). `rows` is what provisioning counted there: the test rows come out of it too."""
+    if rows is None:
+        return []
+    sizes = {i.id for i in items if _is_training_rows(i)}
+    values = {d.id: as_number(clean(d.value)) for d in declared if d.id in sizes}
+    return [ident for ident, value in values.items() if value is not None and value >= rows]
+
+
+def _is_training_rows(item: SetupItem) -> bool:
+    name = clean(item.name).casefold()
+    if item.kind is not SetupKind.NUMBER or _OTHER_ROWS.search(name):
+        return False
+    return _TRAINING_ROWS.search(name) is not None
+
+
 def _matches_paper(item: SetupItem, declared: Declared) -> bool:
     """A number by its value against the paper's, never against the plan's (a reduction the
     plan chose is still a difference from the paper); a choice by the declaration."""
@@ -256,10 +368,27 @@ def _matches_paper(item: SetupItem, declared: Declared) -> bool:
     return declared.as_paper
 
 
-def setup_records(items: Sequence[SetupItem], declared: Sequence[Declared]) -> list[SetupRecord]:
+def rows_doubt(value: str, rows: int) -> str:
+    """What a record shows for a count of `impossible_rows`: what was checked, no more."""
+    return f"{clean(value)[:20]} declared; {rows} rows on disk, test rows included"
+
+
+def unused_doubt(value: str) -> str:
+    """The same, for a number of `unused_numbers`."""
+    return f"{clean(value)[:20]} declared; not found in use in the code"
+
+
+def setup_records(
+    items: Sequence[SetupItem],
+    declared: Sequence[Declared],
+    doubts: Mapping[str, str] | None = None,
+) -> list[SetupRecord]:
     """One record per condition, in the plan's order, for a declaration `setup_problems`
-    accepted. Every text is cleaned: the records are shown with the verdicts."""
+    accepted. Every text is cleaned: the records are shown with the verdicts. `doubts` maps a
+    condition to what is shown instead of the declared number (`rows_doubt`, `unused_doubt`):
+    it never counts as the paper's."""
     by_id = {d.id: d for d in declared}
+    doubts = doubts or {}
     return [
         SetupRecord(
             id=item.id,
@@ -267,9 +396,9 @@ def setup_records(items: Sequence[SetupItem], declared: Sequence[Declared]) -> l
             kind=item.kind,
             paper=clean(item.paper),
             planned=clean(_planned(item)),
-            used=clean(by_id[item.id].value),
+            used=doubts.get(item.id) or clean(by_id[item.id].value),
             where=clean(by_id[item.id].where),
-            matches_paper=_matches_paper(item, by_id[item.id]),
+            matches_paper=item.id not in doubts and _matches_paper(item, by_id[item.id]),
         )
         for item in items
     ]

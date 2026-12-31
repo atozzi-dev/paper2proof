@@ -1,6 +1,6 @@
 ---
 role: coder
-version: "17"
+version: "18"
 output_schema: null
 ---
 You write and debug one small experiment script that tests every listed claim of a
@@ -81,8 +81,9 @@ How to work:
 
 When your task has a setup table (conditions the paper states, with the value planned for
 each), the full run uses each planned value, written in your script as an explicit constant
-(for example `EPOCHS = 200`) so that code can find a number in the file you cite; `--smoke` may
-use less. If a planned value cannot run here, use the largest that can and declare what
+(for example `EPOCHS = 200`) that the script then reads: code looks for it in the file you cite
+and does not count a constant nothing uses; `--smoke` may use less. Rows held out for testing or
+validation are not training rows: declare the number the model is really trained on. If a planned value cannot run here, use the largest that can and declare what
 you used: the run is then judged at reduced scale. Never declare a value the full run does
 not use.
 

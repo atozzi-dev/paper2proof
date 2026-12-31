@@ -6,16 +6,21 @@ thousands, and nothing compared the two."""
 
 from app.domain.models import SetupItem, SetupKind
 from app.orchestrator.setup_check import (
+    MAX_PARSED_CHARS,
     MAX_SETUP_ITEMS,
     Declared,
     as_number,
     correct_setup,
+    impossible_rows,
     number_written_in,
     off_plan,
     reduced_by,
+    rows_doubt,
     same_value,
     setup_problems,
     setup_records,
+    unused_doubt,
+    unused_numbers,
     usable,
 )
 
@@ -310,3 +315,151 @@ def test_a_long_value_is_cut_not_refused() -> None:
     assert notes == [] and len(kept.paper) <= 80 and kept.paper == kept.planned
     (record,) = setup_records([kept], [used("s1", "StandardScaler()")])
     assert record.paper == kept.paper
+
+
+# --- a declared number must really be used (A-76) ---------------------------------------------
+
+
+def _unused(code: str, value: str = "200", **others: str) -> dict[str, str]:
+    files = {TRAIN: code}
+    sources = {**files, **{f"workspace/{name}.py": text for name, text in others.items()}}
+    return unused_numbers([item()], [used("s1", value)], files, sources)
+
+
+def test_a_constant_nobody_reads_is_not_what_the_script_uses() -> None:
+    """Production, 2026-12-31: `TRAIN_CASES = 60000`, never read, trained on 50,000 rows, and
+    the run was shown at full scale with every condition matching the paper."""
+    assert _unused("EPOCHS = 200\ntrain(20)\n") == {
+        "s1": "200 is only given to EPOCHS in workspace/train.py, which nothing reads"
+    }
+    assert _unused("def main():\n    n: int = 200\n    train(20)\n") == {
+        "s1": "200 is only given to n in workspace/train.py, which nothing reads"
+    }
+
+
+def test_a_number_outside_the_code_is_not_used() -> None:
+    said = {"s1": "200 is in workspace/train.py, but not as a number its code uses"}
+    assert _unused("# 200 epochs, as in the paper\ntrain(20)\n") == said
+    assert _unused('"""Trains 200 epochs."""\ntrain(20)\n') == said
+    assert _unused("train(20, b'200')\n") == said
+
+
+def test_the_ways_a_script_really_uses_a_number_pass() -> None:
+    for code in (
+        "EPOCHS = 200\ntrain(EPOCHS)\n",
+        "EPOCHS = 200  # paper\nfor _ in range(EPOCHS): step()\n",
+        "train(epochs=2e2)\n",
+        "history = train(200)\n",  # the name is idle, the call is not
+        "p.add_argument('--epochs', type=int, default=200)\n",
+        "CONFIG = {'epochs': 200}\ntrain(**CONFIG)\n",
+        "class Config:\n    epochs: int = 200\ntrain(asdict(Config()))\n",
+        "run(['--epochs', '200'])\n",  # a repository's own script
+        "run('--epochs=200')\n",
+        "epochs = 200\nconfig = {k: v for k, v in globals().items()}\n",
+        "EPOCHS = 200\nprint(getattr(this, 'EPOCHS'))\n",
+        "epochs = 200\nepochs -= 1\n",
+        "if smoke:\n    n = 5\nelse:\n    n = 200\ntrain(n)\n",
+    ):
+        assert _unused(code) == {}, code
+
+
+def test_a_file_that_reads_every_name_at_once_reads_the_constant() -> None:
+    for code in (
+        "train(**sys.modules[__name__].__dict__)",
+        "config = {n: getattr(this, n) for n in dir()}",
+        "config = dict(inspect.getmembers(this))",
+        "exec('train(EPOCHS)')",
+        "train(eval('EPOCHS'))",
+    ):
+        assert _unused(f"EPOCHS = 200\n{code}\n") == {}, code
+
+
+def test_a_method_named_eval_reads_no_constant() -> None:
+    """`model.eval()` is in every PyTorch script: it must not switch the check off."""
+    assert list(_unused("EPOCHS = 200\nmodel.eval()\nopen(args.dir)\ntrain(20)\n")) == ["s1"]
+
+
+def test_a_constant_read_by_another_file_is_used() -> None:
+    assert _unused("EPOCHS = 200\n", main="import train\nfit(train.EPOCHS)\n") == {}
+    assert _unused("EPOCHS = 200\n", main="from train import EPOCHS as n\nfit(n)\n") == {}
+    assert _unused("EPOCHS = 200\n", main="fit(20)\n") != {}
+
+
+def test_what_is_not_python_is_searched_as_text_only() -> None:
+    for where, text in (
+        ("repo/train.py", "EPOCHS = 200\n"),  # read by files the snapshot may not hold
+        ("workspace/config.yaml", "epochs: 200\n"),
+        ("workspace/broken.py", "epochs = 200 (\n"),
+        ("workspace/nul.py", "epochs = 200\0\n"),
+    ):
+        files = {where: text}
+        declared = [used("s1", "200", where)]
+        assert setup_problems([item()], declared, files) == []
+        python = {w: t for w, t in files.items() if w.startswith("workspace/") and w[-3:] == ".py"}
+        assert unused_numbers([item()], declared, files, python) == {}
+
+
+def test_a_choice_is_not_looked_up_among_the_constants() -> None:
+    files = {TRAIN: "OPTIMIZER = 200\n"}
+    declared = [used("s2", "200")]
+    assert unused_numbers([item("s2", "optimizer", CHOICE, "SGD")], declared, files, files) == {}
+
+
+def test_literals_that_are_no_plain_number_do_no_harm() -> None:
+    odd = "f(1e999, 3j, b'x', ..., None, True, 0x" + "f" * 5000 + ")\n"
+    assert _unused(f"{odd}train(200)\n") == {}
+    assert list(_unused(f"EPOCHS = 200\n{odd}")) == ["s1"]
+
+
+def test_a_very_large_workspace_is_not_parsed() -> None:
+    """A parsed file takes some 300 bytes a character, and the worker serves every run."""
+    big = "x = 1\n" * (MAX_PARSED_CHARS // 6 + 1)
+    assert _unused("EPOCHS = 200\n", big=big) == {}
+
+
+def test_the_name_of_a_constant_is_cut_in_the_message() -> None:
+    (message,) = _unused("E" * 5000 + " = 200\n").values()
+    assert len(message) < 200
+
+
+def test_more_training_rows_than_the_only_split_can_give_is_impossible() -> None:
+    """MNIST: the train split alone is on disk, 60,000 rows. The test rows come from it too, so
+    no script trained on 60,000 (5 of 5 Distillation scripts said they did)."""
+    rows = item("s1", "MNIST training cases", paper="60000")
+    assert impossible_rows([rows], [used("s1", "60000")], 60_000) == ["s1"]
+    assert impossible_rows([rows], [used("s1", "70,000")], 60_000) == ["s1"]
+    assert impossible_rows([rows], [used("s1", "50000")], 60_000) == []
+    assert impossible_rows([rows], [used("s1", "60000")], 70_000) == []
+    assert impossible_rows([rows], [used("s1", "60000")], None) == []  # rows not known
+
+
+def test_only_a_count_of_training_rows_is_compared_with_the_rows() -> None:
+    def named(name: str) -> bool:
+        return bool(impossible_rows([item(name=name)], [used("s1", "200")], 100))
+
+    for name in ("training cases", "training data size", "number of training examples",
+                 "Training set size", "size of the training set", "train samples"):  # fmt: skip
+        assert named(name), name
+    for name in ("training iterations", "training batch size", "training image size", "epochs",
+                 "training samples per step", "test examples", "pre-training steps",
+                 "synthetic training samples", "augmented training images", "pre-training images",
+                 "pretraining set size", "generated training examples"):  # fmt: skip
+        assert not named(name), name
+
+
+def test_a_number_in_doubt_never_matches_the_paper() -> None:
+    """The record says what was checked, and keeps the number the Coder declared."""
+    rows = item("s1", "training cases", paper="60000")
+    declared = [used("s1", "60000")]
+    (record,) = setup_records([rows], declared, {"s1": rows_doubt("60000", 60_000)})
+    assert record.matches_paper is False
+    assert record.used == "60000 declared; 60000 rows on disk, test rows included"
+    (record,) = setup_records([rows], declared, {"s1": unused_doubt("60000")})
+    assert record.matches_paper is False
+    assert record.used == "60000 declared; not found in use in the code"
+
+
+def test_a_doubt_fits_the_record() -> None:
+    for doubt in (rows_doubt("9" * 80, 10**12), unused_doubt("9" * 80)):
+        (record,) = setup_records([item()], [used("s1", "200")], {"s1": doubt})
+        assert record.used == doubt
