@@ -185,6 +185,11 @@ def _relative_paper(claim: Claim, verdict: Verdict) -> list[str]:
         )
     else:
         lines.append("The verdict code needs the whole CI to favour the method.")
+    if verdict.reason is ReasonCode.IDENTICAL_VALUES:
+        lines.append(
+            "The method and the baseline gave exactly the same value at every seed, so the "
+            "verdict code takes the experiment as broken, not as evidence for or against the claim."
+        )
     own, reported = verdict.tolerance.get("method_mean"), claim.reported_value
     if verdict.reason is ReasonCode.IMPLAUSIBLE_GAP and own is not None and reported is not None:
         lines.append(_method_gap(own, reported))

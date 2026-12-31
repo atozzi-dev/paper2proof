@@ -17,6 +17,10 @@ _REASON_NOTES: dict[ReasonCode | None, str] = {  # reasons their name alone does
         "Our baseline did not reach the paper's own baseline, so the run is not at the paper's "
         "level and its result cannot count against the claim."
     ),
+    ReasonCode.IDENTICAL_VALUES: (
+        "The method and its baseline gave exactly the same value at every seed: more likely a "
+        "broken experiment than a real tie, so it says nothing about the claim."
+    ),
     ReasonCode.TIE_EXCEEDED: (
         "The method was clearly better than the baseline, while the paper claims a tie: nothing "
         "to hold against the paper."

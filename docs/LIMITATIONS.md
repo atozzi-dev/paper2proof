@@ -25,6 +25,9 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   - A measured value far *better* than the paper's absolute value is still reported as
     Reproduced, and a mismatch whose numbers happen to be close is not caught; nor is a
     measured value of zero or of the opposite sign (an accuracy of 0, a negative R²).
+- **A method exactly equal to its baseline at every seed** is **Inconclusive**
+  (`IDENTICAL_VALUES`), unless the paper claims a tie: two trained models never agree to the
+  last digit, so the script compared a model with itself or measured nothing.
 - **Reduced scale.** Most papers train longer than a 30-minute budget allows, so most runs
   are at reduced scale. A relative claim ("A beats B by 1.7 points") can then be
   *Reproduced at reduced scale*. An absolute number ("94.1% top-1") cannot: it is

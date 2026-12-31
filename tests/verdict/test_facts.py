@@ -15,7 +15,7 @@ from app.domain.models import (
     VerdictKind,
 )
 from app.verdict.engine import decide
-from app.verdict.explanation import mentions_verdict
+from app.verdict.explanation import mentions_verdict, template_explanation
 from app.verdict.facts import judge_facts
 from app.verdict.scale import MetricUnit, ScaleNote
 
@@ -329,3 +329,14 @@ def test_a_tie_without_a_paper_value_has_no_threshold() -> None:
     facts = judge_facts(claim, verdict)
     assert "The paper claims a tie" in facts
     assert "The verdict code needs" not in facts
+
+
+def test_identical_values_are_explained_as_a_broken_experiment() -> None:
+    same = Measurements(scale=Scale.FULL, per_seed=[0.0] * 3, baseline_per_seed=[0.0] * 3)
+    verdict = decide(RMSE, same, VerdictConfig(tol_rel=0.02, tol_abs={}))
+    assert verdict.reason is ReasonCode.IDENTICAL_VALUES
+    facts = judge_facts(
+        RMSE, verdict, unit=None, scale_factor=1.0, scale_note=None, confidence=0.95
+    )
+    assert "exactly the same value at every seed" in facts
+    assert "exactly the same value at every seed" in template_explanation(verdict, RMSE)

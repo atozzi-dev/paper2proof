@@ -667,3 +667,37 @@ def test_a_missing_delta_is_still_just_better() -> None:
     claim = tie(0.995).model_copy(update={"claimed_delta": None})
     assert decide(claim, shifted(-0.001), REPO_CFG).kind is VerdictKind.NOT_REPRODUCED
     assert decide(claim, shifted(0.001), REPO_CFG).kind is VerdictKind.REPRODUCED
+
+
+@pytest.mark.parametrize("scale", [Scale.FULL, Scale.REDUCED])
+@pytest.mark.parametrize("value", [0.0, 1.0, 0.91])
+def test_a_method_equal_to_its_baseline_at_every_seed_is_inconclusive(
+    scale: Scale, value: float
+) -> None:
+    """A-74. Distillation (production, 2026-12-29): an empty test set gave 0 errors to both
+    models. Two trained models never agree to the last bit at every seed: the script compares a
+    model with itself, or measures nothing."""
+    verdict = decide(relative(0.017), m(scale, [value] * 3, [value] * 3), CFG)
+    assert (verdict.kind, verdict.reason) == (
+        VerdictKind.INCONCLUSIVE,
+        ReasonCode.IDENTICAL_VALUES,
+    )
+    assert (verdict.mean, verdict.std) == (0.0, 0.0)  # the numbers are still reported
+
+
+def test_identical_values_that_differ_between_seeds_are_inconclusive_too() -> None:
+    verdict = decide(relative(0.017), m(Scale.FULL, BASE, BASE), CFG)
+    assert verdict.reason is ReasonCode.IDENTICAL_VALUES
+
+
+def test_one_seed_apart_is_judged_as_before() -> None:
+    method = [BASE[0] - 0.001, *BASE[1:]]
+    assert decide(relative(0.017), m(Scale.FULL, method, BASE), CFG).reason is not (
+        ReasonCode.IDENTICAL_VALUES
+    )
+
+
+def test_a_claimed_tie_may_measure_the_same_value() -> None:
+    tie = relative(0.0).model_copy(update={"reported_value": 0.91})
+    verdict = decide(tie, m(Scale.FULL, [0.91] * 3, [0.91] * 3), CFG)
+    assert verdict.reason is not ReasonCode.IDENTICAL_VALUES

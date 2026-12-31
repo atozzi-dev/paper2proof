@@ -833,6 +833,7 @@
           "IMPLAUSIBLE_GAP",
           "BASELINE_MISMATCH",
           "TIE_EXCEEDED",
+          "IDENTICAL_VALUES",
           "NOT_MEASURED"
         ],
         "title": "ReasonCode",

@@ -36,6 +36,7 @@ class ReasonCode(StrEnum):
     IMPLAUSIBLE_GAP = "IMPLAUSIBLE_GAP"  # ABSOLUTE, more than implausible_ratio times off
     BASELINE_MISMATCH = "BASELINE_MISMATCH"  # RELATIVE: our baseline did not reach the paper's
     TIE_EXCEEDED = "TIE_EXCEEDED"            # a claimed tie: the method was clearly better
+    IDENTICAL_VALUES = "IDENTICAL_VALUES"    # RELATIVE: method and baseline equal at every seed
     NOT_MEASURED = "NOT_MEASURED"  # set by VERDICT, never by decide()
 
 class Claim(BaseModel):
@@ -168,6 +169,7 @@ A claim whose `claimed_delta` is exactly 0 is a tie and has its own rule (A clai
 ```
 delta = claimed_delta or 0.0
 positive = ci_low > 0 and mean >= cfg.rho * delta
+if per_seed == baseline_per_seed: return INCONCLUSIVE(IDENTICAL_VALUES)   # at any scale; numbers still returned (A-74)
 own = mean(per_seed)                       # the method's own value, raw direction
 if scale == FULL and reported_value is not None and implausible_method(own, reported_value):
     return INCONCLUSIVE(IMPLAUSIBLE_GAP)   # numbers still returned; tolerance["method_mean"] = own
