@@ -111,6 +111,14 @@ async def test_content_of_the_control_plane_files(run: Run, signer: FakeSigner) 
     assert receipt["total_usd"] == pytest.approx(0.312)
 
 
+async def test_rows_of_the_datasets_never_go_in(run: Run, signer: FakeSigner) -> None:
+    """A-69: the description shown to the Coder quotes a row, which may be a person's."""
+    files = await _files(run, signer)
+    report = json.loads(files["env/provision_report.json"])
+    assert "dataset_schemas" not in report and report["data_archives"]
+    assert not any(b"Jane Doe" in data for data in files.values())
+
+
 async def test_the_paper_itself_never_goes_in(run: Run, signer: FakeSigner) -> None:
     files = await _files(run, signer)
     assert not any(p.endswith((".pdf", ".tex", ".png")) for p in files)

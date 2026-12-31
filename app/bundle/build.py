@@ -522,9 +522,13 @@ class Bundler:
         fallback = await self._artifact(f"{prefix}/gpu_fallback.json")
         if fallback is not None:  # A-47: why the GPU plan's run ran its CPU plan
             out.add_json("gpu_fallback.json", fallback)
-        report = await self._copy(
-            out, f"{prefix}/provision_report.json", "env/provision_report.json"
-        )
+        report = await self._artifact(f"{prefix}/provision_report.json")
+        if isinstance(report, dict):  # A-69: the description quotes a row of each dataset
+            report = {k: v for k, v in report.items() if k != "dataset_schemas"}
+        if report is None:
+            out.omit("env/provision_report.json", Reason.MISSING)
+        else:
+            out.add_json("env/provision_report.json", report)
         lock_sha = report.get("lock_sha256") if isinstance(report, dict) else None
         await self._bucket(
             ctx, out, "staging/lock.txt", "env/lock.txt", MAX_LOCK_BYTES, sha256=lock_sha

@@ -65,6 +65,13 @@ MAX_DATASET_BYTES = 20 * 2**30
 MAX_SMOKE_ROWS = 100_000
 MAX_SMOKE_BYTES = 50 * 2**20
 MAX_REPO_BYTES = 2**30
+MAX_SCHEMA_COLUMNS = 40  # what the report says of a dataset (A-69), as the control plane reads it
+DESCRIBE_TIMEOUT_S = 60.0
+DESCRIBE_MEMORY = 3 * 2**30  # address space of the child process: the job has 8 GB or more
+MAX_CELL_BYTES = 16 * 2**20
+READ_BUFFER = 2**20
+MAX_REPORT_WITH_SCHEMAS = 480 * 1024  # the control plane refuses a report over 512 KiB
+MAX_COLUMN_NAME, MAX_COLUMN_TYPE, MAX_SAMPLE_CHARS = 100, 200, 120
 MAX_REQUIREMENT_FILE = 64 * 1024
 MAX_REQUIREMENT_FILES = 10
 MAX_REQUIREMENT_CHARS = 128 * 1024  # all files together, in the report
@@ -648,7 +655,129 @@ def hf_fetch(  # pragma: no cover - runs in the image
     )
 
 
-def parquet_smoke(source: Path, dest: Path, rows: int) -> None:  # pragma: no cover - in image
+def _printable(text: str, limit: int) -> str:
+    """One line of plain text, shortened: it comes from the dataset and ends up in a prompt."""
+    clean = "".join(c if c.isprintable() else " " for c in text[: limit + 1])
+    return clean if len(clean) <= limit else clean[: limit - 3] + "..."
+
+
+def _sample(value: Any, depth: int = 0) -> str:
+    """A cell in a few characters: its structure matters, not its content."""
+    if isinstance(value, bytes):
+        kind = ""
+        if value.startswith(b"\x89PNG\r\n") and len(value) >= 24:
+            width, height = (int.from_bytes(value[i : i + 4], "big") for i in (16, 20))
+            kind = f", PNG {width}x{height}"
+        elif value.startswith(b"\xff\xd8\xff"):
+            kind = ", JPEG"
+        return f"<{len(value)} bytes{kind}>"
+    if isinstance(value, dict | list | tuple) and depth >= 3:
+        return "..."
+    if isinstance(value, dict):
+        fields = [f"{str(k)[:40]}: {_sample(v, depth + 1)}" for k, v in list(value.items())[:6]]
+        return "{" + ", ".join(fields) + ("}" if len(value) <= 6 else ", ...}")
+    if isinstance(value, list | tuple):  # a map is a list of pairs
+        items = ", ".join(_sample(v, depth + 1) for v in value[:3])
+        return f"[{items}]" if len(value) <= 3 else f"[{items}, ... {len(value)} items]"
+    return repr(value[:MAX_SAMPLE_CHARS] if isinstance(value, str) else value)
+
+
+def _named(batch: Any, name: str, occurrence: int) -> Any:
+    """A column of a batch or table read by name: `name` twice, or `name.x`, brings others."""
+    return batch.column([i for i, n in enumerate(batch.schema.names) if n == name][occurrence])
+
+
+def _first_cell(file: Any, name: str, occurrence: int) -> str:
+    """The first value of a column, shortened. One column at a time, in small reads."""
+    try:
+        for batch in file.iter_batches(batch_size=1, columns=[name]):
+            cell = _named(batch, name, occurrence).slice(0, 1)
+            if cell.nbytes > MAX_CELL_BYTES:  # as Python objects it could be many times that
+                return f"(a cell of {cell.nbytes // 2**20} MB)"
+            return _sample(cell[0].as_py())
+        return "(no rows)"
+    except Exception:  # a value Python cannot hold: the other columns are still described
+        return "(not shown)"
+
+
+def _smoke_values(file: Any, column: Any, occurrence: int) -> int | None:
+    """How many different values the subset has: only for what a class or category may be."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    kind = column.type
+    if not (pa.types.is_integer(kind) or pa.types.is_boolean(kind) or pa.types.is_string(kind)):
+        return None
+    try:
+        values = _named(file.read(columns=[column.name]), column.name, occurrence)
+        return int(pc.count_distinct(values, mode="only_valid").as_py())
+    except Exception:
+        return None
+
+
+def describe_parquet(source: Path, smoke: Path | None) -> dict[str, Any]:
+    """What the dataset's files hold (A-69): columns, types, one shortened cell of each, and how
+    the smoke subset cut from it differs. Read as data only."""
+    import pyarrow.parquet as pq
+
+    files = sorted(source.rglob("*.parquet"))
+    first = pq.ParquetFile(files[0], buffer_size=READ_BUFFER)
+    schema = first.schema_arrow
+    subset = pq.ParquetFile(smoke / "smoke.parquet") if smoke is not None else None
+    columns = []
+    for index, column in enumerate(list(schema)[:MAX_SCHEMA_COLUMNS]):
+        occurrence = schema.names[:index].count(column.name)
+        columns.append(
+            {
+                "name": _printable(column.name, MAX_COLUMN_NAME),
+                "type": _printable(str(column.type), MAX_COLUMN_TYPE),
+                "sample": _printable(_first_cell(first, column.name, occurrence), MAX_SAMPLE_CHARS),
+                "smoke_values": None
+                if subset is None
+                else _smoke_values(subset, column, occurrence),
+            }
+        )
+    return {
+        "name": source.name,
+        "files": len(files),
+        "rows": sum(pq.ParquetFile(path).metadata.num_rows for path in files),
+        "smoke_rows": None if subset is None else subset.metadata.num_rows,
+        "columns_total": len(schema),
+        "columns": columns,
+    }
+
+
+def describe_main(source: Path, smoke: Path | None) -> int:
+    """The child process of `_describe`: the description on stdout, in a bounded memory."""
+    with contextlib.suppress(ImportError):  # POSIX only: always there in the image
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (DESCRIBE_MEMORY, DESCRIBE_MEMORY))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    print(json.dumps(describe_parquet(source, smoke)))
+    return 0
+
+
+def _describe(
+    source: Path, smoke: Path | None, runner: Runner, env: dict[str, str], clock: Clock
+) -> list[dict[str, Any]]:
+    """The dataset's description, or none: a help for the Coder, never a reason to fail. In a
+    child process, so a file that needs too much memory or time, or crashes the parser, costs
+    its description and not the job, whose archives are already packed."""
+    argv = [sys.executable, "-I", str(Path(__file__).resolve()), "--describe", str(source)]
+    if smoke is not None:
+        argv += ["--describe-smoke", str(smoke)]
+    limit = min(DESCRIBE_TIMEOUT_S, clock.left() / 4)  # the upload and the report come after
+    if limit < 1:
+        return []
+    try:
+        return [json.loads(runner(argv, env=env, timeout=limit))]
+    except (subprocess.SubprocessError, OSError, ValueError) as err:
+        print(f"dataset not described: {type(err).__name__}", file=sys.stderr)
+        return []
+
+
+def parquet_smoke(source: Path, dest: Path, rows: int) -> None:
     """First `rows` rows of the downloaded parquet files: no dataset code is ever executed."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -675,8 +804,9 @@ def fetch_datasets(
     clock: Clock,
     fetch: Fetcher,
     smoke: SmokeBuilder,
-) -> list[dict[str, str]]:
-    """Returns [{name, sha256}] for each archive written under staging/data/."""
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """[{name, sha256}] for each archive written under staging/data/, and what the datasets
+    look like (A-69)."""
     archives: list[dict[str, str]] = []
     names = []
     for dataset in manifest.datasets:
@@ -699,9 +829,14 @@ def fetch_datasets(
             raise _fail("smoke subset over 50 MB: lower smoke_subset.rows")
         digest = _pack(dest, paths.staging / "data" / "smoke.tar.zst", runner, env, clock)
         archives.append({"name": "smoke", "sha256": digest})
+    schemas = []
+    subset_of = (manifest.smoke_dataset or "").replace("/", "__")
     for name in names:  # packed (and the smoke subset built): free the local disk
-        shutil.rmtree(paths.work / "data" / name, ignore_errors=True)
-    return archives
+        source = paths.work / "data" / name
+        subset = paths.work / "smoke" if name == subset_of else None
+        schemas += _describe(source, subset, runner, env, clock)
+        shutil.rmtree(source, ignore_errors=True)
+    return archives, schemas
 
 
 PHASE_OUTPUTS = {  # each phase replaces its own files only: a later attempt reuses the fetch's
@@ -748,7 +883,7 @@ def _fetch(
     smoke: SmokeBuilder,
 ) -> dict[str, Any]:
     repo = clone_repo(manifest, paths, runner, env, clock)
-    archives = fetch_datasets(manifest, paths, runner, env, clock, fetch, smoke)
+    archives, schemas = fetch_datasets(manifest, paths, runner, env, clock, fetch, smoke)
     return {
         "schema": "p2p.fetch-report/v1",
         "run_id": manifest.run_id,
@@ -760,7 +895,17 @@ def _fetch(
         "repo_sha256": repo.archive_sha256,
         "data_archives": archives,
         "smoke": manifest.smoke_dataset is not None,
+        "dataset_schemas": schemas,
     }
+
+
+def encode_report(report: dict[str, Any]) -> bytes:
+    """The report's bytes: without the datasets' descriptions when they would take it near the
+    size the control plane refuses."""
+    data = json.dumps(report, indent=1, ensure_ascii=False).encode("utf-8")
+    if len(data) > MAX_REPORT_WITH_SCHEMAS and report.get("dataset_schemas"):
+        return encode_report({**report, "dataset_schemas": []})
+    return data
 
 
 def provision(
@@ -794,9 +939,7 @@ def provision(
     else:
         report = _fetch(manifest, paths, runner, env, clock, fetch, smoke)
         name = "fetch_report.json"
-    (paths.staging / name).write_text(
-        json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8"
-    )
+    (paths.staging / name).write_bytes(encode_report(report))
     return report
 
 
@@ -846,7 +989,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--staging", default="/mnt/run/staging")
     parser.add_argument("--cache", default="/mnt/cache")
     parser.add_argument("--work", default="/work")
+    parser.add_argument("--describe", type=Path, help="internal: describe one dataset folder")
+    parser.add_argument("--describe-smoke", type=Path)
     args = parser.parse_args(argv)
+    if args.describe is not None:
+        return describe_main(args.describe, args.describe_smoke)
     paths = Paths(staging=Path(args.staging), cache=Path(args.cache), work=Path(args.work))
     try:
         manifest = validate_manifest(json.loads(Path(args.manifest).read_text(encoding="utf-8")))

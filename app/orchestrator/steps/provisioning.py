@@ -67,6 +67,10 @@ _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _DATASET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}(?:__[A-Za-z0-9][A-Za-z0-9_.-]{0,95})?$")
 _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 
+MAX_SCHEMA_COLUMNS = 40  # as the provisioner writes them (execution-contracts §5, A-69)
+_COLUMN_CHARS = {"name": 100, "type": 200, "sample": 120}
+MAX_COUNT = 10**12
+
 Parser = Callable[[bytes, str], "dict[str, Any] | None"]
 
 
@@ -97,6 +101,37 @@ def parse_packages_report(raw: bytes, run_id: str) -> dict[str, Any] | None:
     }
 
 
+def _count(value: object) -> int | None:
+    ok = isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_COUNT
+    return value if ok and isinstance(value, int) else None
+
+
+def _short(value: object, limit: int) -> str | None:
+    ok = isinstance(value, str) and len(value) <= limit and value.isprintable()
+    return value if ok and isinstance(value, str) else None
+
+
+def _dataset_schema(value: object) -> dict[str, Any] | None:
+    """What one dataset looks like (A-69), with every field checked: it comes from the
+    dataset's own bytes. None for anything out of shape; a bad column is left out."""
+    if not isinstance(value, dict):
+        return None
+    name, columns = value.get("name"), value.get("columns")
+    counts = {k: _count(value.get(k)) for k in ("files", "rows", "columns_total")}
+    if not isinstance(name, str) or not _DATASET.fullmatch(name) or not isinstance(columns, list):
+        return None
+    if None in counts.values():
+        return None
+    kept = []
+    for column in columns[:MAX_SCHEMA_COLUMNS]:
+        if not isinstance(column, dict):
+            continue
+        texts = {k: _short(column.get(k), limit) for k, limit in _COLUMN_CHARS.items()}
+        if None not in texts.values():
+            kept.append({**texts, "smoke_values": _count(column.get("smoke_values"))})
+    return {"name": name, **counts, "smoke_rows": _count(value.get("smoke_rows")), "columns": kept}
+
+
 def parse_fetch_report(raw: bytes, run_id: str) -> dict[str, Any] | None:
     """The fetch job's report, written next to untrusted inputs (repo, datasets): strict shape,
     or nothing; whitelisted fields only, never an overlay field. Pure, for the CPU pool."""
@@ -111,7 +146,7 @@ def parse_fetch_report(raw: bytes, run_id: str) -> dict[str, Any] | None:
     ):
         return None
     commit, archives = data.get("repo_commit"), data.get("data_archives")
-    datasets = data.get("datasets")
+    datasets, schemas = data.get("datasets"), data.get("dataset_schemas")
     return {  # later steps and bundles read these (through the provision report artifact)
         "repo": data.get("repo") is True,
         "repo_commit": commit if isinstance(commit, str) and _COMMIT.fullmatch(commit) else None,
@@ -131,6 +166,11 @@ def parse_fetch_report(raw: bytes, run_id: str) -> dict[str, Any] | None:
             and isinstance(a.get("name"), str)
             and _DATASET.fullmatch(a["name"])
             and _hex(a.get("sha256"))
+        ],
+        "dataset_schemas": [
+            schema
+            for s in (schemas if isinstance(schemas, list) else [])[:3]
+            if (schema := _dataset_schema(s)) is not None
         ],
     }
 
