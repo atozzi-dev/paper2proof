@@ -295,6 +295,22 @@ SCRIPT_USING_OLD_NAMES = (
 )
 
 
+def test_a_note_points_at_what_the_library_offers_when_the_runner_listed_it() -> None:
+    """A-73: KAN was told to remove `steps` from torch's train(), where pykan's loop is fit()."""
+    from app.orchestrator.coder_tools import error_hints
+
+    files = {"train.py": b"from kan import KAN\nmodel.train(data, steps=20)\n"}
+    stderr = (
+        "Traceback (most recent call last):\n"
+        "TypeError: Module.train() got an unexpected keyword argument 'steps'\n"
+        "p2p-help: torch.nn.modules.module.Module.train(mode=True)\n"
+        "p2p-help: in kan.MultKAN.MultKAN, this takes `steps`: fit(dataset, steps=100)\n"
+    )
+    (hint,) = error_hints(files, stderr)
+    assert "the p2p-help lines" in hint and "Remove the argument" not in hint
+    assert "fit" not in hint  # the lines themselves stay in the untrusted text
+
+
 def test_a_name_only_third_party_code_wrote_gets_no_note() -> None:
     """Smoke stderr can come from the paper's repository: a name the Coder never wrote never
     reaches it as a note (with any wording a repository could choose)."""

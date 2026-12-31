@@ -1,0 +1,190 @@
+"""What the installed library offers, after a smoke run's script failed on a call into it (A-73).
+
+images/runner/smoke.py copies this file as `sitecustomize.py` to a folder that comes first on the
+script's PYTHONPATH, so Python imports it before the script. It only adds an exception hook: the
+traceback is printed as always, then up to MAX_LINES lines that start with `p2p-help: `. They
+come from inside the untrusted script's process, so the control plane treats them as the rest of
+its stderr. Smoke runs only: the experiment itself never has this hook. Standard library only.
+"""
+
+from __future__ import annotations
+
+import sys
+
+MAX_LINES = 5
+MAX_CHARS = 780
+MAX_NAMES = 40
+_BINDING = (  # what Python says when a call does not match a signature
+    r"[\w.<>]+\(\) (?:got an unexpected keyword argument '(\w+)'|missing \d+ required |"
+    r"takes (?:from )?\d+ |takes no arguments|got multiple values for argument )"
+)
+
+
+def _names(mapping, wanted):
+    """Public names, those most like `wanted` first."""
+    import difflib
+
+    names = sorted({n for n in mapping if isinstance(n, str) and n.isidentifier() and n[0] != "_"})
+    if not wanted:
+        return names
+    words = set(wanted.lower().split("_"))
+    near = {n: difflib.SequenceMatcher(None, wanted, n).ratio() for n in names[:3000]}
+    shared = {n: len(words & set(n.lower().split("_"))) for n in names}
+    return sorted(names, key=lambda n: (-shared[n], -near.get(n, 0.0), n))
+
+
+def _signature(name, function):
+    import inspect
+
+    try:
+        signature = inspect.signature(function)
+    except (TypeError, ValueError):
+        return name
+    parameters = [
+        p.replace(annotation=inspect.Parameter.empty)
+        for i, p in enumerate(signature.parameters.values())
+        if not (i == 0 and p.name == "self")
+    ]
+    return name + str(inspect.Signature(parameters))
+
+
+def _ours(thing):
+    """Whether the Coder wrote it (its files are all in the script's folder) or Python did."""
+    import os
+
+    name = getattr(thing, "__module__", None) or getattr(thing, "__name__", None)
+    if name in (None, "builtins", "__main__"):
+        return True
+    where = getattr(sys.modules.get(name), "__file__", None)
+    return bool(where) and os.path.realpath(where).startswith(os.path.realpath(".") + os.sep)
+
+
+def _class_members(cls):
+    """A class's members by name, without those of its bases from other packages (every torch
+    network has torch.nn.Module's). Nothing is evaluated: a property stays a property."""
+    package = cls.__module__.split(".")[0]
+    members = {}
+    for base in reversed(cls.__mro__):
+        if base is cls or (
+            base.__module__.split(".")[0] == package and base.__module__ != "builtins"
+        ):
+            members.update(vars(base))
+    return members
+
+
+def _offers(owner, wanted):
+    """`owner has: a(x), b, c` for a module, or for the class of any other object."""
+    import types
+
+    if isinstance(owner, types.ModuleType):
+        title, names, members = owner.__name__, dir(owner), vars(owner)
+    else:
+        cls = owner if isinstance(owner, type) else type(owner)
+        members = names = _class_members(cls)
+        title = f"{cls.__module__}.{cls.__qualname__}"
+    ordered = _names(names, wanted)
+    shown = [
+        _signature(n, members[n]) if i < 3 and isinstance(members.get(n), types.FunctionType) else n
+        for i, n in enumerate(ordered[:MAX_NAMES])
+    ]
+    more = f", ... ({len(ordered)} in all)" if len(ordered) > MAX_NAMES else ""
+    return f"{title} has: {', '.join(shown)}{more}"
+
+
+def _called(trace):
+    """(owner, function) of the call the script's innermost frame was making, read again from
+    its names: `model.train(...)` gives the model and its train method."""
+    import ast
+    import itertools
+    import linecache
+    import os
+
+    here, found = os.path.realpath(".") + os.sep, None
+    while trace is not None:
+        if os.path.realpath(trace.tb_frame.f_code.co_filename).startswith(here):
+            found = trace
+        trace = trace.tb_next
+    if found is None:
+        return None, None
+    frame, code = found.tb_frame, found.tb_frame.f_code
+    first, last, start, end = next(
+        itertools.islice(code.co_positions(), found.tb_lasti // 2, None), (None,) * 4
+    )
+    if None in (first, last, start, end):
+        return None, None
+    lines = [linecache.getline(code.co_filename, n).encode() for n in range(first, last + 1)]
+    lines[-1] = lines[-1][:end]
+    lines[0] = lines[0][start:]
+    call = ast.parse(b"(" + b"".join(lines) + b")", mode="eval").body
+    if not isinstance(call, ast.Call):
+        return None, None
+
+    def value(node):
+        if isinstance(node, ast.Attribute):
+            return getattr(value(node.value), node.attr)
+        if isinstance(node, ast.Name):
+            scopes = (frame.f_locals, frame.f_globals, frame.f_builtins)
+            return next(scope[node.id] for scope in scopes if node.id in scope)
+        raise LookupError("not a plain name")
+
+    owner = value(call.func.value) if isinstance(call.func, ast.Attribute) else None
+    return owner, value(call.func)
+
+
+def _call_help(trace, unexpected):
+    import inspect
+    import types
+
+    owner, function = _called(trace)
+    if function is None or _ours(function):
+        return []
+    module = getattr(function, "__module__", None)
+    lines = [f"{module}.{_signature(getattr(function, '__qualname__', '?'), function)}"]
+    if owner is None or isinstance(owner, type):
+        return lines
+    is_module = isinstance(owner, types.ModuleType)
+    members = vars(owner) if is_module else _class_members(type(owner))
+    title = owner.__name__ if is_module else f"{type(owner).__module__}.{type(owner).__qualname__}"
+    for name in _names(members, None):
+        member = members[name]
+        if not unexpected or not isinstance(member, types.FunctionType):
+            continue
+        if unexpected in inspect.signature(member).parameters:
+            lines.append(f"in {title}, this takes `{unexpected}`: {_signature(name, member)}")
+    if not is_module:
+        others = _names(members, None)[:MAX_NAMES]
+        lines = [*lines[: MAX_LINES - 1], f"{title} also has: {', '.join(others)}"]
+    return lines
+
+
+def help_lines(error, trace):
+    import re
+    import types
+
+    if isinstance(error, ImportError):
+        module = sys.modules.get(error.name or "")
+        wanted = getattr(error, "name_from", None)
+        return [_offers(module, wanted)] if module and wanted and not _ours(module) else []
+    if isinstance(error, AttributeError):
+        owner = getattr(error, "obj", None)
+        if owner is None or not error.name:
+            return []
+        kind = owner if isinstance(owner, (types.ModuleType, type)) else type(owner)
+        return [] if _ours(kind) else [_offers(owner, error.name)]
+    if isinstance(error, TypeError) and (match := re.match(_BINDING, str(error))):
+        return _call_help(trace, match.group(1))
+    return []
+
+
+def _hook(kind, error, trace):
+    import contextlib
+
+    sys.__excepthook__(kind, error, trace)
+    with contextlib.suppress(Exception):  # a help only: the script's own error is printed
+        for line in help_lines(error, trace)[:MAX_LINES]:
+            text = "".join(c if c.isprintable() else " " for c in line)
+            text = text if len(text) <= MAX_CHARS else text[: MAX_CHARS - 3] + "..."
+            print("p2p-help: " + text, file=sys.stderr)
+
+
+sys.excepthook = _hook

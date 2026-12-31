@@ -639,10 +639,14 @@ def error_hints(files: dict[str, bytes], stderr: str) -> list[str]:
         owner = match.group(1).removesuffix(".__init__")
         if not written(match.group(2)) or defined(owner):
             return []
+        instead = (
+            "or it belongs to another method: use what the p2p-help lines at the end of stderr list"
+            if any(line.startswith("p2p-help: ") for line in lines)
+            else "Remove the argument, or pass what replaced it"
+        )
         return [
             f"note: {owner} in the installed version takes no `{match.group(2)}` argument: "
-            f"{_NEWER}. Remove the argument, or pass what replaced it; changing its value will "
-            "not help"
+            f"{_NEWER}. {instead[0].upper()}{instead[1:]}; changing its value will not help"
         ]
     if (match := _NO_ATTRIBUTE.match(last)) and match.group(2) not in _BUILTIN_TYPES:
         owner = match.group(1) or match.group(2)

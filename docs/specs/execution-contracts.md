@@ -190,6 +190,14 @@ branch. Every resolved dependency (not only the
 requested names) passes the denylist and the same typosquat check (§4 rule 4), except packages the runner image
 already provides.
 
+When a smoke run's script ends with an error about a call into an installed library (an argument
+or a name the library does not have), its stderr ends with up to 5 lines that start with
+`p2p-help: ` (A-73): the signature of what was called, the methods that do take the argument, or
+the names the module or class has. The runner adds them with an exception hook
+(`images/runner/library_help.py`, first on the script's `PYTHONPATH`), in the script's own
+process: they are untrusted, like the rest of stderr. The exec job has no such hook, and a runner
+from before A-73 adds nothing.
+
 The smoke manifest (`/etc/p2p/smoke.json`, CPU smoke jobs): `{schema: "p2p.smoke/v1", run_id,
 iteration, argv, timeout_s (≤ 240), workspace_sha256, nonce, archives[, smoke_folder]}`. `smoke_folder`
 (A-50) is the folder of the dataset the smoke subset was cut from (the provision report's first

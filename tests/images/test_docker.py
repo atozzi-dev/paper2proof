@@ -259,6 +259,42 @@ def test_the_fetch_phase_builds_a_smoke_subset_with_pyarrow() -> None:
     assert _run("p2p-provisioner", "-c", script, entrypoint="python").strip() == "64"
 
 
+HELP_SCRIPT = """
+import os, pathlib, shutil, subprocess, sys
+hooks, ws = pathlib.Path('/work/hooks'), pathlib.Path('/work/ws')
+hooks.mkdir(); ws.mkdir()
+shutil.copyfile('/opt/p2p/library_help.py', hooks / 'sitecustomize.py')
+(ws / 'train.py').write_text(sys.argv[1])
+env = {**os.environ, 'PYTHONPATH': str(hooks)}
+done = subprocess.run([sys.executable, 'train.py'], cwd=ws, env=env, capture_output=True, text=True)
+print(done.stderr)
+"""
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [  # errors the Coder made in production, on the libraries of the image
+        (
+            "from sklearn.linear_model import LogisticRegression as L\nL(multi_class='ovr')",
+            "LogisticRegression(penalty=",
+        ),
+        ("import torch\ntorch.special.ellipj(1, 2)", "torch.special has: "),
+        (
+            "import numpy as np\nnp.random.RandomState(0).integers(5)",
+            "RandomState has: random_integers",
+        ),
+        (
+            "import torch\nm = torch.nn.Linear(2, 2)\nm.train(steps=3)",
+            "torch.nn.modules.module.Module.train(mode=True)",
+        ),
+    ],
+)
+def test_a_failing_smoke_script_sees_what_the_library_offers(script: str, expected: str) -> None:
+    stderr = _run("p2p-runner-cpu", "-c", HELP_SCRIPT, script, entrypoint="python")
+    [first, *_] = [line for line in stderr.splitlines() if line.startswith("p2p-help: ")]
+    assert expected in first
+
+
 DESCRIBE_SCRIPT = """
 import json, os, pathlib, subprocess, sys, time
 sys.path.insert(0, '/opt/p2p')

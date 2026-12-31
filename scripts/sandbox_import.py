@@ -39,6 +39,7 @@ NON_TERMINAL = {"PENDING", "ASSIGNED", "EXECUTING"}
 # what the job command needs, run as the job runs it (root, then uid 10001 through setpriv)
 CHECK = (
     "test -r /opt/p2p/entrypoint.py && test -r /opt/p2p/harvest.py"
+    " && test -r /opt/p2p/library_help.py"
     " && command -v setpriv setsid timeout tail >/dev/null"
     " && install -d -m 0700 /root/p2p"
     ' && echo "uid $(setpriv --reuid=10001 --regid=10001 --clear-groups --no-new-privs id -u)"'
