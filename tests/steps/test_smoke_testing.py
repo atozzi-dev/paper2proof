@@ -306,12 +306,13 @@ async def test_finish_needs_a_passing_smoke_and_runs_are_capped(
     store: Store, tmp_path: Path
 ) -> None:
     ctx, artifacts = await _setup(store, tmp_path)
-    smoke = FakeSmokeExecutor([FAIL] * 8)
+    limit = ctx.limits.per_run.fix_iterations
+    smoke = FakeSmokeExecutor([FAIL] * limit)
     step, models = _step("finish_early_then_exhaust", artifacts, smoke, FakeRunStorage())
     with pytest.raises(P2PError) as err:
         await step.run(ctx)
     assert err.value.code is ErrorCode.SMOKE_EXHAUSTED
-    assert len(smoke.runs) == 8  # config/budgets.yaml per_run.fix_iterations
+    assert len(smoke.runs) == limit == 14  # config/budgets.yaml per_run.fix_iterations
     assert any("must pass right before finish" in r for r in _tool_results(models))
 
 
@@ -636,7 +637,7 @@ async def test_a_smoke_run_without_metrics_points_at_the_out_directory(
 ) -> None:
     ctx, artifacts = await _setup(store, tmp_path)
     no_metrics = PASS.model_copy(update={"metrics": None})
-    smoke = FakeSmokeExecutor([no_metrics] * 8)
+    smoke = FakeSmokeExecutor([no_metrics] * ctx.limits.per_run.fix_iterations)
     step, models = _step("finish_early_then_exhaust", artifacts, smoke, FakeRunStorage())
     with pytest.raises(P2PError):
         await step.run(ctx)
@@ -1610,7 +1611,7 @@ async def _fell_back(artifacts: LocalArtifactStore, *, fallback_seen: bool) -> N
     )
     artifacts.put_json(
         f"runs/{RUN}/workspace.json",
-        {"files": {}, "smoke_runs": 8, "searches": 0, "fallback": fallback_seen},
+        {"files": {}, "smoke_runs": 14, "searches": 0, "fallback": fallback_seen},
     )
 
 
@@ -1814,7 +1815,7 @@ async def test_a_debug_script_costs_no_smoke_run(store: Store, tmp_path: Path) -
     assert "printed under --smoke" in refused and "no smoke run was spent" in refused
     assert [argv[1] for _, argv, _ in smoke.runs] == ["train.py"]
     passed = _tool_results(models)[3]
-    assert "smoke runs left: 7 of 8" in passed  # the refusal spent nothing
+    assert "smoke runs left: 13 of 14" in passed  # the refusal spent nothing
 
 
 async def test_reading_the_smoke_subset_costs_no_smoke_run(store: Store, tmp_path: Path) -> None:
@@ -1974,7 +1975,7 @@ async def test_a_full_sandbox_disk_costs_no_smoke_run_the_first_time(
     first, second = _tool_results(models)[1:3]
     assert first.startswith("ERROR: the sandbox ran out of disk")
     assert "no smoke run was spent" in first and "write less" in first
-    assert "smoke runs left: 7 of 8" in second  # only the passing run counted
+    assert "smoke runs left: 13 of 14" in second  # only the passing run counted
 
 
 async def test_a_full_sandbox_disk_twice_in_a_row_stops_the_step(

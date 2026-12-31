@@ -216,6 +216,9 @@ def run(
             extract(staging / "data" / "smoke.tar.zst", data / folder, entry["sha256"])
         extract_workspace(out_dir / "workspace.tar", workspace, manifest["workspace_sha256"])
         (work / "home").mkdir(parents=True, exist_ok=True)
+        hooks = work / "hooks"  # the first on the script's path: library_help.py says why
+        hooks.mkdir(exist_ok=True)
+        shutil.copyfile(Path(__file__).with_name("library_help.py"), hooks / "sitecustomize.py")
     except (ContractError, OSError, subprocess.SubprocessError, Terminated) as err:
         reason = "terminated" if isinstance(err, Terminated) else str(err)[:500]
         return write_result(
@@ -225,7 +228,7 @@ def run(
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": str(work / "home"),
-        "PYTHONPATH": os.pathsep.join(str(p) for p in (overlay, repo, workspace)),
+        "PYTHONPATH": os.pathsep.join(str(p) for p in (hooks, overlay, repo, workspace)),
         "PYTHONUNBUFFERED": "1",
         "PYTHONIOENCODING": "utf-8",
         "P2P_DATA_DIR": str(data),

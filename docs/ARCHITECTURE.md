@@ -70,7 +70,7 @@ stateDiagram-v2
     AWAITING_APPROVAL --> PROVISIONING: approved
     AWAITING_APPROVAL --> CANCELLED: rejected / timeout
     PROVISIONING --> SMOKE_TESTING
-    SMOKE_TESTING --> SMOKE_TESTING: fix (at most 8)
+    SMOKE_TESTING --> SMOKE_TESTING: fix (at most 14)
     SMOKE_TESTING --> PROVISIONING: request_packages (at most 2)
     SMOKE_TESTING --> EXECUTING: smoke passed
     SMOKE_TESTING --> FAILED: fixes used up
@@ -120,7 +120,7 @@ sequenceDiagram
     User->>API: approve plan (above the threshold only)
     ORC->>JOB: CPU job (provision subnet)
     JOB->>S3: staging (wheels, data, repository)
-    loop at most 8 fixes
+    loop at most 14 attempts
         ORC->>JOB: smoke run, no network
         JOB-->>ORC: stdout / stderr / metrics
         ORC->>TF: Super: fix the code (tool calls)

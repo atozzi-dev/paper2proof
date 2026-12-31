@@ -17,7 +17,10 @@ per_run:
   cpu_instance_minutes: 90
   gpu_wait_s: 600
   gpu_when_cpu_estimate_over: 0.5
-  fix_iterations: 8
+  # Smoke runs the Coder may spend on one experiment (A-73; its turns are 5 per smoke run). One
+  # costs well under a cent: inference_usd is what bounds a run. With 8, medium papers ended on
+  # a chain of small coding errors, one per smoke run.
+  fix_iterations: 14
   package_requests: 2
   tavily_credits: 20
   # Seeds: the plan lists up to max_seeds; after the minimum (verdict.yaml min_seeds) the

@@ -15,10 +15,11 @@ UNTRUSTED_NOTICE = (
 # the same length and can't create a new occurrence.
 _NAME = re.compile(r"untrusted_document", re.IGNORECASE)
 # Unicode's Default_Ignorable_Code_Point characters outside Cf: the combining grapheme joiner,
-# Hangul fillers, Khmer inherent vowels, Mongolian and other variation selectors.
+# Hangul fillers, Khmer inherent vowels, Mongolian and other variation selectors, the
+# code points reserved for more of them, and the blank Braille pattern.
 _INVISIBLE = re.compile(
     "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u3164\ufe00-\ufe0f\uffa0"
-    "\U000e0100-\U000e01ef]"
+    "\u2065\u2800\ufff0-\ufff8\U000e0000-\U000e0fff]"
 )
 TRUNCATION_MARK = "\n[truncated]"
 
