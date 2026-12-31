@@ -269,6 +269,14 @@ claim's `key` looked like its baseline (`"<claim_id>: key <key>, baseline_key <k
 claim and key; the claim then measures what the last `finish` declared). An unmeasured claim gets an INCONCLUSIVE verdict with
 reason `NOT_MEASURED`, decided by code.
 
+**Forced finish (A-77).** The Coder's next call is forced to be `finish` when the script passed its
+last smoke run, has not changed since, and either 3 smoke runs passed since the last `finish`
+(`"passes"`; not while PyTorch warns that a loss broadcasts) or less than 20% of the run's token or
+inference cap is left (`"budget"`). Every check of `finish` applies; a refused one leaves the Coder
+free until its next smoke run, and so does a restart of the step. Forced by `"passes"`, a finish
+with unmeasured claims is refused. `smoke_result.json` keeps `finish_forced` and `loss_broadcast`,
+and the timeline shows the warning `FINISH_FORCED`.
+
 ### 6.1 The paper's setup (`Plan.setup`) and the effective scale
 
 `scale: FULL` is a fact code derives, never a label a model writes alone.

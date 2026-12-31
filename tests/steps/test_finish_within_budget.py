@@ -47,9 +47,14 @@ def _models(root: Path, turns: list[Turn]) -> FakeModelClient:
 
 
 async def _run(
-    store: Store, tmp_path: Path, turns: list[Turn], outcomes: list[SmokeResult], spent: float = 0
+    store: Store,
+    tmp_path: Path,
+    turns: list[Turn],
+    outcomes: list[SmokeResult],
+    spent: float = 0,
+    two_claims: bool = False,
 ) -> tuple[FakeModelClient, StepName]:
-    ctx, artifacts = await _setup(store, tmp_path / "a")
+    ctx, artifacts = await _setup(store, tmp_path / "a", two_claims=two_claims)
     if spent:
         amount = spent * ctx.limits.per_run.tokens_in
         held = await ctx.budget.check_and_reserve(RUN, SpendKind.TOKENS_IN, amount)
@@ -115,7 +120,7 @@ async def test_a_refused_finish_leaves_the_coder_free_to_fix_the_script(
     outcomes = [*[PASS] * (PASSES_BEFORE_FINISH - 1), lacking, PASS]
     models, after = await _run(store, tmp_path, turns, outcomes)
     assert after is StepName.EXECUTING
-    assert models.tool_choices[-4:] == [FINISH_NOW, "auto", "auto", FINISH_NOW]
+    assert models.tool_choices[-4:] == [FINISH_NOW, "auto", "auto", "auto"]
 
 
 async def test_a_passing_run_says_a_low_score_is_no_reason_to_rewrite(
@@ -163,4 +168,69 @@ async def test_the_smoke_runs_still_end_a_script_that_never_passes(
     turns = [t for n in range(15) for t in (_write(str(n)), SMOKE)]
     with pytest.raises(P2PError) as caught:
         await _run(store, tmp_path, turns, [FAIL] * 14)
+    assert caught.value.code is ErrorCode.SMOKE_EXHAUSTED
+
+
+# --- when finish must not be forced -------------------------------------------------------------
+
+
+async def test_a_restarted_step_is_not_forced_to_finish_blind(store: Store, tmp_path: Path) -> None:
+    """The history does not survive a restart: the Coder has not seen its script or its keys."""
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    smoke = FakeSmokeExecutor([PASS] * (PASSES_BEFORE_FINISH + 1))
+    rewrites = [t for n in range(PASSES_BEFORE_FINISH) for t in (_write(str(n)), SMOKE)]
+
+    def step(models: FakeModelClient) -> SmokeTestingStep:
+        return SmokeTestingStep(models, artifacts, FakeRunStorage(), lambda c, a, f: smoke)
+
+    with pytest.raises(IndexError):  # the process ends here
+        await step(_models(tmp_path / "m", rewrites)).run(ctx)
+    resumed = _models(tmp_path / "again", [SMOKE, DONE])
+    assert (await step(resumed).run(ctx)).next is StepName.EXECUTING
+    assert resumed.tool_choices == ["auto", FINISH_NOW]
+
+
+async def test_a_loss_that_broadcasts_is_not_forced_through(store: Store, tmp_path: Path) -> None:
+    wrong = PASS.model_copy(
+        update={
+            "stderr": "UserWarning: Using a target size (torch.Size([5])) that is different to "
+            "the input size (torch.Size([5, 1])). This will likely lead to incorrect results"
+        }
+    )
+    count = PASSES_BEFORE_FINISH + 1
+    turns = [*(t for n in range(count) for t in (_write(str(n)), SMOKE)), DONE]
+    models, _ = await _run(store, tmp_path, turns, [*[wrong] * (count - 1), PASS])
+    assert FINISH_NOW not in models.tool_choices[:-1]
+
+
+async def test_a_script_still_missing_a_claim_is_not_forced_through(
+    store: Store, tmp_path: Path
+) -> None:
+    name, finish = DONE
+    partial = (name, {**finish, "unmeasured": [{"claim_id": "c2", "reason": "not written yet"}]})
+    rewrites = [t for n in range(PASSES_BEFORE_FINISH) for t in (_write(str(n)), SMOKE)]
+    turns = [*rewrites, partial, _write("both"), SMOKE, partial]
+    outcomes = [PASS] * (PASSES_BEFORE_FINISH + 1)
+    models, after = await _run(store, tmp_path, turns, outcomes, two_claims=True)
+    assert after is StepName.EXECUTING  # said by the Coder itself, it is accepted
+    assert models.tool_choices[-4:] == [FINISH_NOW, "auto", "auto", "auto"]
+    [error] = [r for r in _results(models) if r.startswith("ERROR")]
+    assert "c2" in error and "write what measures" in error
+
+
+@pytest.mark.parametrize(("spent", "why"), [(0.85, "budget"), (0, None)])
+async def test_a_forced_finish_is_recorded(
+    store: Store, tmp_path: Path, spent: float, why: str | None
+) -> None:
+    await _run(store, tmp_path, [_write("1"), SMOKE, DONE], [PASS], spent=spent)
+    [path] = (tmp_path / "a").rglob("smoke_result.json")
+    assert json.loads(path.read_text("utf-8"))["finish_forced"] == why
+
+
+async def test_a_model_that_ignores_the_forced_call_stops_at_the_turn_limit(
+    store: Store, tmp_path: Path
+) -> None:
+    turns: list[Turn] = [_write("1"), SMOKE, *["prose"] * 80]
+    with pytest.raises(P2PError) as caught:
+        await _run(store, tmp_path, turns, [PASS], spent=0.85)
     assert caught.value.code is ErrorCode.SMOKE_EXHAUSTED

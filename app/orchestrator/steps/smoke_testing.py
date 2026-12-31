@@ -124,7 +124,7 @@ DETERMINISTIC = frozenset({"apply_patch", "write_file", "read_file"})
 # finish. After this many, or with this little of the model budget left, a passing script is
 # finished: the call is forced, and a finish that is refused leaves the Coder free to fix it.
 FINISH_NOW: ToolChoice = {"type": "function", "function": {"name": "finish"}}
-PASSES_BEFORE_FINISH = 3
+PASSES_BEFORE_FINISH = 3  # since the last finish
 FINISH_BELOW = 0.2  # of the run's token or inference cap: also what the later steps need
 _MODEL_KINDS = (SpendKind.TOKENS_IN, SpendKind.TOKENS_OUT, SpendKind.INFERENCE_USD)
 MAX_REVIEWS = 2  # A-74: the script the Coder finished, and once more if it then changed it
@@ -186,7 +186,7 @@ class _State:
         files = data.get("files")
         self.files: dict[str, str] = files if isinstance(files, dict) else {}
         self.smoke_runs = int(data.get("smoke_runs", 0))
-        self.passes = int(data.get("passes", 0))  # smoke runs that passed (A-77)
+        self.passes = int(data.get("passes", 0))  # smoke runs passed since a finish (A-77)
         self.fallback = data.get("fallback") is True  # the CPU plan's fresh start was given (A-47)
         self.searches = int(data.get("searches", 0))
         full = data.get("disk_full")  # A-51: full sandbox disks in a row, across restarts
@@ -610,10 +610,13 @@ class SmokeTestingStep:
         failed: tuple[str, str] | None = None  # the last call, if it failed
         usual: ToolChoice = "auto"
         forced: ToolChoice | None = None  # for the next turn only
-        refused = False  # a finish since the last smoke run: the Coder may have to fix something
+        # No forced finish until the next smoke run: after a refused one the Coder may have to fix
+        # something, and after a restart it has seen neither its script nor its metrics.
+        refused = state.tried()
         for _ in range(max_runs * TURNS_PER_RUN):
             messages = compact_history(messages)
-            if forced is None and not refused and await self._must_finish(ctx, ws, state):
+            why = None if forced or refused else await self._must_finish(ctx, ws, state)
+            if why is not None:
                 forced = FINISH_NOW
             choice, forced = forced or usual, None
             completion = await self._models.complete(
@@ -718,6 +721,14 @@ class SmokeTestingStep:
                     elif isinstance(args, RequestPackages):
                         return await self._request_packages(ctx, ws, state, args, save, plan)
                     elif isinstance(args, Finish):
+                        state.passes = 0  # refused, it gives the Coder as many tries again
+                        if why == "passes" and args.unmeasured:
+                            missing = ", ".join(u.claim_id for u in args.unmeasured)
+                            raise ToolError(
+                                f"the script does not measure {missing} yet: write what measures "
+                                "it and call run_smoke. If it cannot be tested here, call finish "
+                                "again unchanged"
+                            )
                         return await self._finish(
                             ctx,
                             ws,
@@ -728,6 +739,7 @@ class SmokeTestingStep:
                             plan.setup,
                             review if self._review else None,
                             _rows_of_the_only_split(plan, schemas),
+                            why,
                         )
                     else:  # pragma: no cover - parse_args only returns the types above
                         raise ToolError(f"unsupported tool {call.name}")
@@ -739,14 +751,21 @@ class SmokeTestingStep:
                 messages.append(Message(role="tool", tool_call_id=call.id, content=result))
         raise P2PError(ErrorCode.SMOKE_EXHAUSTED, "the Coder did not finish within its turns")
 
-    async def _must_finish(self, ctx: RunContext, ws: Workspace, state: _State) -> bool:
-        """Whether the script as it is passed its smoke run and it is time to finish (A-77)."""
+    async def _must_finish(self, ctx: RunContext, ws: Workspace, state: _State) -> str | None:
+        """Why it is time to finish the script as it is, which passed its last smoke run (A-77):
+        "budget" or "passes". A loss that broadcasts is known to be wrong: only the end of the
+        budget sends it on."""
         last = state.last_smoke
         if last is None or last.get("exit_code") != 0 or not last.get("metrics"):
-            return False
-        if state.passes < PASSES_BEFORE_FINISH and await _budget_left(ctx) >= FINISH_BELOW:
-            return False
-        return bool(last.get("workspace_sha256") == await ctx.run_cpu(_workspace_sha256, ws.files))
+            return None
+        if await _budget_left(ctx) < FINISH_BELOW:
+            why = "budget"
+        elif state.passes >= PASSES_BEFORE_FINISH and not last.get("broadcast"):
+            why = "passes"
+        else:
+            return None
+        same = last.get("workspace_sha256") == await ctx.run_cpu(_workspace_sha256, ws.files)
+        return why if same else None
 
     async def _run_smoke(
         self,
@@ -963,6 +982,7 @@ class SmokeTestingStep:
                 "provides it (the names can differ)"
             )
         state.last_smoke = None  # ran in the old environment: its ImportError is being fixed
+        state.passes = 0
         state.passed = None  # so did this one: only a script that passed in the new one may run
         await save()
         key = f"runs/{ctx.run_id}/package_request_{ctx.attempt}.json"
@@ -1106,6 +1126,7 @@ class SmokeTestingStep:
         setup: Sequence[SetupItem] = (),
         review: Callable[[dict[str, Any]], Awaitable[Review]] | None = None,
         rows: int | None = None,
+        forced: str | None = None,
     ) -> StepResult:
         if not args.measures:  # the Coder says nothing can be tested faithfully here
             _check_measures(claims, args, {}, state.difference_warned)  # each claim, once
@@ -1211,6 +1232,8 @@ class SmokeTestingStep:
             "files": sorted(ws.files),
             "workspace_sha256": last["workspace_sha256"],
             "smoke_runs": state.smoke_runs,
+            "finish_forced": forced,  # A-77: "passes" or "budget"
+            "loss_broadcast": last.get("broadcast") is not None,
             "stand_in_flags": state.stand_in_flags,
             "swap_hints": state.swap_hints,
             "setup": [record.model_dump(mode="json") for record in records],
@@ -1281,6 +1304,19 @@ class SmokeTestingStep:
                         "message": setup_line(record),
                     },
                 )
+        if body.get("finish_forced"):
+            why = "its model budget was nearly used up"
+            if body["finish_forced"] == "passes":
+                why = f"its script had passed {PASSES_BEFORE_FINISH} smoke runs"
+            wrong = ", and PyTorch warned that a loss or a metric got mismatched shapes"
+            await ctx.emit(
+                EventType.WARNING,
+                {
+                    "code": "FINISH_FORCED",
+                    "message": f"the Coder was told to stop changing the experiment: {why}"
+                    + (wrong if body.get("loss_broadcast") else ""),
+                },
+            )
         review = body.get("review")
         if review is not None and not review["answered"]:
             await ctx.emit(

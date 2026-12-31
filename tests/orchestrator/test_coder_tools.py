@@ -584,3 +584,42 @@ def test_an_error_in_the_coder_s_own_function_is_no_library_s() -> None:
         "ZeroDivisionError: division by zero\n"
     )
     assert error_hints({"train.py": _KAN, "mine.py": b"a\nb\nc\n"}, stderr) == []
+
+
+def _called(script: bytes, function: str, line: str) -> list[str]:
+    from app.orchestrator.coder_tools import error_hints
+
+    stderr = (
+        f'  File "/work/workspace/train.py", line 2, in <module>\n    m = f()\n'
+        f'  File "/usr/lib/lib.py", line 9, in {function}\n    {line}\nValueError: bad\n'
+    )
+    return error_hints({"train.py": script}, stderr)
+
+
+def test_a_call_at_the_top_of_the_script_is_found_too() -> None:
+    (hint,) = _called(b"import m\nm.fit(a=0, b=1)\n", "fit", "x = 1 / a")
+    assert "`a=0`" in hint and "`b" not in hint
+
+
+def test_a_constructor_is_blamed_only_when_it_is_the_only_call_of_the_line() -> None:
+    (hint,) = _called(b"import m\nm.Net(a=0)\n", "__init__", "x = 1 / a")
+    assert "`a=0`" in hint
+    assert _called(b"import m\nm.fit(other(a=0), b=1)\n", "__init__", "x = b / a") == []
+
+
+def test_a_library_s_inner_function_is_not_taken_for_the_call() -> None:
+    from app.orchestrator.coder_tools import error_hints
+
+    stderr = (
+        '  File "/work/workspace/train.py", line 2, in <module>\n    m.fit(a=0)\n'
+        '  File "/usr/lib/lib.py", line 9, in fit\n    run()\n'
+        '  File "/usr/lib/lib.py", line 3, in <lambda>\n    x = 1 / a\nValueError: bad\n'
+    )
+    assert error_hints({"train.py": b"import m\nm.fit(a=0)\n"}, stderr) == []
+
+
+def test_only_a_few_arguments_are_named() -> None:
+    names = [f"argument_{i}" for i in range(60)]
+    call = ", ".join(f"{n}=0" for n in names)
+    (hint,) = _called(f"import m\nm.fit({call})\n".encode(), "fit", f"f({', '.join(names[:40])})")
+    assert len(hint) < 500

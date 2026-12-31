@@ -680,7 +680,7 @@ def error_hints(files: dict[str, bytes], stderr: str) -> list[str]:
     return _argument_hint(files, lines)
 
 
-_LIBRARY_FRAME = re.compile(r'^File "([^"]{1,300})", line (\d{1,7}), in (\w{1,60})$')
+_LIBRARY_FRAME = re.compile(r'^File "([^"]{1,300})", line (\d{1,7}), in (\w{1,60}|<\w{1,20}>)$')
 
 
 def _argument_hint(files: dict[str, bytes], lines: list[str]) -> list[str]:
@@ -700,21 +700,26 @@ def _argument_hint(files: dict[str, bytes], lines: list[str]) -> list[str]:
     if tree is None:
         return []
     number, function = int(caller.group(2)), callee.group(3)
+    calls = {
+        node: getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and node.lineno <= number <= (node.end_lineno or node.lineno)
+    }
+    if function == "__init__":  # the class's name is not in the frame
+        meant = list(calls) if len(calls) == 1 else []
+        function = str(next(iter(calls.values()), ""))
+    else:
+        meant = [node for node, name in calls.items() if name == function]
     blamed: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
-        inside = node.lineno <= number <= (node.end_lineno or node.lineno)
-        if inside and function in (name, "__init__"):
-            for keyword in node.keywords:
-                argument = keyword.arg
-                if argument is not None and argument in failing and len(argument) <= 60:
-                    blamed[argument] = f"`{argument}{_plain_value(keyword.value)}`"
-    if not blamed:
+    for keyword in (k for node in meant for k in node.keywords):
+        argument = keyword.arg
+        if argument is not None and argument in failing and len(argument) <= 60:
+            blamed[argument] = f"`{argument}{_plain_value(keyword.value)}`"
+    if not blamed or len(function) > 60:
         return []
+    named = ", ".join(list(blamed.values())[:5])
     return [
-        f"note: the library's line that failed uses {', '.join(blamed.values())} of your call of "
+        f"note: the library's line that failed uses {named} of your call of "
         f"`{function}`. Check first what the library expects there; the rest of the script is "
         "not what failed"
     ]
