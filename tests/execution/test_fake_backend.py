@@ -112,6 +112,14 @@ def test_job_spec_rejects_unsafe_specs(overrides: dict[str, object]) -> None:
         spec(**overrides)
 
 
+def test_a_shard_name_is_for_exec_jobs_only() -> None:
+    """A-67: `p2p-exec-<slug>-<attempt>-<k>` for one of an attempt's parallel jobs."""
+    assert spec(name=job_name(JobKind.EXEC, RUN, 1, shard=2)).name.endswith("-1-2")
+    for name in (f"p2p-smoke-{RUN[2:]}-1-2", f"p2p-exec-{RUN[2:]}-1-0", f"p2p-exec-{RUN[2:]}-1-12"):
+        with pytest.raises(ValidationError):
+            spec(name=name, kind=JobKind(name.split("-")[1]))
+
+
 def test_env_allowlist_accepts_runner_variables() -> None:
     env = {
         "PYTHONUNBUFFERED": "1",

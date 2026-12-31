@@ -173,6 +173,10 @@ planned; the run then reports `REPRODUCED_AT_REDUCED_SCALE` or `INCONCLUSIVE` ho
 **Invariant 1** holds: model and paper code runs only inside Sandboxes. The host only uploads
 bytes and parses the harvested tar as untrusted data.
 
+**Seeds in parallel (A-67).** `per_run.cpu_parallel` Sandboxes may run one attempt's seeds at
+once (execution-contracts §7.2). It ships at 1. Before raising it, compare a day of runs with
+the Sandboxes invoice: the operations' `cost` field over-reports (docs/spikes/RESULTS.md).
+
 ## GPU when needed (`P2P_EXEC_BACKEND=auto`, A-47)
 
 **Why.** A paper whose experiment does not fit 30 minutes on 4 vCPUs ends reduced or
@@ -208,8 +212,9 @@ With `auto` GPU jobs run on demand only (`P2P_GPU_PREEMPTIBLE=false` is required
 `est_cost_max_usd` stays an upper bound; the fallback starts only on a creation the platform
 finished unsuccessfully, never on an uncertain one or on an error while polling.
 
-**Budget.** The ledger keeps one kind of experiment minutes (`gpu_minutes`, the per-run cap, 60);
-a CPU target is bounded by `budget_seconds ≤ cpu_minutes × 60`. A GPU run's money goes to
+**Budget.** The ledger keeps the experiment minutes on a GPU (`gpu_minutes`, the per-run cap, 60)
+apart from those in Sandboxes (`cpu_instance_minutes`, 90, counted for each parallel job, A-67);
+a CPU job is bounded by `budget_seconds ≤ cpu_minutes × 60`. A GPU run's money goes to
 `cloud_usd` at the platform's price, under the daily cap (15 USD).
 
 ## Settings

@@ -1534,6 +1534,11 @@ def test_the_coder_is_told_where_the_full_run_executes() -> None:
     assert "NVIDIA L40S" in gpu and "torch.cuda.is_available()" in gpu
     assert "cuda" not in cpu and "executes on CPU" in cpu
     assert "{{" not in gpu + cpu
+    # A-67: with seeds in parallel each one has nearly the whole budget, still with a deadline
+    parallel = coder_system_prompt(8, ExecTarget.CPU, cpu_parallel=3)
+    assert "at the same time, each on its own machine" in parallel and "cuda" not in parallel
+    assert "`$P2P_SEED_DEADLINE`" in parallel and "equal share" not in parallel
+    assert coder_system_prompt(8, ExecTarget.GPU, cpu_parallel=3) == gpu
 
 
 async def _fell_back(artifacts: LocalArtifactStore, *, fallback_seen: bool) -> None:

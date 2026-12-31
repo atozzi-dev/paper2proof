@@ -14,10 +14,10 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.events import CostUpdatePayload, EventType
 from app.observability import metrics
@@ -38,11 +38,14 @@ class SpendKind(StrEnum):
     INFERENCE_USD = "inference_usd"
     CLOUD_USD = "cloud_usd"
     GPU_MINUTES = "gpu_minutes"
+    CPU_INSTANCE_MINUTES = "cpu_instance_minutes"  # Sandboxes exec jobs, each one counted
     TAVILY_CREDITS = "tavily_credits"
 
 
 # The kill switch stops new cloud spend; model calls of runs already in flight still pass.
-KILL_SWITCH_KINDS = frozenset({SpendKind.CLOUD_USD, SpendKind.GPU_MINUTES})
+KILL_SWITCH_KINDS = frozenset(
+    {SpendKind.CLOUD_USD, SpendKind.GPU_MINUTES, SpendKind.CPU_INSTANCE_MINUTES}
+)
 # Money a run spends: committing it shows the run's cost in the UI (cost.update).
 COST_KINDS = frozenset({SpendKind.INFERENCE_USD, SpendKind.CLOUD_USD})
 
@@ -69,6 +72,10 @@ class PerRunLimits(_Strict):
     gpu_minutes: float = Field(gt=0)  # a GPU run's experiment minutes (and the ledger's cap)
     # a CPU (Sandboxes) run's experiment minutes (A-47); a Sandbox lives 60 min: watchdog + 2
     cpu_minutes: float = Field(gt=0, le=53)
+    # A-67: how many Sandboxes run a CPU experiment's seeds at once, each up to cpu_minutes,
+    # and the cap on the minutes of all of them (the ledger's)
+    cpu_parallel: int = Field(ge=1, le=5)
+    cpu_instance_minutes: float = Field(gt=0)
     # a GPU job still queued by then falls back (at most the platform timeout's queue allowance)
     gpu_wait_s: int = Field(ge=60, le=1200)
     gpu_when_cpu_estimate_over: float = Field(gt=0, le=1)  # of cpu_minutes: needs a GPU
@@ -79,6 +86,17 @@ class PerRunLimits(_Strict):
     # starts one more only while it fits seed_target_s (elapsed time only, never the values).
     max_seeds: int = Field(ge=3, le=20)
     seed_target_s: int = Field(ge=60, le=1800)
+
+    @model_validator(mode="after")
+    def _instances_fit(self) -> Self:
+        if self.cpu_total_minutes > self.cpu_instance_minutes:
+            raise ValueError("cpu_parallel x cpu_minutes must fit cpu_instance_minutes")
+        return self
+
+    @property
+    def cpu_total_minutes(self) -> float:
+        """The experiment minutes a CPU plan may use, over every parallel Sandbox (A-67)."""
+        return self.cpu_minutes * self.cpu_parallel
 
 
 class GlobalLimits(_Strict):

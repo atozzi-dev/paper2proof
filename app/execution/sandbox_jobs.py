@@ -23,11 +23,12 @@ import re
 import secrets
 import stat
 import tarfile
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Hashable
 from concurrent.futures import Executor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from pydantic import SecretStr, ValidationError
@@ -91,7 +92,7 @@ CAPS = {
     "smoke": {"result.json": 256 * KiB},
 }
 _OUT_DIR = re.compile(r"^/mnt/run/[a-z0-9][a-z0-9/_.-]{0,120}$")
-_NAME = re.compile(r"^p2p-(smoke|exec)-[0-9a-z]{26}-[0-9]{1,4}$")
+_NAME = re.compile(r"^p2p-(smoke|exec)-[0-9a-z]{26}-[0-9]{1,4}(?:-[1-9])?$")  # -<k>: A-67
 _MARKER = re.compile(r"^[0-9a-f]{32}$")
 _DROP = "--reuid=10001 --regid=10001 --clear-groups"
 _STATES = {
@@ -249,6 +250,20 @@ def _json_dict(response: httpx.Response, what: str) -> dict[str, Any]:
     return body
 
 
+async def _in_thread[T](work: Callable[..., T], *args: Any) -> T:
+    """asyncio.to_thread that waits for its thread even when cancelled (A-67: one parallel
+    job's error cancels the others). For work on a descriptor the caller closes: closed under
+    the thread, its number may already be another file's."""
+    task = asyncio.ensure_future(asyncio.to_thread(work, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():  # a shutdown may cancel this again
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait([task])
+        raise
+
+
 def _hash_fd(fd: int, size: int) -> str:
     """sha256 of the first `size` bytes of `fd` from its start (blocking: call it in a thread)."""
     os.lseek(fd, 0, os.SEEK_SET)
@@ -294,6 +309,9 @@ class SandboxesJobBackend:
         self._sleep = sleep
         self._hashes: dict[tuple[int, int, int, int], str] = {}  # (dev, ino, size, mtime) -> sha
         self._locks: dict[str, asyncio.Lock] = {}
+        # one upload at a time per file: parallel jobs share inputs of gigabytes (A-67). An
+        # entry lives only while someone holds or waits for its lock.
+        self._sending: WeakValueDictionary[Hashable, asyncio.Lock] = WeakValueDictionary()
 
     def bind_cpu_pool(self, pool: Executor | None) -> None:
         """The runtime's process pool, for parsing harvests (invariant 12)."""
@@ -402,15 +420,26 @@ class SandboxesJobBackend:
 
     async def _upload_bytes(self, data: bytes) -> str:
         sha = await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())
-        return await self._known(sha) or await self._retrying(lambda: self._send(data, sha), sha)
+        async with self._one_at_a_time(sha):
+            found = await self._known(sha)
+            return found or await self._retrying(lambda: self._send(data, sha), sha)
+
+    def _one_at_a_time(self, key: Hashable) -> asyncio.Lock:
+        return self._sending.setdefault(key, asyncio.Lock())
 
     async def _upload_local(self, fd: int) -> str:
         info = os.fstat(fd)
         if info.st_size > MAX_LOCAL_INPUT:
             raise JobBackendError(f"a run input is larger than {MAX_LOCAL_INPUT} bytes")
         key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        async with self._one_at_a_time(key):  # the others then find it by its digest
+            return await self._upload_file(fd, info, key)
+
+    async def _upload_file(
+        self, fd: int, info: os.stat_result, key: tuple[int, int, int, int]
+    ) -> str:
         cached = self._hashes.get(key)  # an overlay is sent once, then every smoke iteration
-        sha = cached if cached else await asyncio.to_thread(_hash_fd, fd, info.st_size)
+        sha = cached if cached else await _in_thread(_hash_fd, fd, info.st_size)
         self._hashes[key] = sha
         found = await self._known(sha)
         if found:
@@ -423,16 +452,22 @@ class SandboxesJobBackend:
                 os.lseek(fd, 0, os.SEEK_SET)
                 left = info.st_size
                 while left > 0:
-                    chunk = await asyncio.to_thread(os.read, fd, min(CHUNK, left))
+                    chunk = await _in_thread(os.read, fd, min(CHUNK, left))
                     if not chunk:  # shorter than hashed: never a transient failure
                         raise JobBackendError("a run input changed during its upload")
                     sent.update(chunk)
                     left -= len(chunk)
                     yield chunk
 
-            uuid = await self._send(chunks(), sha, info.st_size)
-            if sent.hexdigest() != sha:  # rewritten between the hash and the send
-                raise JobBackendError("a run input changed during its upload")
+            try:
+                uuid = await self._send(chunks(), sha, info.st_size)
+                if sent.hexdigest() != sha:  # rewritten between the hash and the send
+                    raise JobBackendError("a run input changed during its upload")
+            except _Transient:
+                raise
+            except JobBackendError:
+                self._hashes.pop(key, None)  # hashed again next time: the digest may be wrong
+                raise
             return uuid
 
         return await self._retrying(send, sha)

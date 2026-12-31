@@ -19,6 +19,7 @@ from app.execution.backend import JobBackend, JobHandle, JobKind, JobState
 from app.execution.job_smoke import SMOKE_PLATFORM, SMOKE_PRESET
 from app.execution.naming import bucket_name
 from app.execution.nebius_backend import platform_timeout
+from app.execution.sandbox_jobs import SANDBOX_PLATFORM, SANDBOX_PRESET
 from app.models.pricing import CloudPrices
 from app.observability import metrics
 from app.orchestrator.budget import Budget, SpendKind
@@ -44,7 +45,8 @@ BUCKET_MAX_AGE = timedelta(hours=24)
 GATEWAY_IDLE_MINUTES = 30
 GATEWAY_STEPS = frozenset({StepName.PROVISIONING, StepName.SMOKE_TESTING, StepName.EXECUTING})
 METRIC = "p2p_reaper_actions_total"
-_OUR_JOB = re.compile(r"^p2p-(prov|fetch|exec|smoke)-([0-9a-z]{26})-[0-9]{1,4}$")
+# `-<k>`: one of an exec attempt's parallel jobs (A-67)
+_OUR_JOB = re.compile(r"^p2p-(prov|fetch|exec|smoke)-([0-9a-z]{26})-[0-9]{1,4}(?:-[1-9])?$")
 _RUN_BUCKET = re.compile(r"^p2p-run-([0-9a-z]{26})$")
 
 
@@ -168,6 +170,8 @@ class Reaper:
         if run is not None and run.status.is_terminal and record is None:
             # Submitted, then the control plane died before record_job: record it so the ledger
             # pass charges it (never zero). An active run records it itself when it resumes.
+            knows = getattr(self._jobs, "knows", None)
+            in_sandbox = knows is not None and await knows(handle.name)
             await self._store.record_job(
                 run_id,
                 kind,
@@ -176,6 +180,8 @@ class Reaper:
                 bucket_name(run_id),
                 deadline=_aware(created) + FALLBACK_WATCHDOG,
                 at=_aware(created),
+                platform=SANDBOX_PLATFORM if in_sandbox else None,
+                preset=SANDBOX_PRESET if in_sandbox else None,
             )
         if run is None or run.status.is_terminal:  # nobody watches it, and it mounts rw
             await self._cancel(handle, "job_cancelled_orphan", actions)
@@ -238,7 +244,9 @@ class Reaper:
             (record.run_id, day, SpendKind.CLOUD_USD.value, cost)
         ]
         if gpu:
-            ledger.append((record.run_id, day, SpendKind.GPU_MINUTES.value, elapsed_s / 60))
+            cpu = record.platform == SANDBOX_PLATFORM
+            minutes = SpendKind.CPU_INSTANCE_MINUTES if cpu else SpendKind.GPU_MINUTES
+            ledger.append((record.run_id, day, minutes.value, elapsed_s / 60))
         settled = await self._store.settle_job(
             record.name,
             state.value,

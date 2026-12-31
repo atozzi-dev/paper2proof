@@ -566,3 +566,34 @@ async def test_a_gpu_cap_that_cuts_the_bill_is_logged(
             ctx, _spec(), usd_per_hour=1.0, poll_s=30, clock=clock, sleep=clock.sleep, gpu=True
         )
     assert any("GPU time capped" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("refusals", [1, 2])
+async def test_a_refused_cancel_never_spares_the_other_jobs(store: Store, refusals: int) -> None:
+    """A-67: parallel jobs. The refused one gets a second try, and only then an error."""
+    from app.orchestrator.steps.jobs import stop_jobs
+
+    names = [f"{NAME}-{k}" for k in (1, 2, 3)]
+    tried: list[str] = []
+
+    class Refuses(FakeJobBackend):
+        async def cancel(self, handle: JobHandle) -> None:
+            tried.append(handle.name)
+            if handle.name == names[0] and tried.count(handle.name) <= refusals:
+                raise JobStatusUnavailable("503")
+            await super().cancel(handle)
+
+    backend = Refuses(final_state=R)
+    ctx = await _ctx(store, backend)
+    for name in names:
+        await backend.submit(_spec().model_copy(update={"name": name}))
+    clock = Clock()
+    stop = stop_jobs(ctx, "p2p-exec-", poll_s=30, sleep=clock.sleep, clock=clock)
+    if refusals == 1:
+        assert await stop is True
+        assert sorted(backend.cancelled) == names
+    else:
+        with pytest.raises(JobStatusUnavailable):
+            await stop
+        assert backend.cancelled == names[1:]
+    assert tried == [*names, names[0]]

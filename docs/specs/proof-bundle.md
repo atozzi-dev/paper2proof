@@ -30,7 +30,10 @@ bundle/
 ├── code/workspace.tar               # the exact workspace the GPU job ran (checked against workspace_sha256)
 ├── code/smoke_result.json           # entrypoint, args, smoke metrics of the last passing smoke run
 ├── code/exec_manifest_<attempt>.json  # the manifest each GPU job received
+├── code/exec_manifest_<attempt>_<k>.json  # seeds in parallel (A-67): the manifest job k received
 ├── results/<attempt>/results.json   # runner output (untrusted, as read back)
+├── results/<attempt>/shard-<k>/     # A-67: job k's own files; results.json above is then the
+│                                    # control plane's merge of them, by seed
 ├── results/<attempt>/{stdout.log, stderr.log, env.json}
 ├── results/<attempt>/execution.json # how the job ended (control plane)
 ├── results/<attempt>/analysis.json  # measurements built from results.json (control plane)
@@ -145,6 +148,8 @@ attempt (`results/3/`):
   `--seeds <the seeds the judged job ran>` after the image, so a slower or faster machine
   replays the same seeds; a manifest without it gets no flag (its runner image predates it).
 - Results land in `<staging dir>/results/<attempt>/results.json`.
+- An attempt that ran its seeds in parallel (A-67) is replayed one job after another, each with
+  the manifest that job received; its results land in `results/<attempt>/shard-<k>/`.
 
 ## 7. Content rules
 

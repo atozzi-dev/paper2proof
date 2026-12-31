@@ -10,6 +10,8 @@ minutes, up to 3 times, then once on gpu-l40s-d; with no capacity on either the 
 without a job (INCONCLUSIVE/CAPACITY), see execution-contracts §8.
 A job the platform accepts but keeps queued past QUEUE_CAP_S (S4: no error, just waiting) is
 cancelled and the attempt ends the same way: its deterministic name is taken by then.
+With `cpu_parallel` over 1 a CPU attempt splits its seeds over that many Sandboxes, watched
+together; each leaves its own results for ANALYZING to join (execution-contracts §7.2, A-67).
 `live.log` is read from the bucket while the job runs and shown as `job.log` events: it is
 written next to untrusted code, so it is only ever displayed, truncated.
 """
@@ -67,6 +69,7 @@ from app.orchestrator.budget import BudgetExceeded, KillSwitchActive, SpendKind
 from app.orchestrator.context import RunContext
 from app.orchestrator.fallback import fallback_key
 from app.orchestrator.fsm import StepResult
+from app.orchestrator.shards import seed_share, shard_leaf, shard_manifests
 from app.orchestrator.steps.common import active_plan, output_of, planned_claims
 from app.orchestrator.steps.jobs import QUEUE_CAP_S, JobOutcome, run_job, stop_jobs, utcnow
 from app.orchestrator.steps.planning import MIN_SEEDS
@@ -77,9 +80,6 @@ log = logging.getLogger(__name__)
 
 EXEC_MARGIN_S = 300  # watchdog = budget_seconds + margin (execution-contracts §8)
 MIN_BUDGET_S = 60  # schemas/manifest.schema.json
-MIN_SEED_SECONDS = 60  # schemas/manifest.schema.json seed_seconds (A-65)
-SETUP_ALLOWANCE_S = 60  # the runner's setup (extraction, inventory) spends the same budget
-SEED_KILL_S = 40  # a killed seed's grace (30 s) and log joins (2 x 5 s), in the runner
 MAX_BUDGET_S = 3600  # the schema's bound: an hour on the GPU; on CPU, cpu_minutes (A-47)
 MAX_ATTEMPTS = 2  # the first job and one on-demand retry after a preemption
 FALLBACK_ATTEMPT = MAX_ATTEMPTS + 1  # the CPU plan's job after a GPU fallback (A-47)
@@ -213,10 +213,11 @@ def exit_info(raw: bytes) -> tuple[str | None, float | None]:
 class _LiveLog:
     """Turns new live.log lines into job.log events (display only: never raises)."""
 
-    def __init__(self, ctx: RunContext, storage: RunStorage, key: str) -> None:
+    def __init__(self, ctx: RunContext, storage: RunStorage, key: str, label: str = "") -> None:
         self._ctx = ctx
         self._storage = storage
         self._key = key
+        self._label = label  # which of the attempt's parallel jobs wrote the lines (A-67)
         self._shown: list[str] = []
 
     async def __call__(self) -> None:
@@ -230,8 +231,9 @@ class _LiveLog:
             fresh = new_lines(self._shown, lines)
             self._shown = lines
             if fresh:
+                shown = [f"{self._label}{line}" for line in fresh[-MAX_LINES:]]
                 await self._ctx.emit(
-                    EventType.JOB_LOG, {"kind": JobKind.EXEC.value, "lines": fresh[-MAX_LINES:]}
+                    EventType.JOB_LOG, {"kind": JobKind.EXEC.value, "lines": shown}
                 )
         except Exception:
             log.debug("live.log not shown", extra={"run_id": self._ctx.run_id}, exc_info=True)
@@ -290,10 +292,11 @@ class ExecutingStep:
     async def _json(self, key: str) -> Any:
         return await asyncio.to_thread(self._artifacts.get_json, key)
 
-    async def _created(self, ctx: RunContext, attempt: int) -> bool:
-        """Whether the attempt's job may have been created: recorded, known to a backend (a
-        Sandboxes spawn intent), or listed by its name. Fails closed: a listing error says yes."""
-        name = job_name(JobKind.EXEC, ctx.run_id, attempt)
+    async def _created(self, ctx: RunContext, attempt: int, shard: int | None = None) -> bool:
+        """Whether the attempt's job (or one of its parallel jobs) may have been created:
+        recorded, known to a backend (a Sandboxes spawn intent), or listed by its name. Fails
+        closed: a listing error says yes."""
+        name = job_name(JobKind.EXEC, ctx.run_id, attempt, shard)
         if await ctx.store.get_job(name) is not None:
             return True
         knows = getattr(ctx.jobs, "knows", None)
@@ -328,13 +331,18 @@ class ExecutingStep:
             gpu=config.exec_platform != SANDBOX_PLATFORM,
         )
 
+    async def _minutes_spent(self, ctx: RunContext) -> float:
+        """The run's experiment minutes so far: on a GPU, and in Sandboxes."""
+        gpu = await ctx.budget.run_spend(ctx.run_id, SpendKind.GPU_MINUTES)
+        return gpu + await ctx.budget.run_spend(ctx.run_id, SpendKind.CPU_INSTANCE_MINUTES)
+
     async def _budget_seconds(self, ctx: RunContext, plan: Plan, where: _Where) -> int | None:
         """The planned GPU time, within what the run's GPU minutes still allow (the watchdog
         margin included); None when not even the minimum fits. In Sandboxes (CPU, cents per
         hour) the run's whole allowance: the Planner's estimate is a guess, and a job that
         outlives it ends the run without enough seeds (KAN, eval set B)."""
         limits = ctx.limits.per_run
-        spent = await ctx.budget.run_spend(ctx.run_id, SpendKind.GPU_MINUTES)
+        spent = await self._minutes_spent(ctx)
         if where.gpu:  # A-47: up to an hour, within the plan's estimate
             allowance, cap = limits.gpu_minutes, MAX_BUDGET_S
             planned = max(math.ceil(plan.gpu_minutes_est * 60), MIN_BUDGET_S)
@@ -386,6 +394,14 @@ class ExecutingStep:
             stored = None
         if stored is not None:
             digest = where.runner_image.rsplit("@", 1)[1]
+            shards = await self._shards(ctx, attempt, where)
+            if shards and where.gpu:  # its Sandboxes jobs would run with nobody watching
+                raise P2PError(
+                    ErrorCode.INTERNAL_ERROR,
+                    "the exec backend changed while the run's parallel jobs were running",
+                )
+            if shards:  # what its first job runs
+                return stored.model_copy(update={"image_digest": shards[0].image_digest})
             if stored.image_digest == digest or await self._created(ctx, attempt):
                 return stored  # what its job received
             # kept before a deploy changed the runner, and no job yet: the job will run the new
@@ -400,11 +416,9 @@ class ExecutingStep:
         claims = _claim_specs(await planned_claims(ctx, plan), smoke)
         archives = await self._archives(ctx, plan)
         min_seeds = min(MIN_SEEDS, len(plan.seeds))
-        # A-65: in Sandboxes (CPU) each of the minimum seeds gets an equal share of the budget,
-        # so one heavy seed cannot spend it all, even if every one is killed at its limit; on
-        # GPUs the budget is planned per run
-        share = (budget - SETUP_ALLOWANCE_S) // min_seeds - SEED_KILL_S
-        seed_seconds = share if not where.gpu and share >= MIN_SEED_SECONDS else None
+        # A-65: in Sandboxes (CPU) each of the minimum seeds gets an equal share of the budget;
+        # on GPUs the budget is planned per run
+        seed_seconds = None if where.gpu else seed_share(budget, min_seeds)
         manifest = ExecManifest(
             schema_="p2p.manifest/v2",
             run_id=ctx.run_id,
@@ -432,8 +446,43 @@ class ExecutingStep:
             archives=archives,
             workspace_sha256=_workspace_digest(smoke),
         )
+        shards = [] if where.gpu else shard_manifests(manifest, ctx.limits.per_run.cpu_parallel)
+        if shards:  # no job receives the attempt's own manifest: it states the least
+            shares = [s.seed_seconds for s in shards if s.seed_seconds is not None]
+            manifest = manifest.model_copy(update={"seed_seconds": min(shares, default=None)})
+        kept = self._shards_key(ctx, attempt)
+        if shards or await self._exists(kept):  # a crash may have left another split
+            await self._put_shards(kept, shards)
         await self._put(key, manifest.model_dump(mode="json", by_alias=True))
         return manifest
+
+    def _shards_key(self, ctx: RunContext, attempt: int) -> str:
+        return f"runs/{ctx.run_id}/exec_shards_{attempt}.json"
+
+    async def _put_shards(self, key: str, shards: list[ExecManifest]) -> None:
+        body = [s.model_dump(mode="json", by_alias=True) for s in shards]
+        await self._put(key, {"shards": body})
+
+    async def _shards(self, ctx: RunContext, attempt: int, where: _Where) -> list[ExecManifest]:
+        """The manifests of the attempt's parallel jobs as kept before submission (A-67), none
+        for a single job. One kept before a deploy changed the runner, with no job yet, names
+        the new image, as in `_manifest`."""
+        key = self._shards_key(ctx, attempt)
+        try:
+            kept = await self._json(key)
+        except FileNotFoundError:
+            return []
+        digest = where.runner_image.rsplit("@", 1)[1]
+        stored = [ExecManifest.model_validate(m) for m in kept["shards"]]
+        shards = [
+            m
+            if m.image_digest == digest or await self._created(ctx, attempt, k)
+            else m.model_copy(update={"image_digest": digest})
+            for k, m in enumerate(stored, start=1)
+        ]
+        if shards != stored:
+            await self._put_shards(key, shards)
+        return shards
 
     def _preemptible(self, attempt: int) -> bool:
         """Only the first attempt may be preemptible; the retry after a preemption is not."""
@@ -446,10 +495,11 @@ class ExecutingStep:
         preemptible: bool,
         where: tuple[str, str],
         image: str,
+        shard: int | None = None,
     ) -> JobSpec:
         body = manifest.model_dump_json(by_alias=True).encode()
         return JobSpec(
-            name=job_name(JobKind.EXEC, manifest.run_id, manifest.attempt),
+            name=job_name(JobKind.EXEC, manifest.run_id, manifest.attempt, shard),
             kind=JobKind.EXEC,
             image_digest_ref=image,
             platform=where[0],
@@ -466,7 +516,7 @@ class ExecutingStep:
             watchdog_s=manifest.budget_seconds + EXEC_MARGIN_S,
         )
 
-    async def _clear_stale(self, ctx: RunContext, name: str, attempt: int) -> None:
+    async def _clear_stale(self, ctx: RunContext, name: str, results: str) -> None:
         """A fresh job's results path may hold files planted by an earlier smoke job (they
         share the bucket): remove them so only this job's own output is read back."""
         if await ctx.store.get_job(name) is not None:
@@ -474,7 +524,7 @@ class ExecutingStep:
         if any(h.name == name for h, _, _ in await ctx.jobs.list_jobs(name)):
             return  # submitted before a crash, never recorded: its output is its own
         for leaf in ("results.json", "live.log"):
-            await self._storage.delete(ctx.run_id, f"results/{attempt}/{leaf}")
+            await self._storage.delete(ctx.run_id, f"{results}/{leaf}")
 
     async def _done(
         self,
@@ -486,10 +536,12 @@ class ExecutingStep:
         has_results: bool,
         exit_reason: str | None = None,
         image: str | None = None,
+        shards: list[dict[str, Any]] | None = None,
     ) -> StepResult:
         """`state` and `where` None: no job was ever created for the attempt (no GPU capacity).
         `where` is the platform and preset the attempt's job ran on (the run's conditions),
-        `image` the runner it ran (by digest: what the bundle's replay pulls)."""
+        `image` the runner it ran (by digest: what the bundle's replay pulls), `shards` how each
+        of its parallel jobs ended (A-67: ANALYZING reads their results, not `results_key`)."""
         key = f"runs/{ctx.run_id}/execution_{manifest.attempt}.json"
         await self._put(
             key,
@@ -507,8 +559,9 @@ class ExecutingStep:
                 else {
                     "platform": where[0],
                     "preset": where[1],
-                    "preemptible": self._preemptible(manifest.attempt),
+                    "preemptible": shards is None and self._preemptible(manifest.attempt),
                 },
+                **({} if shards is None else {"shards": shards}),
             },
         )
         return StepResult(next=StepName.ANALYZING, output_ref=key)
@@ -605,13 +658,15 @@ class ExecutingStep:
         tail: Callable[[], Awaitable[None]],
         target: _Where,
         deadline: datetime | None = None,
+        shard: int | None = None,
     ) -> _Placed | _Unplaced | _Refused:
         """Submit and watch the attempt's job where there is GPU capacity (architecture §15).
         Every try uses the same job name: a refused creation leaves no job behind. With a
         `deadline` (a GPU target that can fall back, A-47) the tries stop at the end of the
         GPU window, and a refusal that a wait never helps is returned instead of raised."""
         places = await self._placements(ctx, manifest.attempt, target)
-        recorded = await ctx.store.get_job(job_name(JobKind.EXEC, ctx.run_id, manifest.attempt))
+        name = job_name(JobKind.EXEC, ctx.run_id, manifest.attempt, shard)
+        recorded = await ctx.store.get_job(name)
         tries = 0
         for i, where in enumerate(places):
             if deadline is not None and recorded is None and self._clock() >= deadline:
@@ -637,8 +692,8 @@ class ExecutingStep:
                 run = await ctx.store.get_run(ctx.run_id)
                 if run is None or run.status is not RunStatus.RUNNING:
                     return "cancelled"
-            spec = self._spec(manifest, bucket, preemptible, where, target.runner_image)
-            await self._clear_stale(ctx, spec.name, manifest.attempt)
+            spec = self._spec(manifest, bucket, preemptible, where, target.runner_image, shard)
+            await self._clear_stale(ctx, spec.name, shard_leaf(manifest.attempt, shard))
             queue_cap_s = float(QUEUE_CAP_S)
             if deadline is not None:  # the queue gets what is left of the window
                 existing = await ctx.store.get_job(spec.name)
@@ -656,6 +711,9 @@ class ExecutingStep:
                     clock=self._clock,
                     sleep=self._sleep,
                     gpu=True,
+                    minutes_kind=SpendKind.GPU_MINUTES
+                    if target.gpu
+                    else SpendKind.CPU_INSTANCE_MINUTES,
                     on_poll=tail,
                     queue_cap_s=queue_cap_s,
                     requeue=deadline is not None,
@@ -696,7 +754,7 @@ class ExecutingStep:
     async def _cpu_can_run(self, ctx: RunContext) -> bool:
         """Whether the run's experiment minutes left still hold a CPU attempt (A-47): the GPU
         try's minutes (a billed queue, a pull) count against the same per-run allowance."""
-        spent = await ctx.budget.run_spend(ctx.run_id, SpendKind.GPU_MINUTES)
+        spent = await self._minutes_spent(ctx)
         left_s = int((ctx.limits.per_run.cpu_minutes - spent) * 60) - EXEC_MARGIN_S
         return left_s >= MIN_BUDGET_S
 
@@ -737,6 +795,9 @@ class ExecutingStep:
                 await self._warn(ctx, "the GPU job was preempted: retrying once on demand")
             bucket = await ctx.jobs.ensure_run_bucket(ctx.run_id)
             await ctx.jobs.ensure_gateway_up()
+            shards = [] if where.gpu else await self._shards(ctx, attempt, where)
+            if shards:
+                return await self._run_shards(ctx, manifest, shards, bucket, where)
             tail = _LiveLog(ctx, self._storage, f"results/{attempt}/live.log")
             deadline = await self._window(ctx) if can_fall_back and attempt == 1 else None
             try:
@@ -787,20 +848,8 @@ class ExecutingStep:
                     has_results=True,
                     image=spec.image_digest_ref,
                 )
-            reason, wall = await self._exit_info(ctx, attempt)
-            jobs = ctx.jobs
-            if (  # A-51: the same inputs would fill a retry's sandbox the same way
-                outcome.state is JobState.FAILED
-                and reason is None
-                and isinstance(jobs, ReportsFailures)
-                and await jobs.failure_reason(outcome.handle) == "disk_full"
-            ):
-                raise P2PError(
-                    ErrorCode.PROVISION_FAILED,
-                    "the sandbox ran out of disk before the experiment finished: the installed "
-                    "packages, the official repository and the data do not fit in a Token "
-                    "Factory Sandbox, or the experiment wrote too much",
-                )
+            reason, wall = await self._exit_info(ctx, shard_leaf(attempt, None))
+            await self._refuse_disk_full(ctx, outcome, reason)
             if (
                 deadline is not None
                 and outcome.state in (JobState.FAILED, JobState.CANCELLED)
@@ -837,6 +886,115 @@ class ExecutingStep:
             "unreachable: only the first attempt is preemptible"
         )  # pragma: no cover
 
+    async def _refuse_disk_full(
+        self, ctx: RunContext, outcome: JobOutcome, reason: str | None
+    ) -> None:
+        """A-51: the same inputs would fill a retry's sandbox the same way."""
+        jobs = ctx.jobs
+        if (
+            outcome.state is JobState.FAILED
+            and reason is None
+            and isinstance(jobs, ReportsFailures)
+            and await jobs.failure_reason(outcome.handle) == "disk_full"
+        ):
+            raise P2PError(
+                ErrorCode.PROVISION_FAILED,
+                "the sandbox ran out of disk before the experiment finished: the installed "
+                "packages, the official repository and the data do not fit in a Token "
+                "Factory Sandbox, or the experiment wrote too much",
+            )
+
+    async def _run_shards(
+        self,
+        ctx: RunContext,
+        manifest: ExecManifest,
+        shards: list[ExecManifest],
+        bucket: str,
+        where: _Where,
+    ) -> StepResult:
+        """The attempt's parallel jobs (A-67), watched together until every one has ended. A job
+        without results only leaves its seeds out; an error while supervising one stops the
+        others, since nobody would watch them. A shutdown leaves them running: the resumed step
+        finds each by its name."""
+
+        async def watch(shard: int, part: ExecManifest) -> _Placed | _Unplaced | _Refused:
+            tail = _LiveLog(
+                ctx,
+                self._storage,
+                f"{shard_leaf(manifest.attempt, shard)}/live.log",
+                f"[job {shard} of {len(shards)}] ",
+            )
+            placed = await self._place(ctx, part, bucket, False, tail, where, shard=shard)
+            await tail()
+            return placed
+
+        tasks = [asyncio.create_task(watch(k, part)) for k, part in enumerate(shards, start=1)]
+        try:  # a shutdown ends here, whatever the jobs' own bookkeeping raises on the way out
+            first, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        tasks.sort(key=lambda t: t not in first)  # stable; the error that stopped the others
+        errors = [err for t in tasks if not t.cancelled() and (err := t.exception()) is not None]
+        if errors:
+            for err in errors[1:]:
+                log.warning(
+                    "another parallel job failed", extra={"run_id": ctx.run_id}, exc_info=err
+                )
+            try:
+                await stop_jobs(
+                    ctx,
+                    f"p2p-exec-{run_slug(ctx.run_id)}-",
+                    poll_s=self._poll_s,
+                    sleep=self._sleep,
+                    clock=self._clock,
+                )
+            except Exception:  # the reaper stops what this could not
+                log.warning(
+                    "parallel jobs not stopped", extra={"run_id": ctx.run_id}, exc_info=True
+                )
+            raise errors[0]
+        ended = [task.result() for task in tasks]  # none failed: all in `first`, in order
+        ran = [p for p in ended if isinstance(p, _Placed)]
+        if "cancelled" in ended or any(p.outcome.run_cancelled for p in ran):
+            return StepResult(next=RunStatus.CANCELLED)
+        for placed in ran:
+            if placed.outcome.timed_out:
+                raise P2PError(
+                    ErrorCode.TIMEOUT,
+                    f"an experiment job did not finish within {placed.spec.watchdog_s} s",
+                )
+        records: list[dict[str, Any]] = []
+        for k, (part, end) in enumerate(zip(shards, ended, strict=True), start=1):
+            leaf = shard_leaf(manifest.attempt, k)
+            state, has_results, ending = None, False, "capacity"  # no job, or never started
+            if isinstance(end, _Placed):
+                state, ending = end.outcome.state, "experiment_error"
+                has_results = state is JobState.SUCCEEDED
+                if not has_results:
+                    reason, _ = await self._exit_info(ctx, leaf)
+                    await self._refuse_disk_full(ctx, end.outcome, reason)
+                    has_results = reason is not None
+            records.append(
+                {
+                    "manifest": part.model_dump(mode="json", by_alias=True),
+                    "results_key": f"{leaf}/results.json" if has_results else None,
+                    "exit_reason": None if has_results else ending,
+                    "job_state": None if state is None else state.value,
+                }
+            )
+        succeeded = all(r["job_state"] == JobState.SUCCEEDED.value for r in records)
+        return await self._done(
+            ctx,
+            manifest,
+            None if not ran else JobState.SUCCEEDED if succeeded else JobState.FAILED,
+            where=where.primary if ran else None,
+            has_results=False,  # each job has its own
+            image=where.runner_image if ran else None,
+            shards=records,
+        )
+
     async def _retry_started(
         self, ctx: RunContext, plan: Plan, where: _Where
     ) -> tuple[ExecManifest, JobState, str | None] | None:
@@ -852,10 +1010,10 @@ class ExecutingStep:
         reason = outcome.get("reason")
         return first, JobState(outcome["state"]), reason if isinstance(reason, str) else None
 
-    async def _exit_info(self, ctx: RunContext, attempt: int) -> tuple[str | None, float | None]:
+    async def _exit_info(self, ctx: RunContext, leaf: str) -> tuple[str | None, float | None]:
         try:
             raw = await self._storage.get_bytes(
-                ctx.run_id, f"results/{attempt}/results.json", max_bytes=MAX_RESULTS_BYTES
+                ctx.run_id, f"{leaf}/results.json", max_bytes=MAX_RESULTS_BYTES
             )
         except ValueError:
             return "contract_error", None  # oversized: ANALYZING turns it into CONTRACT_ERROR

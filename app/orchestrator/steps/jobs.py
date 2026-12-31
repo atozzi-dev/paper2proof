@@ -100,22 +100,43 @@ async def stop_jobs(
 ) -> bool:
     """Cancel the jobs named `prefix*` that are still running (except those `keep` names) and
     wait until they have stopped: a job left behind by a restart still mounts the run bucket
-    read-write. False when one is still running after `wait_s`."""
+    read-write. False when one is still running after `wait_s`. A refused cancel is tried once
+    more and never spares the other jobs; its error is raised once those have stopped."""
     running = [
         handle
         for handle, state, _ in await ctx.jobs.list_jobs(prefix)
         if not state.is_terminal and not keep(handle.name)
     ]
-    for handle in running:
-        await ctx.jobs.cancel(handle)
+    refused = await _cancel_each(ctx, running)
+    if refused:
+        await sleep(poll_s)
+        refused = await _cancel_each(ctx, [handle for handle, _ in refused])
+    lost = {handle.name for handle, _ in refused}
+    running = [h for h in running if h.name not in lost]
     until = clock() + timedelta(seconds=wait_s)  # wall time: one status call can take minutes
     while True:
         running = [h for h in running if not (await _status(ctx, h, sleep)).is_terminal]
+        if refused and (not running or clock() >= until):
+            raise refused[0][1]
         if not running:
             return True
         if clock() >= until:
             return False
         await sleep(poll_s)
+
+
+async def _cancel_each(
+    ctx: RunContext, handles: list[JobHandle]
+) -> list[tuple[JobHandle, Exception]]:
+    """Cancel every job; the ones whose cancel failed, with why."""
+    refused = []
+    for handle in handles:
+        try:
+            await ctx.jobs.cancel(handle)
+        except Exception as err:
+            log.warning("job cancel failed", extra={"job": handle.name}, exc_info=True)
+            refused.append((handle, err))
+    return refused
 
 
 async def _await_stop(
@@ -146,6 +167,7 @@ async def run_job(
     clock: Callable[[], datetime] = utcnow,
     sleep: Callable[[float], Awaitable[None]],
     gpu: bool = False,
+    minutes_kind: SpendKind = SpendKind.GPU_MINUTES,
     started: datetime | None = None,
     on_poll: Callable[[], Awaitable[None]] | None = None,
     queue_cap_s: float = QUEUE_CAP_S,
@@ -154,8 +176,9 @@ async def run_job(
     """Submit (get-by-name first, so a resumed step finds its job) and wait for the job.
     `started` anchors a new job's watchdog when the caller already put a deadline derived from
     it into the job (a recorded job keeps its first submission time, or the time it left the
-    queue once recorded). `on_poll` runs while the job is still running, before each wait
-    (display only: it must not raise)."""
+    queue once recorded). With `gpu` the job's minutes are reserved and paid too, as
+    `minutes_kind` (a Sandboxes exec job's count as CPU instance minutes, A-67). `on_poll`
+    runs while the job is still running, before each wait (display only: it must not raise)."""
     watchdog = timedelta(seconds=spec.watchdog_s)
     queue_cap = timedelta(seconds=queue_cap_s)
     fixed = started is not None
@@ -194,10 +217,10 @@ async def run_job(
     if gpu:
         try:
             minutes = await ctx.budget.check_and_reserve(
-                ctx.run_id, SpendKind.GPU_MINUTES, gpu_reserve_s / 60
+                ctx.run_id, minutes_kind, gpu_reserve_s / 60
             )
         except BaseException as err:
-            await ctx.budget.commit(cost, 0)
+            await ctx.budget.settle([cost], {SpendKind.CLOUD_USD: 0})
             if isinstance(err, BudgetExceeded | KillSwitchActive):
                 await _cancel_unwatched(ctx, existing)
             raise
@@ -224,9 +247,11 @@ async def run_job(
 
     async def settle(refused: bool = False) -> None:
         # A creation refused (no capacity, or a quota) left no job behind: nothing to pay.
-        await ctx.budget.commit(cost, 0.0 if refused else usd_per_hour * since(usd_since) / 3600)
+        # Shielded: a parallel job's error may cancel this one right here (A-67).
+        actual = {SpendKind.CLOUD_USD: 0.0 if refused else usd_per_hour * since(usd_since) / 3600}
         if minutes is not None:
-            await ctx.budget.commit(minutes, 0.0 if refused else gpu_s() / 60)
+            actual[minutes_kind] = 0.0 if refused else gpu_s() / 60
+        await ctx.budget.settle([cost] if minutes is None else [cost, minutes], actual)
 
     async def job_status(state: JobState) -> None:
         await ctx.emit(
@@ -334,10 +359,12 @@ async def run_job(
         await settle()
         raise
     except Exception as err:
-        if handle is not None and not state.is_terminal:  # nobody would watch it any more
-            with contextlib.suppress(Exception):
-                await asyncio.shield(ctx.jobs.cancel(handle))
-        await settle(refused=handle is None and isinstance(err, CapacityError | QuotaExceeded))
+        try:
+            if handle is not None and not state.is_terminal:  # nobody would watch it any more
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(ctx.jobs.cancel(handle))
+        finally:  # also when this job is cancelled meanwhile
+            await settle(refused=handle is None and isinstance(err, CapacityError | QuotaExceeded))
         raise
     await settle()
     elapsed_s = gpu_s()
