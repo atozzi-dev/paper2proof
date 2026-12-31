@@ -66,6 +66,7 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   gain, the paper's baseline is derived from the two. A baseline measured worse than it stops
   an accusation (`BASELINE_MISMATCH`) and nothing else: the derived number is wrong whenever
   one of the paper's two numbers is, so it never takes a *Reproduced* away.
+  A claimed tie is the exception: its baseline is the value the paper states, not a derived one.
 - **Smoke runs.** The Coder has at most 8 smoke runs to get a passing script, and is told how
   many it has left after each one. A run that never gets a passing smoke run fails
   (`SMOKE_EXHAUSTED`) without a verdict. A script that starts processes or runs other files is

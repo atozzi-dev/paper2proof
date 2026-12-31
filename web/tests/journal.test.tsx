@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { CiBandChart } from '../src/components/CiBandChart'
 import { ClaimQuote } from '../src/components/ClaimQuote'
+import { VerdictFigures } from '../src/components/VerdictFigures'
 import { VerdictPill } from '../src/components/VerdictPill'
 import { splitHighlight } from '../src/run/highlight'
 import { chartSpec, ticks } from '../src/run/chart'
@@ -231,6 +232,18 @@ describe('CiBandChart', () => {
     const v = { ...reproduced, tolerance: { rho: 0.5, delta: 0 } }
     const { container } = render(<CiBandChart claim={vague} verdict={v} />)
     expect(container.querySelector('svg')).not.toHaveTextContent('paper')
+  })
+
+  it('shows a claimed tie as a band around zero, never as a gain needed', () => {
+    const claim = { ...claimRel, claimed_delta: 0 }
+    const v = { ...reproduced, mean: -0.001, ci_low: -0.002, ci_high: 0, tolerance: { tie: 0.005, delta: 0 } }
+    const spec = chartSpec(claim, v)
+    expect(spec?.zone).toEqual({ from: -0.005, to: 0.005, text: 'within ±0.005 is a tie' })
+    expect(spec?.paper).toEqual({ at: 0, text: 'paper: a tie' })
+    render(<VerdictFigures claim={claim} verdict={v} />)
+    expect(screen.getByText('a tie')).toBeInTheDocument()
+    expect(screen.getByText('±0.005')).toBeInTheDocument()
+    expect(screen.queryByText('Gain needed')).toBeNull()
   })
 })
 

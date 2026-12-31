@@ -35,6 +35,7 @@ class ReasonCode(StrEnum):
     REDUCED_SCALE_CONTRADICTS = "REDUCED_SCALE_CONTRADICTS"
     IMPLAUSIBLE_GAP = "IMPLAUSIBLE_GAP"  # ABSOLUTE, more than implausible_ratio times off
     BASELINE_MISMATCH = "BASELINE_MISMATCH"  # RELATIVE: our baseline did not reach the paper's
+    TIE_EXCEEDED = "TIE_EXCEEDED"            # a claimed tie: the method was clearly better
     NOT_MEASURED = "NOT_MEASURED"  # set by VERDICT, never by decide()
 
 class Claim(BaseModel):
@@ -48,7 +49,7 @@ class Claim(BaseModel):
     reported_value: float | None        # required for ABSOLUTE
     reported_std: float | None = None
     baseline_name: str | None = None    # required for RELATIVE
-    claimed_delta: float | None = None  # RELATIVE; None means "just better" (treated as 0)
+    claimed_delta: float | None = None  # RELATIVE; None means "just better", 0 means a tie
     source_ref: str                     # "Table 2", "Sec 4.1", "Fig 3"
 
 class Measurements(BaseModel):
@@ -60,6 +61,7 @@ class VerdictConfig(BaseModel):
     tol_rel: float = 0.02
     tol_abs: dict[str, float] = {}      # per metric name
     default_tol_abs: float = 0.0
+    fraction_metrics: list[str] = []    # metrics in [0, 1]: a paper value above 1 is a percent
     rho: float = 0.5
     min_seeds: int = 3
     confidence: float = 0.95
@@ -75,6 +77,7 @@ class Verdict(BaseModel):
     ci_low: float | None
     ci_high: float | None
     tolerance: dict[str, float]         # {"w": ..., "v": ...} or {"rho": ..., "delta": ...}
+                                        # or, for a tie, {"tie": w, "delta": 0.0}
 ```
 
 Config is loaded from `config/verdict.yaml`; its SHA-256 is stored with every verdict.
@@ -89,6 +92,7 @@ Normalize direction first: if `higher_is_better` is false, negate `reported_valu
 if claim.claim_type == ABSOLUTE and claim.reported_value is None: return INCONCLUSIVE(UNDERSPECIFIED_CLAIM)
 if claim.claim_type == RELATIVE and m.baseline_per_seed is None:  return INCONCLUSIVE(UNDERSPECIFIED_CLAIM)
 if len(m.per_seed) < cfg.min_seeds:                               return INCONCLUSIVE(INSUFFICIENT_SEEDS)
+if is_tie(claim) and tie_band(claim) is None:                     return INCONCLUSIVE(UNDERSPECIFIED_CLAIM)   # see A claimed tie
 if any value is not finite or |value| > 1e100 (MAX_METRIC_ABS): return INCONCLUSIVE(RUNTIME_ERROR)
 
 k      = len(values)
@@ -158,6 +162,8 @@ Known limit: a mismatch whose numbers happen to be close is not caught. A claim 
 errors (a count) measured as an 89% error rate has a ratio of 1.2 and stays NOT_REPRODUCED.
 
 ### RELATIVE
+
+A claim whose `claimed_delta` is exactly 0 is a tie and has its own rule (A claimed tie, below).
 
 ```
 delta = claimed_delta or 0.0
@@ -239,6 +245,42 @@ Known limit: the baseline is derived from `claimed_delta`. A delta extracted wit
 sign moves the anchor, and the rule can then fire wrongly; all it can do then is turn a
 NOT_REPRODUCED into INCONCLUSIVE.
 
+#### A claimed tie (RELATIVE, `claimed_delta == 0`, A-68)
+
+"EBM ties XGBoost at 0.995 AUROC" is not "EBM beats XGBoost by 0": judged by the rule above, a
+true tie can never be reproduced, and a gap of a thousandth in the baseline's favour accuses the
+paper (production, 2026-12-29). A missing delta keeps meaning "just better".
+
+```
+is_tie(claim) = claim_type == RELATIVE and claimed_delta == 0
+
+tie_band(claim):                                   # in the paper's own unit
+    if reported_value is None: return None         # no value: neither the unit nor the size is known
+    tol = cfg.tol_abs.get(metric)
+    if tol is None:                                     w = max(cfg.tol_rel * |reported_value|, cfg.default_tol_abs)
+    elif metric in cfg.fraction_metrics and |reported_value| > 1:  w = 100 * tol      # percent
+    else:                                               w = tol
+    return w if w > 0 else None
+
+if implausible_gap(own, reported_value):  return INCONCLUSIVE(IMPLAUSIBLE_GAP)      # any scale
+if ci_low >= -w and ci_high <= w:         kind = REPRODUCED if scale == FULL else REPRODUCED_AT_REDUCED_SCALE
+elif ci_high < -w:                        kind = NOT_REPRODUCED if scale == FULL else INCONCLUSIVE(REDUCED_SCALE_CONTRADICTS)
+elif ci_low > w:                          return INCONCLUSIVE(TIE_EXCEEDED)
+else:                                     return INCONCLUSIVE(HIGH_VARIANCE)
+if kind is not INCONCLUSIVE and baseline_below_paper():  return INCONCLUSIVE(BASELINE_MISMATCH)
+```
+
+- **The band is the metric's own `tol_abs`**, not the wider 2% of an ABSOLUTE claim: 0.975
+  against 0.995 AUROC is not a tie. `tol_rel` is used only for a metric without one.
+- **Clearly better than a tie is INCONCLUSIVE**: the claim as stated did not hold, and it is
+  nothing to accuse the paper of.
+- **A factor of 100 is not excused** in the method gap, unlike for a difference: the band is in
+  the paper's unit, so on a unit mismatch it means nothing.
+- **The calibration also takes REPRODUCED away here**, at any scale: two under-trained models
+  tie at chance level, which says nothing about a tie at the paper's level. The paper's baseline
+  is its method's value, stated and not derived, so the anchor is a strong one.
+- `tolerance` is `{"tie": w, "delta": 0.0}`, plus the keys of the gap and of the calibration.
+
 Use `scipy.stats.t.ppf`. If `s == 0`, then `half = 0` (deterministic runs are allowed).
 
 `mean`, `std`, `ci_low` and `ci_high` are reported back in the **original direction** (un-negate before returning).
@@ -253,7 +295,8 @@ measured values:
   measure's keys do not fit (`fraction` in [0, 1], `percent` in [0, 100]; `raw` is unchecked)
   and stores it, per claim, in `smoke_result.json`;
 - **whether the claim is in percent**: the claim's own number (`reported_value`, or
-  `claimed_delta` for RELATIVE, compared without its sign) appears in its text followed by `%`
+  `claimed_delta` for RELATIVE, compared without its sign; `reported_value` for a tie, whose
+  delta of 0 has no unit) appears in its text followed by `%`
   (LaTeX `\%` too), "percent", "per cent", "points" or "pp", optionally with a `± std` in
   between (`94.1 ± 0.2%`, `94.1 \pm 0.2\%`). A `%` attached to any other number does not
   count.
@@ -263,7 +306,7 @@ VERDICT calls `align_to_claim(claim, measurements, unit)` before `decide()`:
 | Unit | Claim | Factor |
 |---|---|---|
 | `fraction` | in percent | ×100 (both arms of a RELATIVE claim) |
-| `percent` | ABSOLUTE, higher is better, not in percent, number in [0, 1] | ×0.01 |
+| `percent` | ABSOLUTE or a tie, higher is better, not in percent, number in [0, 1] | ×0.01 |
 | anything else (incl. `raw`, or no unit in a run from before this field) | any | ×1 |
 
 - A bare RELATIVE delta measured in percent is never divided: "improves by 0.5" may be in
@@ -319,6 +362,14 @@ Table-driven examples, all with `cfg` defaults unless stated:
 | 22 | as #19 | FULL base [0.92,0.921,0.922] (inside the band), method [0.94,0.941,0.939] | REPRODUCED |
 | 23 | RELATIVE delta=1.7, v=94.1 (percent) | FULL base [0.924,0.925,0.923], method [0.941,0.942,0.940] (fractions) | calibration does not fire |
 | 24 | as #20, `calibration_factor = None` | FULL | NOT_REPRODUCED |
+| 25 | RELATIVE delta=0, v=0.995, metric `auc` (band 0.005) | FULL base [0.99,0.991,0.992], method == base - 0.001 each seed | REPRODUCED |
+| 26 | as #25 | FULL method == base - 0.01 each seed | NOT_REPRODUCED |
+| 27 | as #25 | FULL method == base + 0.01 each seed | INCONCLUSIVE/TIE_EXCEEDED |
+| 28 | as #25 | FULL, interval across the edge of the band | INCONCLUSIVE/HIGH_VARIANCE |
+| 29 | as #25 | REDUCED as #25 / as #26 | REPRODUCED_AT_REDUCED_SCALE / INCONCLUSIVE/REDUCED_SCALE_CONTRADICTS |
+| 30 | as #25 | FULL or REDUCED, both arms at 0.60 | INCONCLUSIVE/BASELINE_MISMATCH |
+| 31 | as #25, v=99.5 (percent, band 0.5) | FULL as #25 (fractions) | INCONCLUSIVE/IMPLAUSIBLE_GAP |
+| 32 | RELATIVE delta=0, v=None | any | INCONCLUSIVE/UNDERSPECIFIED_CLAIM |
 
 Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`):
 
@@ -335,7 +386,7 @@ Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`)
   `implausible_ratio = None` (the rule disabled), a verdict either is unchanged or, at full
   scale with the measured mean far off `reported_value`, is now INCONCLUSIVE/IMPLAUSIBLE_GAP
   with the same numbers; for an ABSOLUTE claim it was NOT_REPRODUCED or
-  INCONCLUSIVE/HIGH_VARIANCE.
+  INCONCLUSIVE/HIGH_VARIANCE. (Ties excepted: their gap applies at any scale.)
 - **P10 (no accusation from a baseline below the paper's):** for any RELATIVE claim at
   full scale with `reported_value` and `claimed_delta`, whose baseline mean is worse than
   the paper's baseline beyond the band and not within the band at a factor of 100 either
@@ -346,3 +397,8 @@ Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`)
 - **P9 (method gap):** for any RELATIVE claim at full scale whose method is measured more
   than `implausible_ratio` times off `reported_value` (same sign, both non-zero), and not by a
   factor of about 100, `kind == INCONCLUSIVE` and `reason == IMPLAUSIBLE_GAP`.
+- **P12 (the calibration only replaces an accusation):** compared with
+  `calibration_factor = None`, a verdict on a difference (not a tie) is unchanged, or was
+  NOT_REPRODUCED and is now INCONCLUSIVE/BASELINE_MISMATCH with the same numbers.
+- **P13 (a tie never accuses inside its band):** for any tie, `NOT_REPRODUCED` implies full scale
+  and a whole CI worse than the band; a REPRODUCED implies a whole CI inside it.

@@ -215,3 +215,23 @@ def test_the_recheck_also_guards_the_division_and_the_baseline_arm() -> None:
     bad_baseline = _m([0.95, 0.95, 0.95], [0.93, 93.0, 0.93])
     expected = (bad_baseline, 1, ScaleNote.UNIT_MISMATCH)
     assert align_to_claim(points, bad_baseline, "fraction") == expected
+
+
+def _tie(text: str, value: float, *, hib: bool = True) -> Claim:
+    return _claim(text, delta=0.0, higher_is_better=hib).model_copy(
+        update={"reported_value": value}
+    )
+
+
+def test_a_tie_is_aligned_by_the_paper_s_value_not_by_its_delta_of_zero() -> None:
+    measured = _m([0.940, 0.941, 0.939], [0.941, 0.940, 0.939])
+    aligned, factor, _ = align_to_claim(
+        _tie("A ties B at 94.1% top-1.", 94.1), measured, "fraction"
+    )
+    assert factor == 100
+    assert aligned.baseline_per_seed == pytest.approx([94.1, 94.0, 93.9])
+    percent = _m([94.0, 94.1, 93.9], [94.1, 94.0, 93.9])
+    tie = _tie("A ties B at 0.941 top-1.", 0.941)
+    assert align_to_claim(tie, percent, "percent")[1] == 0.01
+    lower = _tie("A ties B at 0.059 error.", 0.059, hib=False)
+    assert align_to_claim(lower, percent, "percent")[1] == 1

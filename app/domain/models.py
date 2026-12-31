@@ -50,6 +50,7 @@ class ReasonCode(StrEnum):
     REDUCED_SCALE_CONTRADICTS = "REDUCED_SCALE_CONTRADICTS"
     IMPLAUSIBLE_GAP = "IMPLAUSIBLE_GAP"  # ABSOLUTE, more than implausible_ratio times off
     BASELINE_MISMATCH = "BASELINE_MISMATCH"  # RELATIVE: our baseline did not reach the paper's
+    TIE_EXCEEDED = "TIE_EXCEEDED"  # a claimed tie: the method was clearly better
     NOT_MEASURED = "NOT_MEASURED"  # the experiment does not measure this claim (code-set)
 
 
@@ -64,7 +65,7 @@ class Claim(_Strict):
     reported_value: float | None  # required for ABSOLUTE; None -> UNDERSPECIFIED_CLAIM
     reported_std: float | None = None
     baseline_name: str | None = None  # required for RELATIVE
-    claimed_delta: float | None = None  # RELATIVE; None means "just better" (treated as 0)
+    claimed_delta: float | None = None  # RELATIVE; None means "just better", 0 means a tie
     source_ref: str  # "Table 2", "Sec 4.1", "Fig 3"
 
 
@@ -84,6 +85,8 @@ class VerdictConfig(_Strict):
     tol_rel: float = Field(default=0.02, ge=0)
     tol_abs: dict[str, float] = Field(default_factory=dict)  # per metric name
     default_tol_abs: float = Field(default=0.0, ge=0)
+    # metrics in [0, 1]: a paper value above 1 is in percent, and so is a tie's band
+    fraction_metrics: list[str] = Field(default_factory=list)
     rho: float = Field(default=0.5, ge=0)
     min_seeds: int = Field(default=3, ge=2)
     confidence: float = Field(default=0.95, gt=0, lt=1)
@@ -109,6 +112,7 @@ class Verdict(_Strict):
     ci_low: float | None
     ci_high: float | None
     tolerance: dict[str, float]  # {"w": ..., "v": ...} or {"rho": ..., "delta": ...}
+    # or, for a claimed tie, {"tie": ..., "delta": 0.0}
 
     @model_validator(mode="after")
     def _reason_iff_inconclusive(self) -> Self:

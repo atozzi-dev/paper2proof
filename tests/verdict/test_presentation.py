@@ -447,3 +447,20 @@ def test_full_scale_says_which_conditions_code_found_and_which_were_declared() -
         "- Run at full scale: the 1 listed condition matches the paper (1 choice as declared "
         "by the Coder)."
     )
+
+
+def test_templates_say_a_claimed_tie_is_a_tie() -> None:
+    claim = CLAIM.model_copy(
+        update={
+            "claim_type": ClaimType.RELATIVE,
+            "baseline_name": "XGBoost",
+            "claimed_delta": 0.0,
+        }
+    )
+    text = template_explanation(_verdict(VerdictKind.REPRODUCED), claim)
+    assert "the paper claims a tie." in text
+    better = template_explanation(
+        _verdict(VerdictKind.INCONCLUSIVE, ReasonCode.TIE_EXCEEDED), claim
+    )
+    assert "clearly better than the baseline, while the paper claims a tie" in better
+    assert not contradicts(better, VerdictKind.INCONCLUSIVE)

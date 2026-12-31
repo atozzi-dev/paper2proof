@@ -117,8 +117,8 @@ def test_identical_seeds_collapse_the_interval_and_the_facts_say_so() -> None:
     assert "- The verdict code needs the whole CI to favour the method." in facts
 
 
-@pytest.mark.parametrize("delta", [0.0, 1.164])  # a lower-is-better delta stored positive
-def test_a_claimed_difference_that_does_not_favour_the_method(delta: float) -> None:
+def test_a_claimed_difference_that_does_not_favour_the_method() -> None:
+    delta = 1.164  # a lower-is-better delta stored positive
     claim = RMSE.model_copy(update={"claimed_delta": delta})
     verdict = _decided(claim, [3.0, 3.2, 3.1], [3.0, 3.1, 3.2])
     facts = judge_facts(claim, verdict)
@@ -301,3 +301,31 @@ def test_no_baseline_line_when_the_baseline_reaches_the_papers() -> None:
     )
     verdict = decide(claim, measured, VerdictConfig())
     assert "paper's baseline" not in judge_facts(claim, verdict)
+
+
+TIE = RMSE.model_copy(update={"claimed_delta": 0.0, "reported_value": 3.0})
+
+
+def test_a_claimed_tie_is_a_tie_in_the_facts() -> None:
+    verdict = _decided(TIE, [3.01, 3.02, 3.0], [3.0, 3.01, 2.99])
+    facts = judge_facts(TIE, verdict)
+    assert verdict.kind is VerdictKind.REPRODUCED
+    assert "The paper claims a tie: no difference between the method and the baseline." in facts
+    assert "needs the whole CI between -0.06 and 0.06" in facts
+    assert "does not favour the method" not in facts
+    assert "does not show that the method is better" not in facts
+
+
+def test_a_method_better_than_a_claimed_tie_says_so() -> None:
+    verdict = _decided(TIE, [2.5, 2.51, 2.49], [3.0, 3.01, 2.99])
+    facts = judge_facts(TIE, verdict)
+    assert verdict.reason is ReasonCode.TIE_EXCEEDED
+    assert "better than the tie the paper claims, so nothing counts against the paper" in facts
+
+
+def test_a_tie_without_a_paper_value_has_no_threshold() -> None:
+    claim = TIE.model_copy(update={"reported_value": None})
+    verdict = _decided(claim, [3.0, 3.1, 3.2], [3.0, 3.1, 3.2])
+    facts = judge_facts(claim, verdict)
+    assert "The paper claims a tie" in facts
+    assert "The verdict code needs" not in facts

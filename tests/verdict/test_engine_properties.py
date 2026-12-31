@@ -1,4 +1,4 @@
-"""Properties P1-P11 from docs/specs/verdict-engine.md (Hypothesis, 500 examples each)."""
+"""Properties P1-P13 from docs/specs/verdict-engine.md (Hypothesis, 500 examples each)."""
 
 import math
 
@@ -14,7 +14,7 @@ from app.domain.models import (
     VerdictConfig,
     VerdictKind,
 )
-from app.verdict.engine import decide
+from app.verdict.engine import decide, is_tie
 
 CFG = VerdictConfig()
 NO_GAP_RULE = VerdictConfig(implausible_ratio=None, calibration_factor=None)
@@ -200,6 +200,7 @@ def test_p8_the_gap_rule_only_replaces_an_accusation_or_high_variance(
     case: tuple[Claim, Measurements],
 ) -> None:
     claim, meas = case
+    assume(not is_tie(claim))  # a tie's gap applies at any scale (spec: A claimed tie)
     before, after = decide(claim, meas, NO_GAP_RULE), decide(claim, meas, GAP_ONLY)
     if after == before:
         return
@@ -312,6 +313,7 @@ def test_p12_the_calibration_only_replaces_an_accusation(
     """Compared with the rule switched off, a verdict is unchanged or was NOT_REPRODUCED and
     is now INCONCLUSIVE/BASELINE_MISMATCH with the same numbers."""
     claim, meas = case
+    assume(not is_tie(claim))  # it takes a tie's REPRODUCED away too (spec: A claimed tie)
     before, after = decide(claim, meas, NO_CALIBRATION), decide(claim, meas, CFG)
     if after == before:
         return
@@ -321,3 +323,23 @@ def test_p12_the_calibration_only_replaces_an_accusation(
     tolerance = {k: v for k, v in after.tolerance.items() if k not in extra}
     restored = {"kind": before.kind, "reason": before.reason, "tolerance": tolerance}
     assert after.model_copy(update=restored) == before
+
+
+@EXAMPLES
+@given(cases(values=grid_value), st.sampled_from([0.5, 2.0, 60.0, -3.0]))
+def test_p13_a_tie_never_accuses_inside_its_band(
+    case: tuple[Claim, Measurements], reported: float
+) -> None:
+    claim, meas = case
+    assume(claim.claim_type is ClaimType.RELATIVE)
+    claim = claim.model_copy(update={"claimed_delta": 0.0, "reported_value": reported})
+    verdict = decide(claim, meas, CFG)
+    if verdict.ci_low is None or verdict.ci_high is None:
+        return
+    w = verdict.tolerance["tie"]
+    low, high = verdict.ci_low, verdict.ci_high
+    if verdict.kind is VerdictKind.NOT_REPRODUCED:
+        assert meas.scale is Scale.FULL
+        assert high < -w if claim.higher_is_better else low > w
+    if verdict.kind in (VerdictKind.REPRODUCED, VerdictKind.REPRODUCED_AT_REDUCED_SCALE):
+        assert -w <= low <= high <= w

@@ -9,6 +9,7 @@ function reported(c: Claim): string {
   }
   const base = c.baseline_name ?? 'the baseline'
   if (c.claimed_delta === null || c.claimed_delta === undefined) return `better than ${base}`
+  if (c.claimed_delta === 0) return `ties with ${base}`
   return `${c.claimed_delta >= 0 ? '+' : ''}${fmtNum(c.claimed_delta)} vs ${base}`
 }
 

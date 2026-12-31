@@ -5,6 +5,7 @@ Judge is unavailable, a template written here is used instead."""
 import re
 
 from app.domain.models import Claim, ClaimType, ReasonCode, Verdict, VerdictKind
+from app.verdict.engine import is_tie
 
 NOT_REPRODUCED_LABEL = "Not reproduced under our conditions"  # invariant 10
 _REASON_NOTES: dict[ReasonCode | None, str] = {  # reasons their name alone doesn't explain
@@ -15,6 +16,10 @@ _REASON_NOTES: dict[ReasonCode | None, str] = {  # reasons their name alone does
     ReasonCode.BASELINE_MISMATCH: (
         "Our baseline did not reach the paper's own baseline, so the run is not at the paper's "
         "level and its result cannot count against the claim."
+    ),
+    ReasonCode.TIE_EXCEEDED: (
+        "The method was clearly better than the baseline, while the paper claims a tie: nothing "
+        "to hold against the paper."
     ),
 }
 _SEP = r"[\s_-]+"
@@ -59,7 +64,7 @@ def _numbers(verdict: Verdict, claim: Claim) -> str:
         return (
             f"Mean difference in {claim.metric} against {claim.baseline_name}: "
             f"{verdict.mean:.4g}{interval} over {verdict.n_seeds} seeds; "
-            f"the paper claims {claimed}."
+            f"the paper claims {'a tie' if is_tie(claim) else claimed}."
         )
     return (
         f"Mean {claim.metric}: {verdict.mean:.4g}{interval} over {verdict.n_seeds} seeds; "

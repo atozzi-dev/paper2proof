@@ -10,6 +10,7 @@ claim the mean and CI are of method minus baseline, and `claimed_delta` is on th
 scale (a lower-is-better reduction is stored negative)."""
 
 from app.domain.models import Claim, ClaimType, ReasonCode, Verdict
+from app.verdict.engine import is_tie
 from app.verdict.scale import MetricUnit, ScaleNote
 
 _DIGITS = range(4, 10)  # significant digits: the fewest that keep different numbers apart
@@ -113,7 +114,7 @@ def _measured(claim: Claim, verdict: Verdict, relative: bool, confidence: float)
         f"{confidence:.0%} CI {shown_low} to {shown_high}."
     )
     if relative:
-        text += " " + _sides(claim.higher_is_better, mean, low, high)
+        text += " " + _sides(claim.higher_is_better, mean, low, high, tie=is_tie(claim))
     if verdict.std == 0 and verdict.n_seeds >= 2:
         text += (
             f" Every seed gave the same {'difference' if relative else 'value'}, so the CI is "
@@ -122,7 +123,7 @@ def _measured(claim: Claim, verdict: Verdict, relative: bool, confidence: float)
     return text
 
 
-def _sides(higher_is_better: bool, mean: float, low: float, high: float) -> str:
+def _sides(higher_is_better: bool, mean: float, low: float, high: float, *, tie: bool) -> str:
     """Which side the mean and the CI favour, in words (normalized: positive favours the
     method)."""
     sign = 1.0 if higher_is_better else -1.0
@@ -135,6 +136,8 @@ def _sides(higher_is_better: bool, mean: float, low: float, high: float) -> str:
             f"On average the method was {'higher' if higher else 'lower'} than the baseline by "
             f"{_fmt(abs(mean))[0]}, which is {'better' if better else 'worse'}"
         )
+    if tie:  # which side of zero the CI is on is not the question
+        return f"{average}."
     low_n, high_n = sorted((sign * low, sign * high))
     if low_n > 0:
         interval = "the whole CI favours the method"
@@ -148,7 +151,9 @@ def _sides(higher_is_better: bool, mean: float, low: float, high: float) -> str:
 def _relative_paper(claim: Claim, verdict: Verdict) -> list[str]:
     delta = claim.claimed_delta
     favours = delta is not None and delta != 0 and (delta > 0) == claim.higher_is_better
-    if delta is None:
+    if is_tie(claim):
+        lines = ["The paper claims a tie: no difference between the method and the baseline."]
+    elif delta is None:
         lines = ["The paper gives no size for the difference, only that the method is better."]
     elif favours:
         side = "higher" if delta > 0 else "lower"
@@ -161,10 +166,18 @@ def _relative_paper(claim: Claim, verdict: Verdict) -> list[str]:
             f"The paper's claimed difference was extracted as {delta:g}, which does not favour "
             "the method."
         ]
-    rho = verdict.tolerance.get("rho")
-    if rho is None:  # decided before any comparison (too few seeds, no baseline)
+    rho, band = verdict.tolerance.get("rho"), verdict.tolerance.get("tie")
+    if band is not None:
+        w = _fmt(band)[0]
+        lines.append(f"The verdict code needs the whole CI between -{w} and {w} to call it a tie.")
+        if verdict.reason is ReasonCode.TIE_EXCEEDED:
+            lines.append(
+                "The method was measured clearly better than the tie the paper claims, so nothing "
+                "counts against the paper."
+            )
+    elif rho is None:  # decided before any comparison (too few seeds, no baseline)
         return lines
-    if favours and delta is not None:
+    elif favours and delta is not None:
         bound = "higher" if claim.higher_is_better else "lower"
         lines.append(
             "The verdict code needs the whole CI to favour the method and a mean difference of "
@@ -184,7 +197,7 @@ def _relative_paper(claim: Claim, verdict: Verdict) -> list[str]:
             f"The paper's baseline is {paper_b:g} (its value for the method minus the claimed "
             f"difference); the experiment measured {_fmt(ours_b)[0]} for the baseline on "
             "average, which is worse. The run is not at the paper's level, so the verdict code "
-            "does not count its result against the claim."
+            f"does not count its result {'for or ' if band is not None else ''}against the claim."
         )
     return lines
 
