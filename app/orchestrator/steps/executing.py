@@ -35,6 +35,7 @@ from app.domain.contracts import (
     ManifestPaths,
     ScaleSpec,
 )
+from app.domain.discovery import dataset_folder
 from app.domain.errors import P2PError
 from app.domain.events import MAX_LINES, EventType
 from app.domain.models import (
@@ -364,7 +365,8 @@ class ExecutingStep:
             for a in report.get("data_archives") or []
             if isinstance(a, dict) and a.get("name") != "smoke"
         ]
-        expected = sorted(d.id.replace("/", "__") for d in plan.datasets)
+        # two splits of one dataset are in one archive (A-75)
+        expected = sorted({dataset_folder(d.id) for d in plan.datasets})
         failed = P2PError(ErrorCode.PROVISION_FAILED, "the provision report has no valid digests")
         try:
             archives = ArchiveDigests.model_validate(

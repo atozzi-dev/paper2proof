@@ -1,11 +1,16 @@
 """Mistakes in the Coder's script that no run shows: it passes and measures something else
-(A-74), or states a number it never uses (A-76); and gradients written by hand (A-78). Pure
-functions for the CPU pool; the caller turns what they find into hints."""
+(A-74), states a number it never uses (A-76) or reads two splits as one (A-75); and gradients
+written by hand (A-78). Pure functions for the CPU pool; the caller turns what they find into
+hints."""
 
 import ast
 import re
 import warnings
+from collections.abc import Mapping, Sequence
+from itertools import pairwise
 from typing import NamedTuple
+
+from app.domain.discovery import dataset_folder
 
 MAX_FOUND = 3
 _OBJECT_NAMES = frozenset({"object", "O"})
@@ -19,6 +24,64 @@ _BY_HAND = re.compile(r"_*(backward(_?(pass|prop\w*))?|back_?prop\w*)", re.IGNOR
 MAX_BY_HAND_BYTES = 500_000
 _AUTOGRAD = frozenset({"torch", "jax", "tensorflow", "autograd"})
 _EVERY_ATTRIBUTE = frozenset({"getmembers", "__dict__"})
+
+
+def _path_texts(tree: ast.Module) -> list[str]:
+    """The strings that may be part of a path: no docstring or other lone string, no key of a
+    dict or of a subscript (`parts["train"]`, `metrics["mlp/train/acc"]`)."""
+    skipped: set[int] = set()
+    for node in ast.walk(tree):
+        keys: list[ast.expr | None] = []
+        if isinstance(node, ast.Expr):
+            keys = [node.value]
+        elif isinstance(node, ast.Dict):
+            keys = list(node.keys)
+        elif isinstance(node, ast.Subscript):
+            keys = [node.slice]
+        for key in keys:
+            if isinstance(key, ast.Constant | ast.JoinedStr):
+                skipped.update(id(part) for part in ast.walk(key))
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in skipped
+    ]
+
+
+def _names_folder(text: str, dataset_folder: str, split: str) -> bool:
+    """`train`, `train/…`, `/train/…` (joined to a path) or `…/<dataset folder>/train/…`."""
+    if text.strip("/").split("/")[0] == split:
+        return True
+    parts = text.split("/")
+    return any(pair == (dataset_folder, split) for pair in pairwise(parts))
+
+
+def splits_not_apart(
+    files: dict[str, bytes], planned: Mapping[str, Sequence[str]]
+) -> list[tuple[str, int, str]]:
+    """For each dataset fetched in two splits of which the code names one nowhere (A-75), the
+    first line that reads the data: file, line, dataset. A script that reads the dataset's whole
+    folder trains on the test rows, and nothing fails. A tripwire on the text, not a proof."""
+    scripts = [path for path in sorted(files) if path.endswith(".py")]
+    trees = {path: parsed(files[path].decode("utf-8", "replace")) for path in scripts}
+    texts = [text for tree in trees.values() if tree is not None for text in _path_texts(tree)]
+    lines = [
+        (path, number, line.split("#", 1)[0])
+        for path, tree in trees.items()
+        if tree is not None
+        for number, line in enumerate(files[path].decode("utf-8", "replace").splitlines(), 1)
+    ]
+    found = []
+    for dataset, splits in planned.items():
+        folder = dataset_folder(dataset)
+        if len(splits) < 2 or all(any(_names_folder(t, folder, s) for t in texts) for s in splits):
+            continue
+        reads = (hit for hit in lines if folder in hit[2] or "P2P_DATA_DIR" in hit[2])
+        if (first := next(reads, None)) is not None:
+            found.append((first[0], first[1], dataset))
+    return found
 
 
 def parsed(code: str) -> ast.Module | None:

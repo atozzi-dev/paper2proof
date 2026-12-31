@@ -16,13 +16,14 @@ import json
 import math
 import re
 import warnings
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from pydantic import ValidationError
 
 from app.discovery.tavily import TavilyClient, TavilyUnavailable
 from app.domain.contracts import ARCHIVE_NAME_PATTERN, ArchiveDigests
+from app.domain.discovery import DEFAULT_SPLIT, data_folders, dataset_folder, planned_splits
 from app.domain.errors import P2PError
 from app.domain.events import EventType
 from app.domain.models import (
@@ -84,7 +85,11 @@ from app.orchestrator.experiment_review import (
 )
 from app.orchestrator.fallback import package_requests
 from app.orchestrator.fsm import StepResult
-from app.orchestrator.script_checks import hand_written_gradients, object_dtype_tests
+from app.orchestrator.script_checks import (
+    hand_written_gradients,
+    object_dtype_tests,
+    splits_not_apart,
+)
 from app.orchestrator.setup_check import (
     Declared,
     impossible_rows,
@@ -207,6 +212,10 @@ class _State:
         )
         self.failed_fixes = fixes if isinstance(fixes, int) and not isinstance(fixes, bool) else 0
         self.gradients_warned = False  # this attempt only: a hint, not a rule
+        # The same, for two splits read as one (A-75): the workspace last told, and the datasets
+        # whose script the Coder sent again unchanged. The finished script is checked once more.
+        self.splits_told: str | None = None
+        self.splits_accepted: set[str] = set()
         self.difference_warned: set[str] = set()  # this attempt only: a hint, not a rule
         self.option_warned: set[str] = set()  # the same, for extra generator options
         self.setup_warned: set[str] = set()  # the same, for setup values off the plan
@@ -619,7 +628,7 @@ class SmokeTestingStep:
                 claims=[c.model_dump(mode="json") for c, _ in claims if c.id in measured],
                 measures=body["measures"],
                 setup=[item.model_dump(mode="json") for item in plan.setup],
-                facts=_machine_facts(plan, schemas),
+                facts=_machine_facts(plan, schemas, body["mixed_splits"]),
                 excerpt=excerpt,
                 files=files,
                 script=script,
@@ -741,7 +750,13 @@ class SmokeTestingStep:
                             env = await executor.prepare(ctx.run_id, ws.files)
                         try:
                             result = await self._run_smoke(
-                                ctx, executor, env, ws, state, args, datasets=bool(plan.datasets)
+                                ctx,
+                                executor,
+                                env,
+                                ws,
+                                state,
+                                args,
+                                splits=planned_splits(plan.datasets),
                             )
                         finally:  # a refusal's counters too: a full disk survives a restart
                             await save()
@@ -774,6 +789,7 @@ class SmokeTestingStep:
                             review if self._review else None,
                             _rows_of_the_only_split(plan, schemas),
                             why,
+                            planned_splits(plan.datasets),
                         )
                     else:  # pragma: no cover - parse_args only returns the types above
                         raise ToolError(f"unsupported tool {call.name}")
@@ -814,7 +830,7 @@ class SmokeTestingStep:
         state: _State,
         args: RunSmoke,
         *,
-        datasets: bool = False,
+        splits: Mapping[str, Sequence[str]],
     ) -> str:
         script = args.script.removeprefix("workspace/")
         extra = check_user_args(args.args)
@@ -848,7 +864,7 @@ class SmokeTestingStep:
         if state.refused is not None and state.refused[0] == sha:  # the checks below, again
             raise ToolError(state.refused[1])
         try:
-            await self._check_workspace(ctx, ws, datasets)
+            await self._check_workspace(ctx, ws, bool(splits))
         except ToolError as err:
             state.refused = (sha, str(err))
             raise
@@ -874,6 +890,24 @@ class SmokeTestingStep:
                 "hand are easy to get wrong. If the paper's method is itself a way to compute "
                 "gradients, or this function does something else, call run_smoke again unchanged "
                 "(no smoke run was spent)"
+            )
+        unread = {k: v for k, v in splits.items() if k not in state.splits_accepted}
+        mixed = await _mixed_splits(ctx, ws, unread)
+        if mixed and state.splits_told == sha:  # sent again unchanged: the Coder's choice
+            state.splits_accepted.update(dataset for _, _, dataset in mixed)
+        elif mixed:  # A-75: nothing fails, and the test rows are trained on
+            state.splits_told = sha
+            found = "; ".join(
+                f"workspace/{path}:{line} reads {dataset}, whose splits are in "
+                + " and ".join(
+                    f"$P2P_DATA_DIR/{dataset_folder(dataset)}/{split}/" for split in splits[dataset]
+                )
+                for path, line, dataset in mixed
+            )
+            raise ToolError(
+                f"{found}, but the script does not name both folders. Read each split from its "
+                "own folder, and never train on the rows you measure on. If the experiment needs "
+                "one split only, call run_smoke again unchanged (no smoke run was spent)"
             )
         state.smoke_runs += 1
         try:
@@ -1213,6 +1247,7 @@ class SmokeTestingStep:
         review: Callable[[dict[str, Any]], Awaitable[Review]] | None = None,
         rows: int | None = None,
         forced: str | None = None,
+        splits: Mapping[str, Sequence[str]] | None = None,
     ) -> StepResult:
         if not args.measures:  # the Coder says nothing can be tested faithfully here
             _check_measures(claims, args, {}, state.difference_warned)  # each claim, once
@@ -1306,6 +1341,7 @@ class SmokeTestingStep:
             validate_argv(["python", script, *args.args])
         except SmokeContractError as err:
             raise ToolError(str(err)) from None
+        mixed = await _mixed_splits(ctx, ws, splits or {})  # what will run, accepted or not
         body: dict[str, Any] = {  # smoke_result.json
             "entrypoint": f"workspace/{script}",
             "args": list(args.args),
@@ -1322,6 +1358,7 @@ class SmokeTestingStep:
             "loss_broadcast": last.get("broadcast") is not None,
             "stand_in_flags": state.stand_in_flags,
             "swap_hints": state.swap_hints,
+            "mixed_splits": [dataset for _, _, dataset in mixed],
             "setup": [record.model_dump(mode="json") for record in records],
         }
         if review is not None:
@@ -1762,40 +1799,82 @@ def _data_layout(plan: Plan) -> list[str]:
         "Data (provisioned before the run; nothing can be downloaded: torchvision, keras, tfds "
         "and openml downloaders fail):"
     ]
-    for dataset in plan.datasets:
-        folder = dataset.id.replace("/", "__")
-        lines.append(
-            f"- {dataset.id}, split {dataset.split or 'train'} only: the dataset repository's "
-            f"parquet files under $P2P_DATA_DIR/{folder}/ (find them with "
+    splits = planned_splits(plan.datasets)
+    for dataset, folder in zip(plan.datasets, data_folders(plan.datasets), strict=True):
+        line = (
+            f"- {dataset.id}, split {dataset.split or DEFAULT_SPLIT} only: the dataset "
+            f"repository's parquet files under $P2P_DATA_DIR/{folder}/ (find them with "
             f"Path(os.environ['P2P_DATA_DIR'], '{folder}').rglob('*.parquet') and read them with "
-            "pandas.read_parquet; image columns hold encoded bytes). When the paper evaluates on "
-            "another split, hold out part of this one and say so in a comment."
+            "pandas.read_parquet; image columns hold encoded bytes)."
         )
-    first = plan.datasets[0].id.replace("/", "__")
+        if len(splits[dataset.id]) == 1:
+            line += (
+                " When the paper evaluates on another split, hold out part of this one and say so "
+                "in a comment."
+            )
+        lines.append(line)
+    lines += [_two_splits(ident, names) for ident, names in splits.items() if len(names) > 1]
+    first = plan.datasets[0].id
     lines.append(  # A-50: the same path in both, so the smoke run tests the experiment's
-        f"- with --smoke, $P2P_DATA_DIR/{first}/ holds only the first rows of "
-        f"{plan.datasets[0].id} (one parquet file) and the other folders are not mounted: read "
-        "the data the same way in both."
+        f"- with --smoke, $P2P_DATA_DIR/{first.replace('/', '__')}/ holds only the first rows of "
+        f"{first} (one parquet file) and the other folders are not mounted: read the data the "
+        "same way in both."
+        if len(splits[first]) == 1
+        else f"- with --smoke, both folders of {first} hold only their first rows (one parquet "
+        "file each) and other datasets are not mounted: read the data the same way in both."
     )
     return lines
 
 
+async def _mixed_splits(
+    ctx: RunContext, ws: Workspace, splits: Mapping[str, Sequence[str]]
+) -> list[tuple[str, int, str]]:
+    try:  # a hint, never a reason to fail the run
+        return await ctx.run_cpu(splits_not_apart, ws.files, splits, timeout_s=10)
+    except TimeoutError:
+        return []
+
+
+def _two_splits(ident: str, names: Sequence[str]) -> str:
+    """How to use the two splits of a dataset (A-75): the paper's own test rows are on disk,
+    apart from the training rows."""
+    test = next(name for name in names if name != DEFAULT_SPLIT)
+    if DEFAULT_SPLIT not in names or not test.lower().startswith(("test", "val", "dev", "eval")):
+        return (
+            f"- {ident}: splits {' and '.join(names)} are each read from their own folder; never "
+            "train or choose anything on the rows the metric is measured on."
+        )
+    return (
+        f"- {ident}: train on split {DEFAULT_SPLIT}, measure on split {test}, each read from its "
+        f"own folder; never train or choose anything on split {test}. Validation rows come from "
+        f"split {DEFAULT_SPLIT}."
+    )
+
+
 _IMAGE_TYPE = "struct<bytes: binary"  # a Hugging Face image column
+
+
+def _folder_of(schema: Mapping[str, Any]) -> str:
+    """The folder a dataset's description is of, as `data_folders` names it."""
+    return "/".join(filter(None, (schema["name"], schema.get("split"))))
 
 
 def _data_schemas(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
     """The planned datasets' columns, as untrusted text (they come from the files), then how to
     read them, written here (A-69). Production, 2026-12-29: Distillation spent its 8 smoke runs
     finding out how MNIST's images are stored and that fixed row numbers left a split empty."""
-    planned = {d.id.replace("/", "__") for d in plan.datasets}
-    lines, images, subset = [], False, None
+    planned = set(data_folders(plan.datasets))
+    lines, images = [], False
+    subset: dict[str, int] = {}  # its rows, by folder
     for schema in schemas:
-        if schema["name"] not in planned:
+        folder = _folder_of(schema)
+        if folder not in planned:  # a split's name comes from the report: only the plan's
             continue
+        planned.remove(folder)
         files, smoke_rows = schema["files"], schema["smoke_rows"]
-        head = f"{schema['name']}: {schema['rows']} rows in {files} file{'s'[: files != 1]}"
+        head = f"{folder}: {schema['rows']} rows in {files} file{'s'[: files != 1]}"
         if smoke_rows is not None:
-            subset = smoke_rows
+            subset[folder] = smoke_rows
             head += f"; {smoke_rows} rows with --smoke"
         lines.append(head)
         for column in schema["columns"]:
@@ -1820,9 +1899,14 @@ def _data_schemas(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
             "a dict: decode it with PIL.Image.open(io.BytesIO(value['bytes'])), then "
             "numpy.asarray."
         )
-    if subset is not None:
+    if subset:
+        rows = (
+            f"{next(iter(subset.values()))} rows"
+            if len(subset) == 1
+            else " and ".join(f"{count} rows in {folder}" for folder, count in subset.items())
+        )
         out.append(
-            f"With --smoke the script finds only {subset} rows: there, take every split (train, "
+            f"With --smoke the script finds only {rows}: there, take every split (train, "
             "validation, test) as a share of the rows it finds, so that none is empty; use the "
             "paper's sizes in the full run. The subset may hold only some of the classes: take "
             "the number of classes from the paper, not from the rows read."
@@ -1840,20 +1924,30 @@ def _rows_of_the_only_split(plan: Plan, schemas: Sequence[dict[str, Any]]) -> in
     return rows if type(rows) is int and rows > 0 else None
 
 
-def _machine_facts(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
+def _machine_facts(
+    plan: Plan, schemas: Sequence[dict[str, Any]], mixed: Sequence[str] = ()
+) -> list[str]:
     """What the script's reviewer cannot know from the code (A-74): in spike S16 no model saw an
     empty test set before it was told how many rows the only split has."""
-    known = {schema["name"]: schema for schema in schemas}
+    known = {_folder_of(schema): schema for schema in schemas}
     lines = []
-    for dataset in plan.datasets:
-        schema = known.get(dataset.id.replace("/", "__"))
-        line = f"Data on disk: {dataset.id}, split {dataset.split or 'train'} only"
+    folders = data_folders(plan.datasets)
+    last = {d.id: index for index, d in enumerate(plan.datasets)}
+    for index, (dataset, folder) in enumerate(zip(plan.datasets, folders, strict=True)):
+        schema = known.get(folder)
+        line = f"Data on disk: {dataset.id}, split {dataset.split or DEFAULT_SPLIT}"
+        line += f", in {folder}" if "/" in folder else " only"  # one of two splits (A-75)
         if schema is not None:
             names = ", ".join(f"{c['name']} ({c['type']})" for c in schema["columns"])
             line += f": {schema['rows']} rows, columns {names}"
-        lines.append(line + ". No other split is on disk.")
+        lines.append(line + "." + " No other split is on disk." * (index == last[dataset.id]))
     if not lines:
         lines.append("Data on disk: none, the script makes or loads its own data.")
+    lines += [
+        f"The script does not name both folders of {ident}: check that it does not train on the "
+        "rows it is tested on."
+        for ident in mixed
+    ]
     lines.append(  # tests/orchestrator/test_script_checks.py checks the images' lock files
         "Library versions: pandas 3 (text columns have dtype `str`; `dtype == object` is False "
         "for them), numpy 2, current PyTorch and scikit-learn."

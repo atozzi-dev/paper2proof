@@ -416,6 +416,83 @@ async def test_a_dataset_the_retry_kept_is_noted_as_dropped_not_replaced(
     assert len(about) == 1 and "dropped" in about[0]  # the conditions never claim a fix
 
 
+async def _no_test_split(datasets: list[DatasetReq], run_cpu: RunCpu) -> DatasetReport:
+    missing = [d for d in datasets if d.split == "test"]
+    return DatasetReport(
+        kept=[d for d in datasets if d.split != "test"],
+        dropped=[
+            DatasetProblem(id=d.id, split=d.split, reason="has no parquet files for split test")
+            for d in missing
+        ],
+        unchecked=[],
+    )
+
+
+async def test_a_split_that_cannot_be_fetched_leaves_the_other_one(
+    store: Store, tmp_path: Path
+) -> None:
+    """A-75: the notes and the warning are about the split, the dataset is still there."""
+    models = FakeModelClient(LLM_FIXTURES, case="two_splits")
+    plan, _, events = await _plan(
+        store, tmp_path, "two_splits", dataset_check=_no_test_split, models=models
+    )
+    assert [(d.id, d.split) for d in plan.datasets] == [("uoft-cs/cifar10", "train")]
+    [warning] = [p for p in events if isinstance(p, WarningPayload)]
+    assert "without that split" in warning.message and "split test" in warning.message
+    about = [n for n in plan.notes if "cifar10" in n]
+    assert about == ["dataset uoft-cs/cifar10 dropped: has no parquet files for split test"]
+
+
+async def test_a_dataset_missing_in_both_splits_is_warned_about_once(
+    store: Store, tmp_path: Path
+) -> None:
+    async def none(datasets: list[DatasetReq], run_cpu: RunCpu) -> DatasetReport:
+        problems = [DatasetProblem(id=d.id, split=d.split, reason="not found") for d in datasets]
+        return DatasetReport(kept=[], dropped=problems, unchecked=[])
+
+    models = FakeModelClient(LLM_FIXTURES, case="two_splits")
+    plan, _, events = await _plan(store, tmp_path, "two_splits", dataset_check=none, models=models)
+    [warning] = [p for p in events if isinstance(p, WarningPayload)]
+    assert "the experiment runs without it" in warning.message
+    assert len([n for n in plan.notes if "cifar10" in n]) == 1
+
+
+async def test_a_split_the_retry_leaves_out_is_said_to_be_missing(
+    store: Store, tmp_path: Path
+) -> None:
+    """Security review of A-75: "replaced" would claim a fix, the dataset is still there."""
+    models = FakeModelClient(LLM_FIXTURES, case="two_splits_then_one")
+    plan, _, events = await _plan(
+        store, tmp_path, "two_splits_then_one", dataset_check=_no_test_split, models=models
+    )
+    assert [(d.id, d.split) for d in plan.datasets] == [("uoft-cs/cifar10", "train")]
+    [warning] = [p for p in events if isinstance(p, WarningPayload)]
+    assert "without that split" in warning.message
+    about = [n for n in plan.notes if "cifar10" in n]
+    assert about == ["dataset uoft-cs/cifar10 dropped: has no parquet files for split test"]
+
+
+@pytest.mark.parametrize(
+    ("case", "kept"), [("train_missing_then_test", []), ("case_changed", ["train", "test"])]
+)
+async def test_the_retry_never_leaves_the_test_split_alone(
+    store: Store, tmp_path: Path, case: str, kept: list[str]
+) -> None:
+    """Re-check of A-75. An id written in another case is the same dataset: nothing is missing."""
+
+    async def once(datasets: list[DatasetReq], run_cpu: RunCpu) -> DatasetReport:
+        bad = [d for d in datasets if d.split == "train" and d.id == "uoft-cs/cifar10"]
+        problems = [DatasetProblem(id=d.id, split=d.split, reason="over its cap") for d in bad]
+        left = [d for d in datasets if d not in bad]
+        return DatasetReport(kept=left, dropped=problems, unchecked=[])
+
+    models = FakeModelClient(LLM_FIXTURES, case=case)
+    plan, _, events = await _plan(store, tmp_path, case, dataset_check=once, models=models)
+    assert [d.split for d in plan.datasets] == kept
+    warned = [p for p in events if isinstance(p, WarningPayload)]
+    assert bool(warned) == (not kept)
+
+
 class _RetryFails(FakeModelClient):
     """The Planner's second answer is unusable (a P2PError after repair)."""
 
@@ -800,23 +877,19 @@ def test_a_known_dataset_already_planned_is_not_added_again(planned: str) -> Non
     assert corrected.datasets == plan.datasets and notes == []
 
 
-def test_a_dataset_planned_twice_is_kept_once_with_its_first_split() -> None:
-    """Distillation (production, 2026-10-30): MNIST planned as train and test. The provisioner
-    names a dataset's archive after its id: two archives of the same name broke the run."""
+def test_a_split_planned_twice_is_kept_once() -> None:
+    """Two splits of one dataset are both kept (A-75, tests/steps/test_two_splits.py)."""
     plan = _plan_with(
         DatasetReq(kind="hf", id="ylecun/mnist", split="train"),
         DatasetReq(kind="hf", id="uoft-cs/cifar10"),
-        DatasetReq(kind="hf", id="YLeCun/MNIST", split="test"),  # Hugging Face ids ignore case
+        DatasetReq(kind="hf", id="YLeCun/MNIST"),  # Hugging Face ids ignore case; train
     )
     corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30, max_seeds=3)
     assert [(d.id, d.split) for d in corrected.datasets] == [
         ("ylecun/mnist", "train"),
         ("uoft-cs/cifar10", None),
     ]
-    assert notes == [
-        "dataset YLeCun/MNIST dropped: ylecun/mnist is already planned and one split per "
-        "dataset is fetched (the experiment holds out part of it for the other split)"
-    ]
+    assert notes == ["dataset ylecun/mnist (split train) is planned twice: kept once"]
 
 
 def test_two_claims_on_one_known_dataset_add_it_once() -> None:

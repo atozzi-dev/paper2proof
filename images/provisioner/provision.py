@@ -55,13 +55,16 @@ PACKAGE = re.compile(
 REPO_URL = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 GIT_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 HF_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,95})?$")
-SPLIT = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+SPLIT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")  # a folder's name too (A-75)
+DEFAULT_SPLIT = "train"
 SALT = re.compile(r"^[A-Za-z0-9_.:+-]{1,300}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 LOCK_NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==", re.MULTILINE)
 MAX_PACKAGES = 30
 MAX_DATASETS = 3
+MAX_SPLITS = 2  # of one dataset, each fetched into its own folder (A-75)
 MAX_DATASET_BYTES = 20 * 2**30
+MAX_SPLITS_BYTES = 11 * 2**30  # two splits in one archive: a Sandbox takes inputs up to 12 GiB
 MAX_SMOKE_ROWS = 100_000
 MAX_SMOKE_BYTES = 50 * 2**20
 MAX_REPO_BYTES = 2**30
@@ -113,6 +116,14 @@ class Dataset:
     max_bytes: int
 
 
+def by_dataset(datasets: Sequence[Dataset]) -> dict[str, list[Dataset]]:
+    """The planned splits of each dataset, by its id, in the plan's order."""
+    planned: dict[str, list[Dataset]] = {}
+    for dataset in datasets:
+        planned.setdefault(dataset.id, []).append(dataset)
+    return planned
+
+
 @dataclass(frozen=True)
 class Manifest:
     run_id: str
@@ -144,7 +155,8 @@ class Runner(Protocol):
     ) -> str: ...
 
 
-Fetcher = Callable[[str, "str | None", Path, int], None]  # download a split's parquet files
+# Download a split's parquet files; the last argument is the dataset's other planned split.
+Fetcher = Callable[[str, "str | None", Path, int, "str | None"], None]
 SmokeBuilder = Callable[[Path, Path, int], None]  # first N rows of downloaded parquet files
 
 
@@ -217,9 +229,9 @@ def _validate(data: Any) -> Manifest:
         if repo_ref is not None and (not GIT_REF.fullmatch(repo_ref) or ".." in repo_ref):
             raise _fail("invalid git ref")
     raw_datasets = data.get("datasets") or []
-    if len(raw_datasets) > MAX_DATASETS:
+    if len(raw_datasets) > MAX_DATASETS * MAX_SPLITS:
         raise _fail(f"at most {MAX_DATASETS} datasets")
-    datasets = []
+    datasets: list[Dataset] = []
     for entry in raw_datasets:
         if not isinstance(entry, dict) or entry.get("kind") != "hf":
             raise _fail("only Hugging Face datasets are supported")
@@ -232,6 +244,16 @@ def _validate(data: Any) -> Manifest:
         if not 0 < max_bytes <= MAX_DATASET_BYTES:
             raise _fail("invalid dataset size cap")
         datasets.append(Dataset(id=entry["id"], split=split, max_bytes=max_bytes))
+    planned = by_dataset(datasets)
+    if len({i.replace("/", "__") for i in planned}) < len(planned):
+        raise _fail("two datasets would share one folder")
+    if len(planned) > MAX_DATASETS:
+        raise _fail(f"at most {MAX_DATASETS} datasets")
+    for dataset_id, splits in planned.items():
+        if len({s.split or DEFAULT_SPLIT for s in splits}) < len(splits):
+            raise _fail(f"a split of dataset {dataset_id} is listed twice")
+        if len(splits) > MAX_SPLITS:
+            raise _fail(f"at most {MAX_SPLITS} splits of one dataset")
     if sum(d.max_bytes for d in datasets) > MAX_DATASET_BYTES:
         raise _fail("datasets over the total size cap")
     smoke = data.get("smoke_subset")
@@ -629,18 +651,57 @@ def split_files(names: Sequence[str], split: str) -> list[str]:
     return wanted
 
 
+def _config(name: str, split: str) -> tuple[str, str]:
+    """The folders of a split's file before and after the split's own part, if it has one. A
+    dataset with several configurations, or folds, has different ones."""
+    folders = name.split("/")[:-1]
+    at = folders.index(split) if split in folders else len(folders)
+    return "/".join(folders[:at]), "/".join(folders[at + 1 :])
+
+
+def paired_files(names: Sequence[str], splits: Sequence[str]) -> list[list[str]] | None:
+    """The files of two splits planned together: both from the one configuration that has them.
+    None when none or several do, because the rows of one split may then be in the other's files
+    (dair-ai/emotion's `unsplit/train` holds its test rows; folds share all of theirs)."""
+    by_config: list[dict[tuple[str, str], list[str]]] = []
+    for split in splits:
+        found: dict[tuple[str, str], list[str]] = {}
+        for name in split_files(names, split):
+            found.setdefault(_config(name, split), []).append(name)
+        by_config.append(found)
+    common = set(by_config[0]).intersection(*by_config[1:])
+    if len(common) != 1:
+        return None
+    [config] = common
+    files = [found[config] for found in by_config]
+    return files if len(set().union(*files)) == sum(map(len, files)) else None
+
+
+def wanted_files(
+    dataset_id: str, names: Sequence[str], split: str, beside: str | None
+) -> list[str]:
+    """The files to fetch for a split; `beside` is the dataset's other planned split (A-75)."""
+    wanted = split_files(names, split)
+    if not wanted:
+        raise _fail(f"dataset {dataset_id} has no parquet files for split {split}")
+    if beside is None:
+        return wanted
+    pair = paired_files(names, (split, beside))
+    if pair is None:
+        raise _fail(f"splits {split} and {beside} of dataset {dataset_id} are not clearly apart")
+    return pair[0]
+
+
 def hf_fetch(  # pragma: no cover - runs in the image
-    dataset_id: str, split: str | None, dest: Path, max_bytes: int
+    dataset_id: str, split: str | None, dest: Path, max_bytes: int, beside: str | None = None
 ) -> None:
     """Download only the split's parquet files, after checking their total size."""
     from huggingface_hub import HfApi, snapshot_download
 
-    split_name = split or "train"
+    split_name = split or DEFAULT_SPLIT
     info = HfApi().dataset_info(dataset_id, files_metadata=True)
     by_name = {s.rfilename: s for s in info.siblings or []}
-    wanted = [by_name[n] for n in split_files(list(by_name), split_name)]
-    if not wanted:
-        raise _fail(f"dataset {dataset_id} has no parquet files for split {split_name}")
+    wanted = [by_name[n] for n in wanted_files(dataset_id, list(by_name), split_name, beside)]
     total = sum(s.size or 0 for s in wanted)
     if total > max_bytes:
         raise _fail(f"dataset {dataset_id} split {split_name} is {total} bytes, over its cap")
@@ -650,6 +711,7 @@ def hf_fetch(  # pragma: no cover - runs in the image
     snapshot_download(
         repo_id=dataset_id,
         repo_type="dataset",
+        revision=info.sha,  # the commit whose files were just checked
         local_dir=dest,
         allow_patterns=[s.rfilename for s in wanted],
     )
@@ -796,6 +858,26 @@ def parquet_smoke(source: Path, dest: Path, rows: int) -> None:
     pq.write_table(pa.concat_tables(tables), dest / "smoke.parquet")
 
 
+def _split_folders(splits: Sequence[Dataset]) -> list[str]:
+    """The folder of each split in its dataset's: none for a dataset planned with one split."""
+    return [s.split or DEFAULT_SPLIT for s in splits] if len(splits) > 1 else [""]
+
+
+def _same_file(one: Path, other: Path, clock: Clock) -> bool:
+    """Whether a parquet file is in both folders, under any name. Only files of a size that both
+    have are read, once each."""
+    folders = [[(p.stat().st_size, p) for p in f.rglob("*.parquet")] for f in (one, other)]
+    both = {size for size, _ in folders[0]} & {size for size, _ in folders[1]}
+    digests: list[set[str]] = []
+    for files in folders:
+        digests.append(set())
+        for size, path in files:
+            if size in both:
+                clock.timeout()
+                digests[-1].add(_sha256(path))
+    return bool(digests[0] & digests[1])
+
+
 def fetch_datasets(
     manifest: Manifest,
     paths: Paths,
@@ -806,36 +888,54 @@ def fetch_datasets(
     smoke: SmokeBuilder,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
     """[{name, sha256}] for each archive written under staging/data/, and what the datasets
-    look like (A-69)."""
+    look like (A-69). One archive per dataset: with two splits it has a folder for each, and so
+    has the smoke subset (A-75), which shares its rows between them."""
     archives: list[dict[str, str]] = []
-    names = []
-    for dataset in manifest.datasets:
-        clock.timeout()
-        name = dataset.id.replace("/", "__")
-        dest = paths.work / "data" / name
-        fetch(dataset.id, dataset.split, dest, dataset.max_bytes)
-        if _size(dest) > dataset.max_bytes:
-            raise _fail(f"dataset {dataset.id} is larger than its {dataset.max_bytes}-byte cap")
-        digest = _pack(dest, paths.staging / "data" / f"{name}.tar.zst", runner, env, clock)
-        archives.append({"name": name, "sha256": digest})
-        names.append(name)
+    planned = by_dataset(manifest.datasets)
+    data = paths.work / "data"
+    for dataset_id, splits in planned.items():
+        name = dataset_id.replace("/", "__")
+        folders = _split_folders(splits)
+        for dataset, folder in zip(splits, folders, strict=True):
+            clock.timeout()
+            dest = data / name / folder
+            beside = next((other for other in folders if other != folder), None)
+            fetch(dataset.id, dataset.split, dest, dataset.max_bytes, beside)
+            if _size(dest) > dataset.max_bytes:
+                which = f"{dataset.id} (split {folder})" if folder else dataset.id
+                raise _fail(f"dataset {which} is larger than its {dataset.max_bytes}-byte cap")
+        size = _size(data / name)
+        if len(splits) > 1:
+            if size > MAX_SPLITS_BYTES:
+                raise _fail(f"the splits of {dataset_id} are larger than {MAX_SPLITS_BYTES} bytes")
+            if _same_file(data / name / folders[0], data / name / folders[1], clock):
+                # the test rows would be training rows
+                raise _fail(f"the splits of dataset {dataset_id} are in the same files")
+        if shutil.disk_usage(data).free < 2 * size:  # the archive, and its copy to the run bucket
+            raise _fail("not enough local disk for the dataset")
+        out = paths.staging / "data" / f"{name}.tar.zst"
+        archives.append({"name": name, "sha256": _pack(data / name, out, runner, env, clock)})
     if manifest.smoke_dataset:
-        source = paths.work / "data" / manifest.smoke_dataset.replace("/", "__")
-        if not source.is_dir():
+        if manifest.smoke_dataset not in planned:
             raise _fail("the smoke subset must come from one of the plan's datasets")
+        source = data / manifest.smoke_dataset.replace("/", "__")
         dest = paths.work / "smoke"
-        smoke(source, dest, manifest.smoke_rows)
+        folders = _split_folders(planned[manifest.smoke_dataset])
+        for folder in folders:
+            smoke(source / folder, dest / folder, max(1, manifest.smoke_rows // len(folders)))
         if _size(dest) > MAX_SMOKE_BYTES:
             raise _fail("smoke subset over 50 MB: lower smoke_subset.rows")
         digest = _pack(dest, paths.staging / "data" / "smoke.tar.zst", runner, env, clock)
         archives.append({"name": "smoke", "sha256": digest})
     schemas = []
-    subset_of = (manifest.smoke_dataset or "").replace("/", "__")
-    for name in names:  # packed (and the smoke subset built): free the local disk
-        source = paths.work / "data" / name
-        subset = paths.work / "smoke" if name == subset_of else None
-        schemas += _describe(source, subset, runner, env, clock)
-        shutil.rmtree(source, ignore_errors=True)
+    for dataset_id, splits in planned.items():  # packed, the subset built: free the local disk
+        name = dataset_id.replace("/", "__")
+        for folder in _split_folders(splits):
+            subset = paths.work / "smoke" / folder if dataset_id == manifest.smoke_dataset else None
+            for described in _describe(data / name / folder, subset, runner, env, clock):
+                of = {"name": name, "split": folder} if folder else {}
+                schemas.append({**described, **of})
+        shutil.rmtree(data / name, ignore_errors=True)
     return archives, schemas
 
 

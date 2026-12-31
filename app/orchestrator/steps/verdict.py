@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from app.bundle.build import BundleBuilder
 from app.domain.contracts import ExecManifest
+from app.domain.discovery import HF_DATASET_ID, MAX_DATASETS
 from app.domain.errors import P2PError
 from app.domain.events import EventType
 from app.domain.models import (
@@ -176,6 +177,7 @@ class VerdictStep:
                 _flags(smoke),
                 _setup(smoke),
                 _findings(smoke, claim.id),
+                _mixed(smoke),
             )
             for claim, _ in await planned_claims(ctx, plan)
         ]
@@ -208,6 +210,7 @@ class VerdictStep:
         flags: list[str] | None = None,
         setup: Sequence[SetupRecord] = (),
         review: Sequence[tuple[str, str | None]] = (),
+        mixed: Sequence[str] = (),
     ) -> dict[str, Any]:
         """One claim: decide() on its measurements (none if it was not measured), the reason
         adjusted by code, the Limitations by code, the Judge's prose only as explanation."""
@@ -248,6 +251,7 @@ class VerdictStep:
             preset=where[1],
             measurements=measurements if measured is not None else None,
             stand_in_flags=flags,
+            mixed_splits=mixed,
             setup=setup,
             not_started=analysis.seeds_not_started,
             cut=analysis.seeds_cut,
@@ -308,6 +312,14 @@ def _flags(smoke: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
     return [f for f in raw if isinstance(f, str) and _FLAG.fullmatch(f)][:10]
+
+
+def _mixed(smoke: Any) -> list[str]:
+    """The datasets whose two splits the finished script may read as one (A-75)."""
+    raw = smoke.get("mixed_splits") if isinstance(smoke, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [d for d in raw if isinstance(d, str) and HF_DATASET_ID.fullmatch(d)][:MAX_DATASETS]
 
 
 def _findings(smoke: Any, claim_id: str) -> list[tuple[str, str | None]]:

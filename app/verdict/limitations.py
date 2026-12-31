@@ -52,6 +52,7 @@ def limitations(
     preset: str | None = None,
     measurements: Measurements | None = None,
     stand_in_flags: list[str] | None = None,
+    mixed_splits: Sequence[str] = (),
     setup: Sequence[SetupRecord] = (),
     not_started: Sequence[int] = (),
     cut: Sequence[int] = (),
@@ -109,6 +110,11 @@ def limitations(
             + ", ".join(stand_in_flags)
             + ") and was changed before the experiment ran: check the code in the Proof Bundle."
         )
+    lines += [  # A-75, found by code; ids in the shape VerdictStep checks
+        f"To check: we could not confirm that the script reads the two splits of {dataset} "
+        "apart; its test rows may be among its training rows."
+        for dataset in mixed_splits
+    ]
     lines += [f"To check: {review_line(problem, where)}." for problem, where in review]
     lines += [f"Setup: {setup_line(r)}." for r in differ]
     lines += [f"Deviation: {_plain(d)}" for d in deviations if _plain(d)]

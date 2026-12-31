@@ -898,6 +898,37 @@ async def test_archive_digests_are_kept_and_validated(store: Store, tmp_path: Pa
     ]
 
 
+@pytest.mark.parametrize(
+    ("archives", "ok"),
+    [
+        (["ylecun__mnist", "smoke"], True),
+        # an image from before A-75 mixes both splits in one folder and lists it twice
+        (["ylecun__mnist", "ylecun__mnist", "smoke"], False),
+        (["smoke"], False),
+    ],
+)
+async def test_the_fetched_archives_are_the_planned_datasets(
+    store: Store, tmp_path: Path, archives: list[str], ok: bool
+) -> None:
+    """Before the Coder and its smoke runs are paid for."""
+    ctx, artifacts = await _setup(store, tmp_path, packages=[])
+    stored = artifacts.get_json(PLAN_KEY)
+    stored["plan"]["datasets"] = [
+        {"kind": "hf", "id": "ylecun/mnist", "split": s} for s in ("train", "test")
+    ]
+    artifacts.put_json(PLAN_KEY, stored)
+    storage = FakeRunStorage()
+    report = {"data_archives": [{"name": n, "sha256": "f" * 64} for n in archives]}
+    jobs = FakeJobBackend(on_submit=_writes_report(storage, fetch=report))
+    step = _step(store, artifacts, storage, FakeClock())
+    if ok:
+        assert (await step.run(RunContext(**{**ctx.__dict__, "jobs": jobs}))).output_ref
+        return
+    with pytest.raises(P2PError, match="provisioner image") as err:
+        await step.run(RunContext(**{**ctx.__dict__, "jobs": jobs}))
+    assert err.value.code is ErrorCode.PROVISION_FAILED
+
+
 async def test_leftover_smoke_jobs_are_stopped_before_provisioning(
     store: Store, tmp_path: Path
 ) -> None:
@@ -1243,7 +1274,12 @@ async def _fallen_back(
     )
     artifacts.put_json(  # stored by attempt 1, for the GPU plan
         f"runs/{RUN}/fetch_report.json",
-        {**_fetch_report(), "repo_commit": "0" * 40, "data_archives": [], "datasets": []},
+        {
+            **_fetch_report(),
+            "repo_commit": "0" * 40,
+            "data_archives": [{"name": "uoft-cs__cifar10", "sha256": "f" * 64}],
+            "datasets": [],
+        },
     )
     previous = [
         (StepName.INGESTING, "i"),
@@ -1274,7 +1310,9 @@ async def test_the_fallback_fetches_the_data_its_cpu_plan_needs(
 ) -> None:
     ctx, artifacts = await _fallen_back(store, tmp_path, cpu_datasets=["ylecun/mnist"])
     storage = FakeRunStorage()
-    ctx = RunContext(**{**ctx.__dict__, "jobs": FakeJobBackend(on_submit=_writes_report(storage))})
+    fetch = {"data_archives": [{"name": "ylecun__mnist", "sha256": "f" * 64}]}
+    jobs = FakeJobBackend(on_submit=_writes_report(storage, fetch=fetch))
+    ctx = RunContext(**{**ctx.__dict__, "jobs": jobs})
     await _step(store, artifacts, storage, FakeClock()).run(ctx)
     assert f"p2p-fetch-{RUN[2:]}-2" in ctx.jobs.jobs  # type: ignore[attr-defined]
     assert _manifest(ctx, JobKind.FETCH)["datasets"][0]["id"] == "ylecun/mnist"
@@ -1420,7 +1458,7 @@ def test_a_column_out_of_shape_is_left_out(change: dict[str, object]) -> None:
 def test_datasets_and_columns_are_capped() -> None:
     label = MNIST_SCHEMA["columns"][1]
     wide = {**MNIST_SCHEMA, "columns_total": 784, "columns": [label] * 784}
-    kept = _schemas([wide] * 5)
+    kept = _schemas([wide] * 8)
     assert isinstance(kept, list)
-    assert [len(d["columns"]) for d in kept] == [40, 40, 40]
+    assert [len(d["columns"]) for d in kept] == [40] * 6  # 3 datasets, 2 splits each
     assert kept[0]["columns_total"] == 784

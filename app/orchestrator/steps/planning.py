@@ -16,11 +16,14 @@ from app.discovery.known_datasets import KnownDataset, named_in
 from app.discovery.pypi_project import authors_package
 from app.domain.contracts import MAX_SEED  # numpy, torch and random all take it
 from app.domain.discovery import (
+    DEFAULT_SPLIT,
     HF_DATASET_ID,
     HF_SPLIT,
     MAX_DATASETS,
     MAX_DATASETS_BYTES,
+    MAX_SPLITS,
     Discovery,
+    dataset_folder,
 )
 from app.domain.errors import P2PError
 from app.domain.events import EventType
@@ -150,6 +153,34 @@ def _named(
     return list(found.values())
 
 
+def _split(dataset: DatasetReq) -> str:
+    return dataset.split or DEFAULT_SPLIT
+
+
+def _fits(dataset: DatasetReq, datasets: Sequence[DatasetReq]) -> bool:
+    """Whether it fits the provisioner's caps next to `datasets`: the splits of one dataset count
+    as one dataset, and their bytes together."""
+    ids = {d.id for d in datasets} | {dataset.id}
+    total = sum(d.max_bytes for d in datasets) + dataset.max_bytes
+    return len(ids) <= MAX_DATASETS and total <= MAX_DATASETS_BYTES
+
+
+def _without_training(
+    datasets: Sequence[DatasetReq], asked: Sequence[DatasetReq]
+) -> tuple[list[DatasetReq], list[str]]:
+    """`datasets` minus the splits whose training split was `asked` for and is not there (A-75):
+    alone, the test split would be trained on. With the notes that say so."""
+    trained = {d.id.lower() for d in datasets if _split(d) == DEFAULT_SPLIT}
+    lost = {  # a slice ("train[:10%]") asks for the training split too
+        d.id.lower() for d in asked if _split(d).split("[")[0] == DEFAULT_SPLIT
+    } - trained
+    return [d for d in datasets if d.id.lower() not in lost], [
+        f"dataset {d.id} (split {_split(d)}) dropped: its training split cannot be fetched"
+        for d in datasets
+        if d.id.lower() in lost
+    ]
+
+
 def correct_plan(
     plan: Plan,
     *,
@@ -178,33 +209,44 @@ def correct_plan(
     seeds = [s for s in plan.seeds if s <= MAX_SEED][:max_seeds]
     seeds += [s for s in range(max_seeds + len(seeds)) if s not in seeds][: max_seeds - len(seeds)]
     datasets: list[DatasetReq] = []
-    repeated = 0
+    noted = 0
     for dataset in plan.datasets:  # the provisioner would refuse anything else (fail early)
-        valid = HF_DATASET_ID.fullmatch(dataset.id) and (
-            dataset.split is None or HF_SPLIT.fullmatch(dataset.split)
+        same = [d for d in datasets if d.id.lower() == dataset.id.lower()]
+        folders = {dataset_folder(d.id).lower() for d in datasets}
+        valid = (
+            HF_DATASET_ID.fullmatch(dataset.id) is not None
+            and (dataset.split is None or HF_SPLIT.fullmatch(dataset.split) is not None)
+            # "a/b" and "a__b" would share one folder
+            and (bool(same) or dataset_folder(dataset.id).lower() not in folders)
         )
-        first = next((d for d in datasets if d.id.lower() == dataset.id.lower()), None)
-        if valid and first is not None:  # its archive is named after the id: one split each
-            repeated += 1
-            notes.append(
-                f"dataset {dataset.id} dropped: {first.id} is already planned and one split per "
-                "dataset is fetched (the experiment holds out part of it for the other split)"
-            )
-            continue
-        total = sum(d.max_bytes for d in datasets) + dataset.max_bytes
-        if valid and len(datasets) < MAX_DATASETS and total <= MAX_DATASETS_BYTES:
+        if valid and same:  # another split of it (A-75), under the same id: one archive for both
+            dataset = dataset.model_copy(update={"id": same[0].id})
+            split = _split(dataset)
+            if split in {_split(d) for d in same}:
+                noted += 1
+                notes.append(f"dataset {dataset.id} (split {split}) is planned twice: kept once")
+                continue
+            if len(same) >= MAX_SPLITS:
+                noted += 1
+                notes.append(
+                    f"dataset {dataset.id} (split {split}) dropped: at most {MAX_SPLITS} splits "
+                    "of one dataset are fetched"
+                )
+                continue
+        if valid and _fits(dataset, datasets):
             datasets.append(dataset)
-    if len(datasets) + repeated != len(plan.datasets):
+    if len(datasets) + noted != len(plan.datasets):
         notes.append(
             f"dropped datasets that are invalid or over the cap ({MAX_DATASETS} datasets, "
             f"{MAX_DATASETS_BYTES // 2**30} GiB in total)"
         )
+    datasets, lost = _without_training(datasets, plan.datasets)
+    notes += lost
     for known in _named(claim_ids, named or {}):  # the experiment runs offline: no downloads
         if any(d.id.lower() in known.ids for d in datasets):
             continue
         copy = DatasetReq(kind="hf", id=known.hf_id)
-        total = sum(d.max_bytes for d in datasets) + copy.max_bytes
-        if len(datasets) < MAX_DATASETS and total <= MAX_DATASETS_BYTES:
+        if _fits(copy, datasets):
             datasets.append(copy)
             notes.append(f"dataset {known.hf_id} added: a claim is on {known.name}")
         else:
@@ -582,6 +624,7 @@ class PlanningStep:
             except P2PError:  # no usable second plan: keep the first, minus what cannot run
                 plan = plan.model_copy(update={"datasets": report.kept})
             else:
+                before = report.dropped
                 plan, _ = correct_plan(
                     retried,
                     selected=selected,
@@ -589,22 +632,37 @@ class PlanningStep:
                     max_seeds=ctx.limits.per_run.max_seeds,
                     named=named,
                 )
-                kept = {d.id for d in plan.datasets}
-                notes += [
+                splits = {(d.id.lower(), _split(d)) for d in plan.datasets}
+                names = {d.id.lower() for d in plan.datasets}
+                left, lost = _without_training(
+                    plan.datasets, [DatasetReq(kind="hf", id=d.id, split=d.split) for d in before]
+                )
+                plan = plan.model_copy(update={"datasets": left})
+                notes += lost
+                notes += dict.fromkeys(  # both splits of a dataset may have one reason
                     f"dataset {d.id} replaced: {d.reason}"
-                    for d in report.dropped
-                    if d.id not in kept  # still planned: noted as dropped below, never as fixed
+                    for d in before  # still planned: noted as dropped below, never as fixed
+                    if d.id.lower() not in names
+                )
+                left_out = [  # a split the Planner gave up: missing, not replaced (A-75)
+                    d
+                    for d in before
+                    if d.id.lower() in names
+                    and (d.id.lower(), d.split or DEFAULT_SPLIT) not in splits
                 ]
                 report = await check(plan.datasets, ctx.run_cpu)
                 plan = plan.model_copy(update={"datasets": report.kept})
-            for d in report.dropped:
+                report = report.model_copy(update={"dropped": [*left_out, *report.dropped]})
+            still = {d.id for d in plan.datasets}  # its other split can be fetched (A-75)
+            for d in {(d.id, d.reason): d for d in report.dropped}.values():
                 notes.append(f"dataset {d.id} dropped: {d.reason}")
+                without = "that split" if d.id in still else "it"
                 await ctx.emit(
                     EventType.WARNING,
                     {
                         "code": "DATASET_UNAVAILABLE",
                         "message": f"dataset {d.id} cannot be fetched ({d.reason}): the "
-                        "experiment runs without it",
+                        f"experiment runs without {without}",
                     },
                 )
         if report.unchecked:

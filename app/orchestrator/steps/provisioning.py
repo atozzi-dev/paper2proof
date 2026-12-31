@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from app.discovery.github import MAX_REPO_BYTES, repo_size_kib
-from app.domain.discovery import Discovery
+from app.domain.discovery import HF_SPLIT, MAX_DATASETS, MAX_SPLITS, Discovery, dataset_folder
 from app.domain.errors import P2PError
 from app.domain.events import EventType
 from app.domain.models import (
@@ -117,6 +117,11 @@ def _dataset_schema(value: object) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
     name, columns = value.get("name"), value.get("columns")
+    split: dict[str, Any] = {}  # only a dataset fetched in two splits has one (A-75)
+    if value.get("split") is not None:
+        if not isinstance(value["split"], str) or not HF_SPLIT.fullmatch(value["split"]):
+            return None
+        split = {"split": value["split"]}
     counts = {k: _count(value.get(k)) for k in ("files", "rows", "columns_total")}
     if not isinstance(name, str) or not _DATASET.fullmatch(name) or not isinstance(columns, list):
         return None
@@ -129,7 +134,8 @@ def _dataset_schema(value: object) -> dict[str, Any] | None:
         texts = {k: _short(column.get(k), limit) for k, limit in _COLUMN_CHARS.items()}
         if None not in texts.values():
             kept.append({**texts, "smoke_values": _count(column.get("smoke_values"))})
-    return {"name": name, **counts, "smoke_rows": _count(value.get("smoke_rows")), "columns": kept}
+    rows = _count(value.get("smoke_rows"))
+    return {"name": name, **split, **counts, "smoke_rows": rows, "columns": kept}
 
 
 def parse_fetch_report(raw: bytes, run_id: str) -> dict[str, Any] | None:
@@ -169,7 +175,7 @@ def parse_fetch_report(raw: bytes, run_id: str) -> dict[str, Any] | None:
         ],
         "dataset_schemas": [
             schema
-            for s in (schemas if isinstance(schemas, list) else [])[:3]
+            for s in (schemas if isinstance(schemas, list) else [])[: MAX_DATASETS * MAX_SPLITS]
             if (schema := _dataset_schema(s)) is not None
         ],
     }
@@ -350,6 +356,13 @@ class ProvisioningStep:
                 return StepResult(next=RunStatus.CANCELLED)
             await asyncio.to_thread(self._artifacts.put_json, fetch_key, fetched)
         files = await self._validated(ctx, fetched, parse_fetch_report)
+        archives = [a["name"] for a in files["data_archives"]]
+        if any(archives.count(dataset_folder(d.id)) != 1 for d in plan.datasets):
+            raise P2PError(  # A-75: before the Coder is paid for
+                ErrorCode.PROVISION_FAILED,
+                "the fetched data is not one archive per planned dataset: check that the "
+                "provisioner image is the one this version needs",
+            )
         report = {"schema": "p2p.provision-report/v1", "run_id": ctx.run_id, **overlay, **files}
         key = f"runs/{ctx.run_id}/provision_report.json"
         await asyncio.to_thread(self._artifacts.put_json, key, report)

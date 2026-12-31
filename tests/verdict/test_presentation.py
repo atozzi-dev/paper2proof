@@ -353,6 +353,28 @@ def test_a_stand_in_the_coder_had_to_remove_is_a_limitation() -> None:
     assert "workspace/train.py:64" in text and "stand-in" in text and "Proof Bundle" in text
 
 
+def test_splits_the_script_may_have_mixed_are_a_limitation() -> None:
+    from app.verdict.limitations import limitations as _limits
+
+    text = _limits(
+        scale=ScaleSpec(full=True),
+        planned_seeds=[0, 1, 2],
+        used_seeds=[0, 1, 2],
+        gpu="cpu",
+        exit_reason="completed",
+        deviations=[],
+        mixed_splits=["ylecun/mnist"],
+    )
+    assert "ylecun/mnist" in text and "test rows may be among its training rows" in text
+
+
+def test_only_dataset_ids_are_read_as_mixed_splits() -> None:
+    from app.orchestrator.steps.verdict import _mixed
+
+    assert _mixed({"mixed_splits": ["ylecun/mnist", "a b", "x\n- y", 5]}) == ["ylecun/mnist"]
+    assert _mixed({}) == _mixed(None) == _mixed({"mixed_splits": "x"}) == []
+
+
 def test_the_baseline_mismatch_template_says_what_it_means() -> None:
     text = template_explanation(
         _verdict(VerdictKind.INCONCLUSIVE, ReasonCode.BASELINE_MISMATCH), CLAIM

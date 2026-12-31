@@ -151,6 +151,35 @@ directory is present) clones the repository and downloads the datasets, and writ
 }
 ```
 
+`datasets` lists at most 3 datasets with at most 2 splits each, one entry per split (A-75). An
+entry without a split means `train`, no split is listed twice, and `max_bytes` caps each entry and,
+at 20 GiB, all of them together. Each dataset is one archive, `data/<name>.tar.zst`:
+
+| Planned splits of the dataset | Files in the archive, and under `$P2P_DATA_DIR/<name>/` |
+|---|---|
+| One | the repository's parquet files, at the top |
+| Two | a folder per split, `<split>/`, with that split's parquet files |
+
+The smoke subset has the same folders, with a `smoke.parquet` in each, and `rows` is shared
+between them (256 each of 512).
+
+The two splits must be apart, or the test rows would be training rows. Both come from the one
+configuration (folder of the repository) that has them, and only from it: `dair-ai/emotion` keeps
+every row, the test rows too, in `unsplit/train`. When no configuration or several have both
+(folds), PLANNING keeps the training split alone, and the provisioner refuses the pair. The
+provisioner also refuses two splits with a file of the same content. The test split is never
+fetched without its training split. Two splits are at most 11 GiB together, since a Sandbox takes
+an archive up to 12 GiB. At the end of PROVISIONING the archives must be the planned datasets, one
+each.
+
+A script that names only one of the two folders is sent back before a smoke run, and again after
+each change that leaves it so; sent again unchanged, it goes on. `smoke_result.json` then lists the
+dataset in `mixed_splits`, the reviewers are told, and the Limitations say it.
+
+The runner images know nothing of this:
+they extract one archive per dataset, as before. The provisioner image must be the one with A-75
+before a control plane that plans two splits is deployed.
+
 `fetch_report.json`: `{schema: "p2p.fetch-report/v1", run_id, repo, repo_commit,
 requirement_files, repo_files_sha256, repo_sha256, datasets, data_archives, smoke,
 dataset_schemas}`.
@@ -166,7 +195,9 @@ its loader without spending smoke runs to find out:
     {"name": "label", "type": "int64", "sample": "5", "smoke_values": 10}]}]
 ```
 
-`smoke_rows` is null for a dataset the smoke subset was not cut from; `smoke_values` counts the
+A dataset fetched in two splits has one entry for each, with the same `name` and a `split` field
+(A-75), which the others do not have. `smoke_rows` is null for a dataset the smoke subset was not
+cut from; `smoke_values` counts the
 distinct values of an integer, boolean or text column in that subset. At most 40 columns are
 listed; names, types and samples are shortened to 100, 200 and 120 printable characters. A dataset
 that cannot be described is left out: that never fails the job (each is read in a child process
@@ -248,7 +279,8 @@ python <entrypoint> --seed <int> --out <dir> [--smoke] [--config <path>]
   named by the Coder (e.g. `{"forest/accuracy": 0.97, "logreg/accuracy": 0.91}`). Keys match
   `^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$`.
 - `--smoke` finishes in ≤ 120 s on CPU. Its data is read from the same dataset folder as the
-  full run, which in a smoke run holds only the first rows of the plan's first dataset (the
+  full run, which in a smoke run holds only the first rows of the plan's first dataset, of each of
+  its splits when it has two (the
   plan's other datasets are not mounted); a script never names the smoke subset itself.
 - No network. No writes outside `<dir>` and `/tmp`.
 - Exit code 0 on success.

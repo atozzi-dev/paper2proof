@@ -111,7 +111,9 @@ class FakeRunner:
         return ""
 
 
-def fake_fetch(dataset_id: str, split: str | None, dest: Path, max_bytes: int) -> None:
+def fake_fetch(
+    dataset_id: str, split: str | None, dest: Path, max_bytes: int, beside: str | None = None
+) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "train-00000-of-00001.parquet").write_bytes(b"PAR1")
 
@@ -907,7 +909,9 @@ def test_names_from_the_dataset_are_cleaned_and_shortened(tmp_path: Path) -> Non
 
 
 def _fetched(tmp_path: Path, runner: FakeRunner, **overrides: Any) -> dict[str, Any]:
-    def fetch(dataset_id: str, split: str | None, dest: Path, max_bytes: int) -> None:
+    def fetch(
+        dataset_id: str, split: str | None, dest: Path, max_bytes: int, beside: str | None = None
+    ) -> None:
         if dataset_id == "org/broken":
             fake_fetch(dataset_id, split, dest, max_bytes)  # not a parquet file
         else:
@@ -1008,3 +1012,183 @@ def test_a_report_near_its_cap_is_written_without_descriptions(tmp_path: Path) -
 def test_the_tests_read_parquet_with_the_version_of_the_image() -> None:
     locked = (ROOT / "images/provisioner/requirements.lock").read_text(encoding="utf-8")
     assert f"\npyarrow=={pa.__version__} " in locked
+
+
+# --- two splits of one dataset (A-75) -------------------------------------------------------------
+
+
+def _two(first: str | None = "train", second: str | None = "test") -> list[dict[str, Any]]:
+    return [
+        {"kind": "hf", "id": "org/good", "split": s, "max_bytes": 10**9} for s in (first, second)
+    ]
+
+
+def _splits(tmp_path: Path, runner: FakeRunner, fetch: Any, **overrides: Any) -> dict[str, Any]:
+    given = {
+        "datasets": _two(),
+        "smoke_subset": {"dataset": "org/good", "rows": 10},
+        **overrides,
+    }
+    report = provision.provision(
+        provision.validate_manifest(fetch_manifest(**given)),
+        _paths(tmp_path, cache="absent"),
+        runner,
+        fetch,
+        provision.parquet_smoke,
+        deadline_s=1080,
+    )
+    return dict(report)
+
+
+class _KeepsTrees(FakeRunner):
+    """Remembers which files each archive was packed from."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.packed: dict[str, list[str]] = {}
+
+    def __call__(self, argv: Sequence[str], **kwargs: Any) -> str:
+        argv = list(argv)
+        if argv[0] == "tar":
+            source = Path(argv[argv.index("-C") + 1])
+            files = [p for p in source.rglob("*") if p.is_file()]
+            name = Path(argv[argv.index("-cf") + 1]).name.removeprefix(".").removesuffix(".local")
+            self.packed[name] = sorted(p.relative_to(source).as_posix() for p in files)
+        return super().__call__(argv, **kwargs)
+
+
+def _rows(
+    dataset_id: str, split: str | None, dest: Path, max_bytes: int, beside: str | None = None
+) -> None:
+    rows = 60 if split in (None, "train") else 20
+    _parquet(dest / f"plain/{split}-0.parquet", {"label": list(range(rows))})
+
+
+def test_two_splits_are_fetched_into_folders_of_their_own(tmp_path: Path) -> None:
+    runner = _KeepsTrees()
+    report = _splits(tmp_path, runner, _rows)
+    # one archive for the dataset, as the runners expect
+    assert report["datasets"] == ["org__good"]
+    assert [a["name"] for a in report["data_archives"]] == ["org__good", "smoke"]
+    assert runner.packed["org__good.tar.zst"] == [
+        "test/plain/test-0.parquet",
+        "train/plain/train-0.parquet",
+    ]
+    # the subset has the same folders, and its rows are shared between them
+    assert runner.packed["smoke.tar.zst"] == ["test/smoke.parquet", "train/smoke.parquet"]
+    described = [(d["name"], d["split"], d["rows"], d["smoke_rows"]) for d in
+                 report["dataset_schemas"]]  # fmt: skip
+    assert described == [("org__good", "train", 60, 5), ("org__good", "test", 20, 5)]
+    assert not (tmp_path / "work/data/org__good").exists()  # the disk is freed
+
+    from app.orchestrator.steps.provisioning import parse_fetch_report
+
+    parsed = parse_fetch_report(json.dumps(report).encode(), RUN)  # the reader agrees
+    assert parsed is not None and parsed["dataset_schemas"] == report["dataset_schemas"]
+
+
+def test_one_split_keeps_the_layout_it_had(tmp_path: Path) -> None:
+    runner = _KeepsTrees()
+    report = _splits(tmp_path, runner, _rows, datasets=_two()[:1])
+    assert runner.packed["org__good.tar.zst"] == ["plain/train-0.parquet"]
+    assert runner.packed["smoke.tar.zst"] == ["smoke.parquet"]
+    [described] = report["dataset_schemas"]
+    assert described["smoke_rows"] == 10 and "split" not in described
+
+
+def test_two_splits_with_the_same_content_are_refused(tmp_path: Path) -> None:
+    """A renamed copy: the test rows would be training rows."""
+
+    def same(dataset_id: str, split: str, dest: Path, max_bytes: int, beside: str) -> None:
+        _parquet(dest / f"plain/{split}-0.parquet", {"label": [1]})
+
+    with pytest.raises(provision.ProvisionError, match="same files"):
+        _splits(tmp_path, FakeRunner(), same)
+
+
+def test_each_file_is_hashed_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for split in ("train", "test"):
+        for i in range(10):
+            (tmp_path / split).mkdir(exist_ok=True)
+            (tmp_path / split / f"{i}.parquet").write_text(f"{split[:2]}{i}")
+    hashed: list[Path] = []
+    real = provision._sha256
+    monkeypatch.setattr(provision, "_sha256", lambda p: hashed.append(p) or real(p))
+    clock = provision.Clock(provision.time.time() + 60)
+    assert not provision._same_file(tmp_path / "train", tmp_path / "test", clock)
+    assert len(hashed) == len(set(hashed)) == 20
+    with pytest.raises(provision.ProvisionError, match="deadline"):
+        provision._same_file(tmp_path / "train", tmp_path / "test", provision.Clock(1.0))
+
+
+def test_each_split_is_fetched_knowing_the_other(tmp_path: Path) -> None:
+    seen = []
+
+    def fetch(dataset_id: str, split: str, dest: Path, max_bytes: int, beside: str | None) -> None:
+        seen.append((split, beside))
+        _rows(dataset_id, split, dest, max_bytes)
+
+    for name, datasets in (("two", _two()), ("one", _two()[:1])):
+        (tmp_path / name).mkdir()
+        _splits(tmp_path / name, FakeRunner(), fetch, datasets=datasets)
+    assert seen == [("train", "test"), ("test", "train"), ("train", None)]
+
+
+def test_the_files_of_a_split_depend_on_the_other_one() -> None:
+    """dair-ai/emotion: `unsplit/train` holds the test rows (security review)."""
+    names = ["split/train-0.parquet", "unsplit/train-0.parquet", "split/test-0.parquet"]
+    assert provision.wanted_files("a/b", names, "train", None) == names[:2]
+    assert provision.wanted_files("a/b", names, "train", "test") == names[:1]
+    assert provision.wanted_files("a/b", names, "test", "train") == names[2:]
+    with pytest.raises(provision.ProvisionError, match="not clearly apart"):
+        provision.wanted_files("a/b", ["f/train.parquet", "g/test.parquet"], "train", "test")
+    with pytest.raises(provision.ProvisionError, match="no parquet files for split dev"):
+        provision.wanted_files("a/b", names, "dev", None)
+
+
+def test_the_archive_needs_its_own_room_on_the_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both splits are on disk when they are packed, and the copy may share that disk."""
+    usage = provision.shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(provision.shutil, "disk_usage", lambda _: usage._replace(free=100))
+    with pytest.raises(provision.ProvisionError, match="not enough local disk"):
+        _splits(tmp_path, FakeRunner(), _rows)
+
+
+def test_two_splits_together_have_a_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(provision, "MAX_SPLITS_BYTES", 10)
+    (tmp_path / "one").mkdir()
+    with pytest.raises(provision.ProvisionError, match="splits of org/good are larger"):
+        _splits(tmp_path, FakeRunner(), _rows)
+    _splits(tmp_path / "one", FakeRunner(), _rows, datasets=_two()[:1])  # its own cap only
+
+
+def test_each_split_has_its_own_size_cap(tmp_path: Path) -> None:
+    datasets = _two()
+    datasets[1]["max_bytes"] = 10
+    with pytest.raises(provision.ProvisionError, match=r"org/good \(split test\) is larger"):
+        _splits(tmp_path, FakeRunner(), _rows, datasets=datasets)
+
+
+@pytest.mark.parametrize(
+    ("datasets", "message"),
+    [
+        (_two("train", "train"), "twice"),
+        (_two(None, "train"), "twice"),
+        ([*_two(), _two("validation")[0]], "at most 2 splits"),
+        (_two("train", ".."), "split"),
+        (_two("train", "."), "split"),
+        ([{**_two()[0], "id": f"org/d{i}"} for i in range(4)], "at most 3 datasets"),
+        ([{**d, "max_bytes": 11 * 2**30} for d in _two()], "total size cap"),
+        ([{**_two()[0], "id": i} for i in ("a/b", "a__b")], "one folder"),
+    ],
+)
+def test_split_lists_that_are_refused(datasets: list[dict[str, Any]], message: str) -> None:
+    with pytest.raises(provision.ProvisionError, match=message):
+        provision.validate_manifest(fetch_manifest(datasets=datasets))
+
+
+def test_three_datasets_with_two_splits_each_are_accepted() -> None:
+    datasets = [{**d, "id": f"org/d{i}"} for i in range(3) for d in _two()]
+    assert len(provision.validate_manifest(fetch_manifest(datasets=datasets)).datasets) == 6

@@ -246,7 +246,7 @@ latest round:
   so no smoke run could start (`SMOKE_EXHAUSTED`).
 - **NAU (2001.05016):** the Coder did not get a passing smoke run within its 8 (`SMOKE_EXHAUSTED`).
 
-Over the rounds, set B's failures turned into fixes in code: one split per dataset, no
+Over the rounds, set B's failures turned into fixes in code: no split fetched twice, no
 sdist-only packages, the authors' package for a repository found by search, a public copy of
 Adult, the whole time allowance in Sandboxes, refusals for flat parquet globs, and the relative
 implausibility rule. What is left is mostly what a 4 vCPU sandbox cannot do in 30 minutes.
