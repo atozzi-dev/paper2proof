@@ -4,15 +4,17 @@ turns what they find into hints."""
 
 import ast
 import warnings
-from collections.abc import Iterable
 from typing import NamedTuple
 
 MAX_FOUND = 3
 _OBJECT_NAMES = frozenset({"object", "O"})
 _PANDAS_3_READY = ("is_string_dtype", "is_numeric_dtype")
-
-
-_EVERY_NAME = frozenset({"globals", "locals", "vars"})  # `config = {k: v for k in globals()}`
+# What reads every name of a module at once: `config = {k: v for k, v in globals().items()}`.
+# The builtins count as names only: `model.eval()` and `args.dir` read none.
+_EVERY_NAME = frozenset(
+    {"globals", "locals", "vars", "dir", "exec", "eval", "getmembers", "__dict__"}
+)
+_EVERY_ATTRIBUTE = frozenset({"getmembers", "__dict__"})
 
 
 def parsed(code: str) -> ast.Module | None:
@@ -24,23 +26,26 @@ def parsed(code: str) -> ast.Module | None:
         return None
 
 
-def names_read(trees: Iterable[ast.Module]) -> frozenset[str] | None:
-    """The names some file reads, as a variable, an attribute, an import under another name or
-    a text (getattr); None when a file can read them all at once."""
+def names_read(tree: ast.Module) -> frozenset[str] | None:
+    """The names a file reads, as a variable, an attribute, an import under another name or a
+    text (getattr); None when it can read them all at once."""
     read: set[str] = set()
-    for tree in trees:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                read.add(node.id)
-            elif isinstance(node, ast.Attribute):
-                read.add(node.attr)
-            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-                read.add(node.target.id)
-            elif isinstance(node, ast.alias) and node.asname:
-                read.add(node.name)
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                read.add(node.value)
-    return None if read & _EVERY_NAME else frozenset(read)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in _EVERY_NAME:
+                return None
+            read.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _EVERY_ATTRIBUTE:
+                return None
+            read.add(node.attr)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            read.add(node.target.id)
+        elif isinstance(node, ast.alias) and node.asname:
+            read.add(node.name)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            read.add(node.value)
+    return frozenset(read)
 
 
 class Constants(NamedTuple):
@@ -50,7 +55,7 @@ class Constants(NamedTuple):
     idle: list[tuple[str, object]]
 
 
-def constants(tree: ast.Module, read: frozenset[str] | None) -> Constants:
+def constants(tree: ast.Module, read: frozenset[str]) -> Constants:
     """Comments are not in the tree and docstrings are skipped. A class body is its instances'
     fields, and a call has effects whatever its result is given to: both count as used."""
     found = Constants([], [])
@@ -75,7 +80,7 @@ def constants(tree: ast.Module, read: frozenset[str] | None) -> Constants:
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             names = [t.id for t in targets if isinstance(t, ast.Name)]
             calls = any(isinstance(n, ast.Call | ast.Await) for n in ast.walk(node))
-            unread = read is not None and not read & set(names)
+            unread = not read & set(names)
             if names and len(names) == len(targets) and unread and not calls:
                 idle = names[0]
         todo.extend((child, idle) for child in ast.iter_child_nodes(node))

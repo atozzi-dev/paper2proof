@@ -88,8 +88,11 @@ from app.orchestrator.setup_check import (
     Declared,
     impossible_rows,
     off_plan,
+    rows_doubt,
     setup_problems,
     setup_records,
+    unused_doubt,
+    unused_numbers,
 )
 from app.orchestrator.steps.common import (
     PAPER_EXCERPT_CHARS,
@@ -185,6 +188,7 @@ class _State:
         self.option_warned: set[str] = set()  # the same, for extra generator options
         self.setup_warned: set[str] = set()  # the same, for setup values off the plan
         self.rows_warned: set[str] = set()  # the same, for impossible training rows (A-76)
+        self.unused_warned: set[str] = set()  # the same, for numbers the script never uses
         self.broadcast_warned = False  # the same, for a loss PyTorch broadcast (A-50)
         self.dtype_warned = False  # the same, for text columns looked up as object (A-74)
         self.refused: tuple[str, str] | None = None  # (workspace sha256, why) of the last refusal
@@ -953,9 +957,10 @@ class SmokeTestingStep:
         rows: int | None,
     ) -> list[SetupRecord]:
         """The paper's conditions against what the script declares it uses (execution-contracts
-        §6.1): every condition once, each number one the cited file uses (a tripwire and not a
-        proof), one hint per condition whose value is off the plan's, and one per count of
-        training rows the only split on disk cannot give (A-76; `rows` is that split's). Nothing
+        §6.1): every condition once, each number written in the cited file (a tripwire and not a
+        proof). Then one hint per condition for a count of training rows the only split on disk
+        cannot give (`rows` is that split's), a number the script never uses (A-76) and a value
+        off the plan's: finished again unchanged, the first two are recorded as in doubt. Nothing
         is read outside the workspace and the repository snapshot. The errors carry ids and the
         Coder's own words, never the conditions' names or values, which are the paper's text."""
         declared = [Declared(d.id, d.value, d.where, d.as_paper) for d in args.setup]
@@ -976,15 +981,8 @@ class SmokeTestingStep:
                 f"{rows}. Declare the number of rows the full run really trains on, as a constant "
                 "the script uses; finished again unchanged, the run is judged at reduced scale"
             )
-        sources = {
-            f"workspace/{path}": data.decode("utf-8", "replace")
-            for path, data in ws.files.items()
-            if path.endswith(".py")
-        }
         try:
-            problems = await ctx.run_cpu(
-                setup_problems, list(setup), declared, files, sources, timeout_s=10
-            )
+            problems = await ctx.run_cpu(setup_problems, list(setup), declared, files, timeout_s=10)
         except TimeoutError:
             raise ToolError("the setup check timed out: cite a smaller file") from None
         if problems:
@@ -993,11 +991,25 @@ class SmokeTestingStep:
                 + "; ".join(printable(p) for p in problems)
                 + ". List every condition of the setup table once in finish `setup`, with the "
                 "value the full run uses and the workspace/ or repo/ file where that value is "
-                "written as an explicit constant the script uses. If the script uses another "
-                "value, declare that one"
+                "written as an explicit constant"
             )
-        known_rows = {ident: rows for ident in impossible if rows is not None}
-        records = setup_records(setup, declared, known_rows)
+        unused = await self._unused_numbers(ctx, ws, setup, declared, files)
+        new = {i: why for i, why in unused.items() if i not in {*impossible, *state.unused_warned}}
+        if new:
+            state.unused_warned.update(new)
+            raise ToolError(
+                "setup: "
+                + "; ".join(f"{ident}: {printable(why)}" for ident, why in new.items())
+                + ". Declare the value the full run really uses, as a constant the script reads, "
+                "and run_smoke again after an edit. If the script does use this value, or no "
+                "smoke run is left, call finish again unchanged and the run is judged at "
+                "reduced scale"
+            )
+        values = {d.id: d.value for d in declared}
+        doubts = {ident: unused_doubt(values[ident]) for ident in unused}
+        if rows is not None:
+            doubts |= {ident: rows_doubt(values[ident], rows) for ident in impossible}
+        records = setup_records(setup, declared, doubts)
         planned = [Declared(i.id, i.planned or i.paper, "", as_paper=True) for i in setup]
         no_hint = {*state.setup_warned, *impossible_rows(setup, planned, rows)}
         departed = [ident for ident in off_plan(setup, declared) if ident not in no_hint]
@@ -1010,6 +1022,26 @@ class SmokeTestingStep:
                 "reduced scale"
             )
         return records
+
+    async def _unused_numbers(
+        self,
+        ctx: RunContext,
+        ws: Workspace,
+        setup: Sequence[SetupItem],
+        declared: Sequence[Declared],
+        files: dict[str, str],
+    ) -> dict[str, str]:
+        sources = {
+            f"workspace/{path}": data.decode("utf-8", "replace")
+            for path, data in ws.files.items()
+            if path.endswith(".py")
+        }
+        try:
+            return await ctx.run_cpu(
+                unused_numbers, list(setup), declared, files, sources, timeout_s=10
+            )
+        except TimeoutError:  # the text search passed: as for a file that does not parse
+            return {}
 
     async def _check_dtypes(self, ctx: RunContext, ws: Workspace, state: _State) -> None:
         """A hint, once (A-74): the test may be on a numpy array, where it still works."""

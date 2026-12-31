@@ -5,9 +5,9 @@ finish, what its script uses for each. Everything here is deterministic and pure
 supply the facts, this code compares them and decides whether the run is at the paper's scale.
 
 Numbers are compared by value and looked up in the file the declaration cites: in a Python file
-of the workspace, among the numbers its code uses (A-76: not a comment, not a constant nobody
-reads), elsewhere by a text search. A tripwire and not a proof: a constant that is only printed
-passes it.
+of the workspace, among the numbers its code uses too (A-76: not a comment, not a constant
+nobody reads; said once, then the number does not count as the paper's). A tripwire and not a
+proof: a constant that is only printed passes it.
 Choices are stated by papers in prose that no text comparison matches with code, so for them
 the Coder's declaration decides, as for a metric's unit (docs/LIMITATIONS.md).
 
@@ -22,11 +22,14 @@ from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from app.domain.models import SetupItem, SetupKind, SetupRecord
-from app.orchestrator.script_checks import Constants, constants, names_read, parsed
+from app.orchestrator.script_checks import constants, names_read, parsed
 
 MAX_SETUP_ITEMS = 8
 MIN_CHOICE_CHARS = 2  # a shorter normalized choice says nothing
 STORED_CHARS = 80  # the bound of SetupRecord's text fields
+# A parsed file takes some 300 bytes a character, and the CPU workers serve every run: a larger
+# workspace is searched as text only.
+MAX_PARSED_CHARS = 500_000
 _UNSIGNED = r"(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _NUMBER = re.compile(rf"[-+]?{_UNSIGNED}")
 # A numeric token of a file: never part of a name or of a longer number, and without commas,
@@ -38,6 +41,8 @@ _TRAINING_ROWS = re.compile(
     rf"\btrain(?:ing)?[ -](?:(?:set|data|dataset|split) size|(?:(?:set|data) )?{_ROWS})$"
     r"|\b(?:size|rows) of (?:the )?train(?:ing)? (?:set|data|dataset|split)$"
 )
+# Rows the script makes, or takes from other data than the plan's dataset.
+_OTHER_ROWS = re.compile(r"synthetic|generated|simulated|augmented|pre-?train")
 
 
 class Declared(NamedTuple):
@@ -227,39 +232,82 @@ def _numbers_of(values: Sequence[object]) -> list[float]:
     return found
 
 
-def _not_used(value: str, where: str, code: Constants) -> str | None:
-    """Why a number written in a Python file is not one its code uses."""
-    if _written(value, _numbers_of(code.used)):
+class _Numbers(NamedTuple):
+    """The numbers of a Python file: those its code uses, and those of names nobody reads."""
+
+    used: list[float]
+    idle: list[tuple[str, list[float]]]
+
+
+def _why_unused(value: str, where: str, code: _Numbers) -> str | None:
+    if _written(value, code.used):
         return None
-    for name, idle in code.idle:
-        if _written(value, _numbers_of([idle])):
+    for name, numbers in code.idle:
+        if _written(value, numbers):
+            name = name[:STORED_CHARS]
             return f"{value} is only given to {name} in {where}, which nothing reads"
-    return f"{value} is only in a comment or a docstring of {where}"
+    return f"{value} is in {where}, but not as a number its code uses"
 
 
-def _workspace_code(files: Sequence[str], sources: Mapping[str, str]) -> dict[str, Constants]:
-    """The literals of the cited Python files of the workspace. One that does not parse is
-    searched as text, like a repository file: files we do not see may read its names."""
-    cited = [f for f in files if f in sources and f.startswith("workspace/") and f.endswith(".py")]
-    if not cited:
+def _code_numbers(cited: set[str], sources: Mapping[str, str]) -> dict[str, _Numbers]:
+    """The numbers of the cited files; empty when they cannot be told apart. One tree at a time
+    is kept, besides the cited ones."""
+    if sum(map(len, sources.values())) > MAX_PARSED_CHARS:
         return {}
-    trees = {f: t for f, text in sources.items() if f.endswith(".py") and (t := parsed(text))}
-    read = names_read(trees.values())
-    return {f: constants(trees[f], read) for f in cited if f in trees}
+    read: set[str] = set()
+    trees = {}
+    for path, text in sources.items():
+        tree = parsed(text)
+        if tree is None:
+            continue
+        names = names_read(tree)
+        if names is None:
+            return {}
+        read |= names
+        if path in cited:
+            trees[path] = tree
+    found = {}
+    for path, tree in trees.items():
+        literals = constants(tree, frozenset(read))
+        idle = [(name, _numbers_of([value])) for name, value in literals.idle]
+        found[path] = _Numbers(_numbers_of(literals.used), idle)
+    return found
+
+
+def unused_numbers(
+    items: Sequence[SetupItem],
+    declared: Sequence[Declared],
+    files: Mapping[str, str],
+    sources: Mapping[str, str],
+) -> dict[str, str]:
+    """The declared numbers that the cited workspace Python file states but does not use, with
+    the reason, for a declaration `setup_problems` accepted. `sources` is all the Python of the
+    workspace: what may read a constant. A file that does not parse is left to the text search,
+    like one of the repository, whose names files we do not see may read. The reasons carry the
+    Coder's own words only."""
+    numbers = {item.id for item in items if item.kind is SetupKind.NUMBER}
+    looked = [d for d in declared if d.id in numbers and d.where in files and d.where in sources]
+    code = _code_numbers({d.where for d in looked}, sources) if looked else {}
+    found = {}
+    for d in looked:
+        if d.where in code:
+            why = _why_unused(clean(d.value), clean(d.where), code[d.where])
+            if why is not None:
+                found[d.id] = why
+    return found
 
 
 def setup_problems(
     items: Sequence[SetupItem],
     declared: Sequence[Declared],
     files: Mapping[str, str],
-    sources: Mapping[str, str] | None = None,
 ) -> list[str]:
     """What is wrong with a finish declaration: ids first, then unknown files, then values
     that are empty, numbers that are not numbers or not written in the file they cite; one
     kind at a time. `files` maps `workspace/<path>` and `repo/<path>` to their text; each
-    cited file is scanned once. `sources` is the workspace: what may read a constant. The
-    messages go back to the Coder outside the untrusted wrapper, so they carry ids and the
-    Coder's own words only, never a condition's name or values (the paper's text)."""
+    cited file is scanned once. The messages go back to the Coder outside the untrusted
+    wrapper, so they carry ids and the Coder's own words only, never a condition's name or
+    values (the paper's text)."""
     ids = [d.id for d in declared]
     known = {item.id: item for item in items}
     problems = [f"{i} is declared more than once" for i in dict.fromkeys(ids) if ids.count(i) > 1]
@@ -277,8 +325,6 @@ def setup_problems(
     if problems:
         return problems
     numbers: dict[str, list[float]] = {}
-    cited = [d.where for d in declared if known[d.id].kind is SetupKind.NUMBER]
-    code = _workspace_code(cited, sources or {})
     for d in declared:
         value = clean(d.value)
         if not value:
@@ -292,8 +338,6 @@ def setup_problems(
                 numbers[d.where] = _numbers_in(files[d.where])
             if not _written(value, numbers[d.where]):
                 problems.append(f"{d.id}: {value} is not written in {clean(d.where)}")
-            elif d.where in code and (why := _not_used(value, clean(d.where), code[d.where])):
-                problems.append(f"{d.id}: {why}")
     return problems
 
 
@@ -311,7 +355,9 @@ def impossible_rows(
 
 def _is_training_rows(item: SetupItem) -> bool:
     name = clean(item.name).casefold()
-    return item.kind is SetupKind.NUMBER and _TRAINING_ROWS.search(name) is not None
+    if item.kind is not SetupKind.NUMBER or _OTHER_ROWS.search(name):
+        return False
+    return _TRAINING_ROWS.search(name) is not None
 
 
 def _matches_paper(item: SetupItem, declared: Declared) -> bool:
@@ -322,20 +368,27 @@ def _matches_paper(item: SetupItem, declared: Declared) -> bool:
     return declared.as_paper
 
 
-def _fewer(rows: int) -> str:
-    return f"fewer than {rows}: the test rows come from the same {rows}"
+def rows_doubt(value: str, rows: int) -> str:
+    """What a record shows for a count of `impossible_rows`: what was checked, no more."""
+    return f"{clean(value)[:20]} declared; {rows} rows on disk, test rows included"
+
+
+def unused_doubt(value: str) -> str:
+    """The same, for a number of `unused_numbers`."""
+    return f"{clean(value)[:20]} declared; not found in use in the code"
 
 
 def setup_records(
     items: Sequence[SetupItem],
     declared: Sequence[Declared],
-    impossible: Mapping[str, int] | None = None,
+    doubts: Mapping[str, str] | None = None,
 ) -> list[SetupRecord]:
     """One record per condition, in the plan's order, for a declaration `setup_problems`
-    accepted. Every text is cleaned: the records are shown with the verdicts. `impossible`
-    maps a condition of `impossible_rows` to the rows on disk: it is never the paper's."""
+    accepted. Every text is cleaned: the records are shown with the verdicts. `doubts` maps a
+    condition to what is shown instead of the declared number (`rows_doubt`, `unused_doubt`):
+    it never counts as the paper's."""
     by_id = {d.id: d for d in declared}
-    rows = impossible or {}
+    doubts = doubts or {}
     return [
         SetupRecord(
             id=item.id,
@@ -343,9 +396,9 @@ def setup_records(
             kind=item.kind,
             paper=clean(item.paper),
             planned=clean(_planned(item)),
-            used=_fewer(rows[item.id]) if item.id in rows else clean(by_id[item.id].value),
+            used=doubts.get(item.id) or clean(by_id[item.id].value),
             where=clean(by_id[item.id].where),
-            matches_paper=item.id not in rows and _matches_paper(item, by_id[item.id]),
+            matches_paper=item.id not in doubts and _matches_paper(item, by_id[item.id]),
         )
         for item in items
     ]

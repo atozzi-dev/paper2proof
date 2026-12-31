@@ -4,7 +4,10 @@ was judged at full scale with "all 5 listed conditions match the paper"."""
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from app.domain.events import WarningPayload
 from app.domain.models import DatasetReq, SetupItem, SetupKind, StepName
@@ -12,7 +15,8 @@ from app.execution.run_storage import FakeRunStorage
 from app.execution.smoke import FakeSmokeExecutor
 from app.models.client import Role
 from app.models.fake import FakeModelClient
-from app.orchestrator.steps.smoke_testing import SmokeTestingStep
+from app.orchestrator.budget import load_budget_limits
+from app.orchestrator.steps.smoke_testing import SmokeTestingStep, _rows_of_the_only_split
 from app.storage.store import Store
 from tests.steps.conftest import RUN
 from tests.steps.test_smoke_testing import MNIST_SCHEMA, PASS, _setup
@@ -101,20 +105,20 @@ async def test_the_distillation_script_is_refused_and_the_honest_number_is_reduc
     assert codes.count("SETUP_DEVIATION") == 1
 
 
-async def test_an_impossible_number_finished_twice_is_never_full_scale(
+async def test_the_production_script_finished_unchanged_is_judged_at_reduced_scale(
     store: Store, tmp_path: Path
 ) -> None:
-    read = SCRIPT.replace("def main", "print(TRAIN_CASES)\n\n\ndef main", 1)
-    assert read != SCRIPT
-    turns = [_write(read), SMOKE, _finish("60000"), _finish("60000")]
+    """What the hint promises, for a number that is impossible and never read at once."""
+    turns = [_write(SCRIPT), SMOKE, _finish("60000"), _finish("60000")]
     stored, errors, codes = await _run(store, tmp_path, turns, rows=60_000, smokes=1)
     assert len(errors) == 1
     [record] = stored["setup"]
-    assert record["matches_paper"] is False and record["used"].startswith("fewer than 60000")
+    assert record["matches_paper"] is False
+    assert record["used"] == "60000 declared; 60000 rows on disk, test rows included"
     assert codes.count("SETUP_DEVIATION") == 1
 
 
-async def test_with_enough_rows_an_unused_constant_is_still_refused(
+async def test_with_enough_rows_an_unused_constant_is_said_once(
     store: Store, tmp_path: Path
 ) -> None:
     used = SCRIPT.replace("n_train = n - n_test\n", "n_train = min(TRAIN_CASES, n - n_test)\n")
@@ -122,4 +126,35 @@ async def test_with_enough_rows_an_unused_constant_is_still_refused(
     stored, errors, codes = await _run(store, tmp_path, turns, rows=70_000, smokes=2)
     [error] = errors
     assert "60000 is only given to TRAIN_CASES in workspace/train.py, which nothing reads" in error
+    assert "finish again unchanged" in error
     assert stored["setup"][0]["matches_paper"] is True and "SETUP_DEVIATION" not in codes
+
+
+async def test_an_unused_constant_after_the_last_smoke_run_does_not_lose_the_run(
+    store: Store, tmp_path: Path
+) -> None:
+    """An edit would need a smoke run there is no more: the run goes on, at reduced scale."""
+    limit = load_budget_limits().per_run.fix_iterations
+    tries = [t for n in range(limit) for t in (_write(f"{SCRIPT}# try {n}\n"), SMOKE)]
+    turns = [*tries, _finish("60000"), _finish("60000")]
+    stored, errors, codes = await _run(store, tmp_path, turns, rows=70_000, smokes=limit)
+    assert len(errors) == 1
+    [record] = stored["setup"]
+    assert record["matches_paper"] is False
+    assert record["used"] == "60000 declared; not found in use in the code"
+    assert codes.count("SETUP_DEVIATION") == 1
+
+
+@pytest.mark.parametrize("rows", [None, 0, "60000", True])
+def test_rows_that_were_not_counted_check_nothing(rows: object) -> None:
+    one = SimpleNamespace(datasets=[DatasetReq(kind="hf", id="ylecun/mnist")])
+    assert _rows_of_the_only_split(one, [{"name": "ylecun__mnist", "rows": rows}]) is None  # type: ignore[arg-type]
+
+
+def test_the_rows_are_known_for_a_single_dataset_only() -> None:
+    mnist, other = (DatasetReq(kind="hf", id=i) for i in ("ylecun/mnist", "a/b"))
+    schemas = [{"name": "ylecun__mnist", "rows": 60_000}, {"name": "a__b", "rows": 10_000}]
+    one, two = SimpleNamespace(datasets=[mnist]), SimpleNamespace(datasets=[mnist, other])
+    assert _rows_of_the_only_split(one, schemas) == 60_000  # type: ignore[arg-type]
+    assert _rows_of_the_only_split(two, schemas) is None  # type: ignore[arg-type]
+    assert _rows_of_the_only_split(one, []) is None  # type: ignore[arg-type]
