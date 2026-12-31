@@ -13,6 +13,8 @@ import sys
 
 MAX_LINES = 5
 MAX_CHARS = 780
+MAX_TOTAL = 2000  # the Coder reads the last 4000 characters of stderr, the error included
+TIME_LIMIT_S = 5
 MAX_NAMES = 40
 _BINDING = (  # what Python says when a call does not match a signature
     r"[\w.<>]+\(\) (?:got an unexpected keyword argument '(\w+)'|missing \d+ required |"
@@ -43,7 +45,7 @@ def _signature(name, function):
     parameters = [
         p.replace(annotation=inspect.Parameter.empty)
         for i, p in enumerate(signature.parameters.values())
-        if not (i == 0 and p.name == "self")
+        if not (i == 0 and p.name in ("self", "cls"))
     ]
     return name + str(inspect.Signature(parameters))
 
@@ -91,6 +93,30 @@ def _offers(owner, wanted):
     return f"{title} has: {', '.join(shown)}{more}"
 
 
+def _static(owner, name):
+    """`owner.name` without running any code: a property or a `__getattr__` read a second time
+    could exit, hang or repeat its work. LookupError when only that would tell."""
+    import types
+
+    if isinstance(owner, types.ModuleType):
+        return vars(owner)[name]
+    if not isinstance(owner, type):
+        own = object.__getattribute__(owner, "__dict__") if hasattr(type(owner), "__dict__") else {}
+        children = own.get("_modules")  # where a torch network keeps its layers
+        for held in (own, children):
+            if type(held) is dict and name in held:
+                return held[name]
+    for base in (owner if isinstance(owner, type) else type(owner)).__mro__:
+        if name in vars(base):
+            found = vars(base)[name]
+            if isinstance(found, staticmethod | classmethod):
+                return found.__func__
+            if isinstance(found, types.FunctionType | type) or not hasattr(type(found), "__get__"):
+                return found
+            break
+    raise LookupError(name)
+
+
 def _called(trace):
     """(owner, function) of the call the script's innermost frame was making, read again from
     its names: `model.train(...)` gives the model and its train method."""
@@ -121,7 +147,7 @@ def _called(trace):
 
     def value(node):
         if isinstance(node, ast.Attribute):
-            return getattr(value(node.value), node.attr)
+            return _static(value(node.value), node.attr)
         if isinstance(node, ast.Name):
             scopes = (frame.f_locals, frame.f_globals, frame.f_builtins)
             return next(scope[node.id] for scope in scopes if node.id in scope)
@@ -178,13 +204,30 @@ def help_lines(error, trace):
 
 def _hook(kind, error, trace):
     import contextlib
+    import signal
+
+    def stop(signum, frame):
+        raise TimeoutError
 
     sys.__excepthook__(kind, error, trace)
-    with contextlib.suppress(Exception):  # a help only: the script's own error is printed
+    sys.stderr.flush()
+    # A help only, whatever it meets: SystemExit too, or the failed run would exit with its code.
+    with contextlib.suppress(BaseException):
+        if hasattr(signal, "setitimer"):
+            signal.signal(signal.SIGALRM, stop)
+            signal.setitimer(signal.ITIMER_REAL, TIME_LIMIT_S)
+        left = MAX_TOTAL
         for line in help_lines(error, trace)[:MAX_LINES]:
             text = "".join(c if c.isprintable() else " " for c in line)
-            text = text if len(text) <= MAX_CHARS else text[: MAX_CHARS - 3] + "..."
+            limit = min(MAX_CHARS, left)
+            if limit < 80:
+                break
+            text = text if len(text) <= limit else text[: limit - 3] + "..."
+            left -= len(text)
             print("p2p-help: " + text, file=sys.stderr)
+    with contextlib.suppress(BaseException):
+        if hasattr(signal, "setitimer"):
+            signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 sys.excepthook = _hook

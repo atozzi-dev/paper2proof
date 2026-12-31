@@ -137,3 +137,71 @@ def test_a_planted_hook_in_the_workspace_does_not_replace_it(tmp_path: Path) -> 
     smoke.run(path, mnt=mnt, work=tmp_path / "work", extract=extract)
     result = (mnt / "smoke" / "3" / "result.json").read_text()
     assert "REPLACED" not in result and "p2p-help: json has: dump(" in result
+
+
+def _failing(tmp_path: Path, prop: str) -> dict[str, object]:
+    """A script that wrote its metrics, then fails on a call through a property whose second
+    evaluation does `prop`."""
+    import json
+
+    script = f"""
+import json, os, sys, time
+from kanlib import KAN
+os.makedirs("out"); json.dump({{"acc": 0.9}}, open("out/metrics.json", "w"))
+class Holder:
+    reads = 0
+    @property
+    def worker(self):
+        Holder.reads += 1
+        if Holder.reads > 1: {prop}
+        return KAN(2)
+holder = Holder()
+holder.worker.fit(1, bad=1)
+"""
+    path, mnt = _setup(tmp_path, tar=workspace_tar({"train.py": script.encode()}))
+
+    def extract(archive: Path, dest: Path, sha256: str) -> None:
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "kanlib.py").write_text(LIBRARY.replace("from baselib import Module", BASE))
+
+    smoke.run(path, mnt=mnt, work=tmp_path / "work", extract=extract)
+    result: dict[str, object] = json.loads((mnt / "smoke" / "3" / "result.json").read_text())
+    return result
+
+
+@pytest.mark.parametrize("prop", ["sys.exit(0)", "time.sleep(50)", "print('AGAIN')"])
+def test_properties_are_never_evaluated_again(tmp_path: Path, prop: str) -> None:
+    """A second read could exit with 0 (a failed run that passes), hang or repeat its work."""
+    result = _failing(tmp_path, prop)
+    assert result["exit_code"] == 1 and result["metrics"] is None
+    assert "AGAIN" not in str(result["stdout"])
+    assert float(str(result["duration_s"])) < 30
+    assert "unexpected keyword argument 'bad'" in str(result["stderr"])
+
+
+def test_submodules_of_a_network_are_found(tmp_path: Path) -> None:
+    """torch keeps them in `_modules`, behind __getattr__."""
+    script = """
+    from kanlib import KAN
+    class Net:
+        def __init__(self): self.__dict__["_modules"] = {"kan": KAN(2)}
+        def __getattr__(self, name): return self._modules[name]
+        def run(self): self.kan.train(steps=2)
+    Net().run()
+    """
+    assert "takes `steps`: fit(" in "\n".join(_help(_stderr(tmp_path, script)))
+
+
+def test_long_help_leaves_the_error_in_what_the_coder_reads(tmp_path: Path) -> None:
+    script = """
+    import kanlib
+    for i in range(9):
+        scope = {}
+        exec(f"def m{i}(self, {', '.join(f'parameter_{j}' for j in range(90))}, bad): pass", scope)
+        setattr(kanlib.KAN, f"m{i}", scope[f"m{i}"])
+    model = kanlib.KAN(2)
+    model.fit(1, bad=2)
+    """
+    stderr = _stderr(tmp_path, script)
+    assert sum(len(line) for line in _help(stderr)) <= 2100
+    assert "TypeError: KAN.fit() got an unexpected keyword argument 'bad'" in stderr[-4000:]

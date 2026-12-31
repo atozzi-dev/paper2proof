@@ -27,7 +27,16 @@ def test_tool_definitions_are_the_documented_set() -> None:
 
 @pytest.mark.parametrize(
     "path",
-    ["../../etc/x", "/etc/passwd", "workspace/../x.py", "repo/x.py", "../x.py", "workspace/"],
+    [
+        "../../etc/x",
+        "/etc/passwd",
+        "workspace/../x.py",
+        "repo/x.py",
+        "../x.py",
+        "workspace/",
+        "workspace/sitecustomize.py",
+        "lib/usercustomize.py",
+    ],
 )
 def test_writes_stay_in_the_workspace(path: str) -> None:
     ws = Workspace()

@@ -38,7 +38,7 @@ const STEPS: { title: string; body: string }[] = [
   { title: 'Read', body: 'The paper is fetched from arXiv by ID; the claims are extracted with the place they come from.' },
   { title: 'Plan', body: 'Scale, seeds, cost and the conditions of the paper’s setup. A plan estimated above $0.60 waits for your approval.' },
   { title: 'Provision', body: 'Hash-pinned wheels and data, fetched by a locked-down container into a per-run bucket and never executed there.' },
-  { title: 'Smoke test', body: 'The Coder’s script runs in a sandbox with no network, with up to 8 fixes.' },
+  { title: 'Smoke test', body: 'The Coder’s script runs in a sandbox with no network, with up to 14 attempts.' },
   { title: 'Execute', body: 'A fresh sandbox, also without network, runs the experiment over several seeds, on CPU.' },
   { title: 'Decide and sign', body: 'A pure function decides; every file of the run goes into the signed Proof Bundle.' },
 ]

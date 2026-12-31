@@ -1611,7 +1611,7 @@ async def _fell_back(artifacts: LocalArtifactStore, *, fallback_seen: bool) -> N
     )
     artifacts.put_json(
         f"runs/{RUN}/workspace.json",
-        {"files": {}, "smoke_runs": 8, "searches": 0, "fallback": fallback_seen},
+        {"files": {}, "smoke_runs": 14, "searches": 0, "fallback": fallback_seen},
     )
 
 
@@ -1815,7 +1815,7 @@ async def test_a_debug_script_costs_no_smoke_run(store: Store, tmp_path: Path) -
     assert "printed under --smoke" in refused and "no smoke run was spent" in refused
     assert [argv[1] for _, argv, _ in smoke.runs] == ["train.py"]
     passed = _tool_results(models)[3]
-    assert "smoke runs left: 7 of 8" in passed  # the refusal spent nothing
+    assert "smoke runs left: 13 of 14" in passed  # the refusal spent nothing
 
 
 async def test_reading_the_smoke_subset_costs_no_smoke_run(store: Store, tmp_path: Path) -> None:
@@ -1975,7 +1975,7 @@ async def test_a_full_sandbox_disk_costs_no_smoke_run_the_first_time(
     first, second = _tool_results(models)[1:3]
     assert first.startswith("ERROR: the sandbox ran out of disk")
     assert "no smoke run was spent" in first and "write less" in first
-    assert "smoke runs left: 7 of 8" in second  # only the passing run counted
+    assert "smoke runs left: 13 of 14" in second  # only the passing run counted
 
 
 async def test_a_full_sandbox_disk_twice_in_a_row_stops_the_step(

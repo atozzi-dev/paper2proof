@@ -207,7 +207,7 @@ def coder_system_prompt(max_runs: int, target: ExecTarget, cpu_parallel: int = 1
 
 def compact_history(messages: list[Message]) -> list[Message]:
     """The Coder history with older tool results and long tool-call arguments replaced by a
-    short note: every turn resends the whole history, and 40 turns of 8k-character results and
+    short note: every turn resends the whole history, and dozens of 8k-character results and
     100 KB writes would reach the run's token cap. The instructions, the task and the latest
     KEEP_FULL_MESSAGES messages stay as they are; every tool call keeps a result (the API needs
     the pairs), and arguments stay valid JSON. Idempotent."""
