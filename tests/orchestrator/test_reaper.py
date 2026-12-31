@@ -246,6 +246,26 @@ async def test_an_orphan_in_a_sandbox_counts_cpu_instance_minutes(
     assert await world.budget.run_spend(RUN, SpendKind.GPU_MINUTES) == 0
 
 
+async def test_an_unrecorded_orphan_known_to_sandboxes_is_priced_there(world: World) -> None:
+    """The control plane stopped between the spawn and the record (A-67: up to 5 at once)."""
+    await world.run(RUN, RunStatus.FAILED)
+    name = job_name(JobKind.EXEC, RUN, 1, 2)
+    handle = JobHandle(name=name, nebius_id="op-2")
+    started = NOW - timedelta(minutes=30)
+    world.backend.jobs[name] = (handle, JobState.RUNNING, started, spec(JobKind.EXEC, RUN))
+
+    async def knows(asked: str) -> bool:
+        return asked == name
+
+    world.backend.knows = knows  # type: ignore[attr-defined]
+    await world.reaper.tick()
+    assert await world.budget.run_spend(RUN, SpendKind.CPU_INSTANCE_MINUTES) == pytest.approx(30)
+    assert await world.budget.run_spend(RUN, SpendKind.GPU_MINUTES) == 0
+    assert await world.budget.run_spend(RUN, SpendKind.CLOUD_USD) == pytest.approx(
+        CLOUD.hourly("sandbox", "4vcpu-4gb") / 2
+    )
+
+
 async def test_a_smoke_job_on_a_gpu_platform_counts_gpu_minutes(world: World) -> None:
     """Hybrid deploy: smoke jobs run on the GPU platform, so their time is GPU time too."""
     await world.run(RUN, RunStatus.FAILED)

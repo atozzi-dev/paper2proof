@@ -333,7 +333,10 @@ With 1, everything below is as in §5-7: one job, the same names and files.
 - **Endings.** The attempt ends when every job has ended. A job without results (it died, or
   the namespace had no room for it) leaves its seeds without values; the others still count. A
   job past its watchdog, or out of disk, fails the run, as a single job does. An error that
-  stops one job's supervision stops the others before the run fails.
+  stops one job's supervision stops the others before the run fails; a cancel the platform
+  refuses is tried once more, then left to the reaper (§11). The reaper charges a stopped job's
+  whole time, so the part already watched counts twice: the budget errs high. A shutdown leaves
+  the jobs running for the resumed step. The exec backend can't change to a GPU in between.
 - **Merge (ANALYZING).** Each `results.json` is checked against its own slice's manifest with
   the rules of §7.1, unchanged; one broken contract fails the run, as for a single job. The
   measurements are then joined by seed. `exit_reason` is the worst of the jobs' (contract,

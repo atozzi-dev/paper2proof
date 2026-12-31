@@ -8,6 +8,7 @@ import io
 import json
 import os
 import tarfile
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -430,6 +431,33 @@ async def test_parallel_jobs_send_each_shared_input_once(
     handles = await asyncio.gather(*(backend.submit(_shard_spec(k)) for k in (1, 2, 3)))
     assert len({h.nebius_id for h in handles}) == 3 and len(api.spawns) == 3
     assert api.uploads == 4 + 3  # overlay, repo, data and workspace once; three manifests
+
+
+async def test_a_cancelled_upload_waits_for_the_thread_that_reads_the_file(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A-67: one job's error cancels the others. A descriptor closed under the hashing thread
+    may be another file's by the time it reads: a wrong digest, kept for that file."""
+    import app.execution.sandbox_jobs as module
+
+    started, go_on, read = threading.Event(), threading.Event(), []
+    real = module._hash_fd
+
+    def slow(fd: int, size: int) -> str:
+        started.set()
+        go_on.wait(10)
+        read.append(os.fstat(fd).st_size == size)  # raises on a closed descriptor
+        return real(fd, size)
+
+    monkeypatch.setattr(module, "_hash_fd", slow)
+    task = asyncio.create_task(_backend(tmp_path, local, storage).submit(_shard_spec(1)))
+    await asyncio.to_thread(started.wait, 10)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    go_on.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert read and all(read)
 
 
 async def test_a_parallel_job_is_known_and_leaves_its_results_in_its_own_directory(

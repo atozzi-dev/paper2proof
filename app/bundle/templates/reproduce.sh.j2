@@ -53,6 +53,7 @@ SHA256SUMS
 run_job() {
   local manifest="$HERE/code/$1" image="$2"
   shift 2
+  [ -f "$manifest" ] || { echo "missing: $manifest" >&2; return 2; }
   echo "running $image with $(basename "$manifest") (no network, ${gpus[*]:-CPU only})"
   docker run --rm "${gpus[@]}" --network none \
     --cap-drop ALL --security-opt no-new-privileges --pids-limit 4096 \

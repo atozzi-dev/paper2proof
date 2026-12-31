@@ -250,6 +250,18 @@ def _json_dict(response: httpx.Response, what: str) -> dict[str, Any]:
     return body
 
 
+async def _in_thread[T](work: Callable[..., T], *args: Any) -> T:
+    """asyncio.to_thread that waits for its thread even when cancelled (A-67: one parallel
+    job's error cancels the others). For work on a descriptor the caller closes: closed under
+    the thread, its number may already be another file's."""
+    task = asyncio.ensure_future(asyncio.to_thread(work, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait([task])
+        raise
+
+
 def _hash_fd(fd: int, size: int) -> str:
     """sha256 of the first `size` bytes of `fd` from its start (blocking: call it in a thread)."""
     os.lseek(fd, 0, os.SEEK_SET)
@@ -425,7 +437,7 @@ class SandboxesJobBackend:
         self, fd: int, info: os.stat_result, key: tuple[int, int, int, int]
     ) -> str:
         cached = self._hashes.get(key)  # an overlay is sent once, then every smoke iteration
-        sha = cached if cached else await asyncio.to_thread(_hash_fd, fd, info.st_size)
+        sha = cached if cached else await _in_thread(_hash_fd, fd, info.st_size)
         self._hashes[key] = sha
         found = await self._known(sha)
         if found:
@@ -438,8 +450,9 @@ class SandboxesJobBackend:
                 os.lseek(fd, 0, os.SEEK_SET)
                 left = info.st_size
                 while left > 0:
-                    chunk = await asyncio.to_thread(os.read, fd, min(CHUNK, left))
+                    chunk = await _in_thread(os.read, fd, min(CHUNK, left))
                     if not chunk:  # shorter than hashed: never a transient failure
+                        self._hashes.pop(key, None)
                         raise JobBackendError("a run input changed during its upload")
                     sent.update(chunk)
                     left -= len(chunk)
@@ -447,6 +460,7 @@ class SandboxesJobBackend:
 
             uuid = await self._send(chunks(), sha, info.st_size)
             if sent.hexdigest() != sha:  # rewritten between the hash and the send
+                self._hashes.pop(key, None)
                 raise JobBackendError("a run input changed during its upload")
             return uuid
 

@@ -212,8 +212,9 @@ With `auto` GPU jobs run on demand only (`P2P_GPU_PREEMPTIBLE=false` is required
 `est_cost_max_usd` stays an upper bound; the fallback starts only on a creation the platform
 finished unsuccessfully, never on an uncertain one or on an error while polling.
 
-**Budget.** The ledger keeps one kind of experiment minutes (`gpu_minutes`, the per-run cap, 60);
-a CPU target is bounded by `budget_seconds ≤ cpu_minutes × 60`. A GPU run's money goes to
+**Budget.** The ledger keeps the experiment minutes on a GPU (`gpu_minutes`, the per-run cap, 60)
+apart from those in Sandboxes (`cpu_instance_minutes`, 90, counted for each parallel job, A-67);
+a CPU job is bounded by `budget_seconds ≤ cpu_minutes × 60`. A GPU run's money goes to
 `cloud_usd` at the platform's price, under the daily cap (15 USD).
 
 ## Settings

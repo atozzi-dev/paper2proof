@@ -547,6 +547,7 @@ async def test_parallel_jobs_are_replayed_one_by_one_with_their_own_manifests(ru
     script = (await _built(run))["reproduce.sh"].decode()
     image = RUNNER.split("@")[0] + "@sha256:" + "0" * 64
     jobs = [line for line in script.splitlines() if line.startswith("run_job ")]
+    assert '[ -f "$manifest" ] ||' in script  # or docker makes a directory in its place
     assert jobs == [
         f"run_job exec_manifest_1_1.json {image} --seeds 0,3,6 || status=$?",
         f"run_job exec_manifest_1_2.json {image} --seeds 1,4,7 || status=$?",

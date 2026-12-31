@@ -17,7 +17,6 @@ written next to untrusted code, so it is only ever displayed, truncated.
 """
 
 import asyncio
-import contextlib
 import json
 import logging
 import math
@@ -396,6 +395,11 @@ class ExecutingStep:
         if stored is not None:
             digest = where.runner_image.rsplit("@", 1)[1]
             shards = await self._shards(ctx, attempt, where)
+            if shards and where.gpu:  # its Sandboxes jobs would run with nobody watching
+                raise P2PError(
+                    ErrorCode.INTERNAL_ERROR,
+                    "the exec backend changed while the run's parallel jobs were running",
+                )
             if shards:  # what its first job runs
                 return stored.model_copy(update={"image_digest": shards[0].image_digest})
             if stored.image_digest == digest or await self._created(ctx, attempt):
@@ -925,13 +929,16 @@ class ExecutingStep:
             await tail()
             return placed
 
-        try:
-            async with asyncio.TaskGroup() as group:
-                tasks = [
-                    group.create_task(watch(k, part)) for k, part in enumerate(shards, start=1)
-                ]
-        except ExceptionGroup as failed:
-            with contextlib.suppress(Exception):  # the reaper stops what this could not
+        tasks = [asyncio.create_task(watch(k, part)) for k, part in enumerate(shards, start=1)]
+        try:  # a shutdown ends here, whatever the jobs' own bookkeeping raises on the way out
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        errors = [err for t in tasks if not t.cancelled() and (err := t.exception()) is not None]
+        if errors:
+            try:
                 await stop_jobs(
                     ctx,
                     f"p2p-exec-{run_slug(ctx.run_id)}-",
@@ -939,7 +946,11 @@ class ExecutingStep:
                     sleep=self._sleep,
                     clock=self._clock,
                 )
-            raise failed.exceptions[0] from None
+            except Exception:  # the reaper stops what this could not
+                log.warning(
+                    "parallel jobs not stopped", extra={"run_id": ctx.run_id}, exc_info=True
+                )
+            raise errors[0]
         ended = [task.result() for task in tasks]
         ran = [p for p in ended if isinstance(p, _Placed)]
         if "cancelled" in ended or any(p.outcome.run_cancelled for p in ran):

@@ -1,5 +1,6 @@
 """A-67: EXECUTING splits a CPU attempt's seeds over parallel Sandboxes, ANALYZING joins them."""
 
+import asyncio
 import json
 from contextvars import ContextVar
 from datetime import datetime, timedelta
@@ -14,7 +15,7 @@ from app.domain.events import JobLogPayload
 from app.domain.models import ErrorCode, RunStatus, StepName
 from app.execution.backend import JobHandle, JobSpec, JobState
 from app.execution.run_storage import FakeRunStorage
-from app.orchestrator.budget import Budget, SpendKind
+from app.orchestrator.budget import Budget, BudgetExceeded, SpendKind
 from app.orchestrator.context import RunContext
 from app.orchestrator.steps.analyzing import AnalyzingStep
 from app.orchestrator.steps.executing import ExecutingStep
@@ -387,3 +388,103 @@ async def test_a_job_that_says_it_succeeded_without_results_is_a_contract_error(
     with pytest.raises(P2PError) as err:
         await _analyze(store, ctx, artifacts, storage, backend)
     assert err.value.code is ErrorCode.CONTRACT_ERROR and "job 3" in str(err.value)
+
+
+class Together(Shards):
+    """Every job's status breaks at once; the first cancel ends while the others still wait."""
+
+    def __init__(self, storage: FakeRunStorage) -> None:
+        super().__init__(storage)
+        self.cancelling: set[str] = set()
+        self.all_cancelling = asyncio.Event()
+
+    async def status(self, handle: JobHandle) -> JobState:
+        if handle.name in self.cancelled:
+            return JobState.CANCELLED
+        await asyncio.sleep(0)
+        raise RuntimeError("status broke")
+
+    async def cancel(self, handle: JobHandle) -> None:
+        self.cancelling.add(handle.name)
+        if len(self.cancelling) == 3:
+            self.all_cancelling.set()
+        await self.all_cancelling.wait()
+        await asyncio.sleep(0 if handle.name.endswith("-1-1") else 0.1)
+        await super().cancel(handle)
+
+
+async def _held(ctx: RunContext) -> int:
+    """Reservations still in flight once the shielded settles had time to end."""
+    await asyncio.sleep(0.3)
+    return len(ctx.budget._inflight)
+
+
+async def test_jobs_that_fail_together_release_every_reservation(
+    store: Store, tmp_path: Path
+) -> None:
+    ctx, artifacts, storage = await _parallel(store, tmp_path)
+    backend = Together(storage)
+    backend.final_state = JobState.RUNNING
+    with pytest.raises(RuntimeError, match="status broke"):
+        await _exec(artifacts, storage).run(_with(ctx, backend))
+    assert await _held(ctx) == 0
+    assert set(backend.jobs) == set(backend.cancelled)
+
+
+async def test_a_job_the_budget_refuses_stops_the_ones_that_started(
+    store: Store, tmp_path: Path
+) -> None:
+    ctx, artifacts, storage = await _parallel(store, tmp_path)
+    per_run = ctx.limits.per_run.model_copy(update={"cpu_instance_minutes": 60})
+    limits = ctx.limits.model_copy(update={"per_run": per_run})
+    budget = Budget(store, limits, env="test")  # room for two jobs of 30 minutes
+    ctx = RunContext(**{**ctx.__dict__, "limits": limits, "budget": budget})
+    backend = Shards(storage, {k: [JobState.RUNNING] for k in (1, 2, 3)})
+    backend.final_state = JobState.RUNNING
+    with pytest.raises(BudgetExceeded):
+        await _exec(artifacts, storage).run(_with(ctx, backend))
+    assert len(backend.jobs) <= 2 and set(backend.jobs) == set(backend.cancelled)
+    assert await _held(ctx) == 0
+
+
+async def test_a_shutdown_leaves_every_job_running(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also when a job's bookkeeping fails on the way out: the resumed step finds the jobs."""
+    ctx, artifacts, storage = await _parallel(store, tmp_path)
+    backend = Shards(storage, {k: [JobState.RUNNING] for k in (1, 2, 3)})
+    backend.final_state = JobState.RUNNING
+    watching = asyncio.Event()
+
+    def seen(name: str, n: int) -> None:
+        if len(backend.jobs) == 3:
+            watching.set()
+
+    backend.on_status = seen
+
+    async def forever(seconds: float) -> None:
+        await asyncio.Event().wait()
+
+    step = _step(artifacts, storage, TaskClock(), sandbox=True)  # type: ignore[arg-type]
+    step._sleep = forever
+    task = asyncio.create_task(step.run(_with(ctx, backend)))
+    await asyncio.wait_for(watching.wait(), 10)
+
+    async def disk_full(*args: Any) -> None:
+        raise RuntimeError("the ledger write failed")
+
+    monkeypatch.setattr(store, "add_ledger_entry", disk_full)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert backend.cancelled == [] and len(backend.jobs) == 3
+
+
+async def test_a_split_attempt_never_moves_to_a_gpu(store: Store, tmp_path: Path) -> None:
+    """The exec backend changed under a run that already split its seeds."""
+    ctx, artifacts, storage = await _parallel(store, tmp_path)
+    await _exec(artifacts, storage).run(_with(ctx, Shards(storage)))
+    backend = ScriptedBackend({1: OK})
+    with pytest.raises(P2PError, match="exec backend changed"):
+        await _step(artifacts, storage, TaskClock()).run(_with(ctx, backend))  # type: ignore[arg-type]
+    assert backend.specs == []
