@@ -785,6 +785,16 @@ async def test_a_report_without_its_repo_digest_fails_closed(store: Store, tmp_p
     assert err.value.code is ErrorCode.PROVISION_FAILED
 
 
+async def test_two_splits_of_one_dataset_are_one_archive(store: Store, tmp_path: Path) -> None:
+    """A-75: the archive holds a folder per split; the exec job lists it once."""
+    ctx, artifacts, storage = await _setup(
+        store, tmp_path, datasets=("uoft-cs/cifar10", "uoft-cs/cifar10")
+    )
+    plan = Plan.model_validate(artifacts.get_json(PLAN_KEY)["plan"])
+    archives = await _step(artifacts, storage, FakeClock())._archives(ctx, plan)
+    assert [a.name for a in archives.data] == ["uoft-cs__cifar10"]
+
+
 async def test_a_dataset_without_its_archive_fails_closed(store: Store, tmp_path: Path) -> None:
     ctx, artifacts, storage = await _setup(
         store, tmp_path, datasets=("uoft-cs/cifar10", "other/set")

@@ -117,9 +117,18 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   files, with a size cap. The experiment runs offline, so nothing else can be downloaded. A plan
   that needs other data is re-planned once, then runs without it and says so
   (`DATASET_UNAVAILABLE`).
-  - The plan keeps **one split per dataset**, since the provisioner fetches one split per
-    dataset ID. When the paper evaluates on another split, the Coder holds out part of the
-    fetched one, and the result is a measurement on that held-out part.
+  - A plan has **at most two splits of a dataset**, usually the training and the test split,
+    each fetched into its own folder. Validation rows come out of the training split. The
+    Planner decides which splits to list. When it lists one and the paper evaluates on another,
+    or the other cannot be fetched, the Coder holds out part of the fetched one, and the result
+    is a measurement on that held-out part. A dataset that code adds to the plan because a claim
+    names it comes with its training split only.
+  - Two splits are fetched only when one configuration of the dataset has both. Otherwise (folds,
+    or several configurations) the training split is fetched alone, from every configuration.
+  - A script that names only one of the two folders is sent back before a smoke run, and the
+    result says so if it runs all the same. That check reads the script's text: it cannot prove
+    that no test row was trained on. Rows that a dataset's own authors put in both splits are not
+    looked for either.
   - A few well-known datasets map to fixed public parquet copies. **Adult** maps to
     `AiresPucrs/adult-census-income` on Hugging Face: 32,561 rows, the UCI training portion
     only, so a paper's test-set number is compared with a held-out part of the training data.
@@ -153,8 +162,8 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
 Our real-paper evaluation set (`eval/set_b.yaml`) shows where runs stop before a verdict. The
 README has the latest numbers. Fixed in code over our rounds:
 
-- **The same dataset planned twice** ended in a contract error. A plan now keeps one split per
-  dataset.
+- **The same dataset planned twice** ended in a contract error. A plan now keeps each
+  split once, and two splits of a dataset go into one archive.
 - **A planned package with no wheel** made provisioning fail. Such a package is now refused at
   planning.
 - **A dataset that was not available offline** (Adult) left the Coder without data. Adult now

@@ -13,11 +13,11 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from app.discovery.hf_papers import CACHE_TTL, HF_API, HfUnavailable
+from app.domain.discovery import DEFAULT_SPLIT, MAX_SPLITS_BYTES
 from app.domain.models import DatasetReq
 from app.ingestion.arxiv import USER_AGENT
 from app.storage.store import Store
 
-DEFAULT_SPLIT = "train"  # what the provisioner fetches when the plan names no split
 MAX_INFO_BYTES = 8 * 2**20  # a dataset with tens of thousands of files: treated as unchecked
 CACHE_PROVIDER = "hf_dataset"
 
@@ -37,6 +37,32 @@ def split_files(names: Sequence[str], split: str) -> list[str]:
         if split in parts[:-1] or file == f"{split}.parquet" or file.startswith(f"{split}-"):
             wanted.append(name)
     return wanted
+
+
+def _config(name: str, split: str) -> tuple[str, str]:
+    """The folders of a split's file before and after the split's own part, if it has one. A
+    dataset with several configurations, or folds, has different ones."""
+    folders = name.split("/")[:-1]
+    at = folders.index(split) if split in folders else len(folders)
+    return "/".join(folders[:at]), "/".join(folders[at + 1 :])
+
+
+def paired_files(names: Sequence[str], splits: Sequence[str]) -> list[list[str]] | None:
+    """The files of two splits planned together: both from the one configuration that has them.
+    None when none or several do, because the rows of one split may then be in the other's files
+    (dair-ai/emotion's `unsplit/train` holds its test rows; folds share all of theirs)."""
+    by_config: list[dict[tuple[str, str], list[str]]] = []
+    for split in splits:
+        found: dict[tuple[str, str], list[str]] = {}
+        for name in split_files(names, split):
+            found.setdefault(_config(name, split), []).append(name)
+        by_config.append(found)
+    common = set(by_config[0]).intersection(*by_config[1:])
+    if len(common) != 1:
+        return None
+    [config] = common
+    files = [found[config] for found in by_config]
+    return files if len(set().union(*files)) == sum(map(len, files)) else None
 
 
 def info_url(dataset_id: str) -> str:
@@ -87,7 +113,8 @@ class DatasetReport(BaseModel):
     unchecked: list[str]  # Hugging Face did not answer: kept, the provisioner checks again
 
 
-def _problem(info: Info | None, req: DatasetReq) -> str | None:
+def _problem(info: Info | None, req: DatasetReq, only: Sequence[str] | None = None) -> str | None:
+    """`only`: the files it is fetched from next to the dataset's other split (A-75)."""
     if info is None:
         return "not found on Hugging Face (or private)"
     if info["closed"]:
@@ -96,13 +123,38 @@ def _problem(info: Info | None, req: DatasetReq) -> str | None:
     if not isinstance(files, dict):
         return "Hugging Face did not list its files"
     split = req.split or DEFAULT_SPLIT
-    wanted = split_files(list(files), split)
+    wanted = split_files(list(files), split) if only is None else only
     if not wanted:
         return f"has no parquet files for split {split}"
     total = sum(int(files[n]) for n in wanted)
     if total > req.max_bytes:
         return f"split {split} is {total} bytes, over its cap of {req.max_bytes}"
     return None
+
+
+def _problems(info: Info | None, reqs: Sequence[DatasetReq]) -> list[str | None]:
+    """What is wrong with each planned split of one dataset (one, or two: correct_plan)."""
+    if len(reqs) != 2:
+        return [_problem(info, req) for req in reqs]
+    splits = [req.split or DEFAULT_SPLIT for req in reqs]
+    listed = (info or {}).get("files")
+    files: dict[str, Any] = listed if isinstance(listed, dict) else {}
+    pair = paired_files(list(files), splits)
+    found = [_problem(info, req, pair[i] if pair else None) for i, req in enumerate(reqs)]
+    train = splits.index(DEFAULT_SPLIT) if DEFAULT_SPLIT in splits else 0
+    if not any(found):
+        if pair is None:
+            found[1 - train] = (
+                f"the files of split {splits[1 - train]} are not clearly apart from those of split "
+                f"{splits[train]}"
+            )
+        elif sum(int(files[n]) for names in pair for n in names) > MAX_SPLITS_BYTES:
+            found[1 - train] = f"the two splits together are over {MAX_SPLITS_BYTES} bytes"
+    if found[1 - train] and not found[train]:  # alone, it is fetched from every configuration
+        found[train] = _problem(info, reqs[train])
+    if found[train] and not found[1 - train]:  # or the Coder would train on the test rows
+        found[1 - train] = f"split {splits[1 - train]} is not fetched without split {splits[train]}"
+    return found
 
 
 async def _inline(fn: Callable[[bytes], Info], body: bytes) -> Info:
@@ -150,19 +202,22 @@ class HfDatasets:
     async def check(
         self, datasets: list[DatasetReq], run_cpu: RunCpu | None = None
     ) -> DatasetReport:
-        kept: list[DatasetReq] = []
-        dropped: list[DatasetProblem] = []
+        problems: dict[int, str | None] = {}
         unchecked: list[str] = []
-        for req in datasets:
+        for ident in dict.fromkeys(req.id for req in datasets):
+            of = [i for i, req in enumerate(datasets) if req.id == ident]
             try:
-                info = await self._info(req.id, run_cpu or _inline)
+                info = await self._info(ident, run_cpu or _inline)
             except HfUnavailable:
-                kept.append(req)
-                unchecked.append(req.id)
+                unchecked.append(ident)
                 continue
-            problem = _problem(info, req)
-            if problem is None:
-                kept.append(req)
-            else:
-                dropped.append(DatasetProblem(id=req.id, split=req.split, reason=problem))
-        return DatasetReport(kept=kept, dropped=dropped, unchecked=unchecked)
+            problems |= zip(of, _problems(info, [datasets[i] for i in of]), strict=True)
+        return DatasetReport(
+            kept=[req for i, req in enumerate(datasets) if not problems.get(i)],
+            dropped=[
+                DatasetProblem(id=req.id, split=req.split, reason=reason)
+                for i, req in enumerate(datasets)
+                if (reason := problems.get(i))
+            ],
+            unchecked=unchecked,
+        )

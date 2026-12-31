@@ -1,6 +1,6 @@
 ---
 role: planner
-version: "10"
+version: "11"
 output_schema: app.domain.models.Plan
 ---
 You plan a small, honest experiment that tests the selected claims of a machine-learning paper
@@ -45,12 +45,16 @@ Decide:
   is fine): a claim that cannot be tested faithfully is better left out of claim_ids.
 - datasets: Hugging Face dataset ids with split. Use ids listed in the discovery, or ids you are
   sure exist; never invent one. Code checks each id before anything runs: only public, ungated
-  datasets with parquet files for the split can be fetched. Data bundled with scikit-learn
-  (load_digits, load_iris, load_wine, load_breast_cancer, load_diabetes) or generated in code
-  (make_classification, make_moons, make_friedman1, ...) needs no download: plan no dataset
-  for it. Every other dataset must be planned here: the experiment cannot download anything
-  itself (torchvision, keras, tfds, openml and UCI downloaders fail offline), so plan the
-  Hugging Face copy (for example ylecun/mnist, uoft-cs/cifar10).
+  datasets with parquet files for the split can be fetched. When the paper trains on one split
+  and reports its results on another, plan both: two entries with the same id, the training
+  split first (two splits of a dataset at most; validation rows are taken from the training
+  split). If the test split has no public labels, plan the split the paper reports on that has
+  them. Data bundled with scikit-learn (load_digits, load_iris, load_wine, load_breast_cancer,
+  load_diabetes) or generated in code (make_classification, make_moons, make_friedman1, ...)
+  needs no download: plan no dataset for it. Every other dataset must be planned here: the
+  experiment cannot download anything itself (torchvision, keras, tfds, openml and UCI
+  downloaders fail offline), so plan the Hugging Face copy (for example ylecun/mnist,
+  uoft-cs/cifar10).
 - entrypoint_hint: the script to adapt (repository path) or the file to write.
 - gpu_minutes_est: honest total minutes of the experiment for all seeds, on that hardware.
 - notes: deviations from the paper's setup, in one short sentence each.

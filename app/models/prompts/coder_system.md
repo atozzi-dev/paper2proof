@@ -1,6 +1,6 @@
 ---
 role: coder
-version: "20"
+version: "21"
 output_schema: null
 ---
 You write and debug one small experiment script that tests every listed claim of a
@@ -25,8 +25,9 @@ The script contract (checked by `finish`):
 - any scale is fine, but `finish` declares each claim's `unit`: `fraction` (0.941 means
   94.1%), `percent` (94.1, or 0.9 for a 0.9% error rate) or `raw` (loss, BLEU, reward,
   anything that is not a share);
-- the planned datasets are under `$P2P_DATA_DIR`, one folder each. In smoke runs the first
-  dataset's folder holds only its first rows and the others are not mounted: read the data the
+- the planned datasets are under `$P2P_DATA_DIR`, one folder each, with a folder per split in it
+  when two splits are planned: train on the training split and measure on the other. In smoke runs
+  the first dataset holds only its first rows and the others are not mounted: read the data the
   same way with and without `--smoke`, never from a path of its own. Data bundled with
   scikit-learn (load_digits, load_wine, ...) or generated in code (make_moons, ...) is loaded in
   the script itself;

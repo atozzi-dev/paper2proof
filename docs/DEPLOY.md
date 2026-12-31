@@ -415,6 +415,18 @@ To roll back, drain, put the old digest back and restart.
 A-69 (the datasets' columns shown to the Coder) needs both the image and the control plane; with
 only one of them, runs go on as before.
 
+A-75 (two splits of a dataset, `docs/specs/execution-contracts.md` §5) needs the image first, or
+both in the same restart, never the control plane first:
+
+| Control plane | Image | Result |
+|---|---|---|
+| before A-75 | A-75 | works: a plan has one split per dataset |
+| A-75 | A-75 | works |
+| A-75 | before A-75 | a plan with two splits ends in `PROVISION_FAILED`, before the Coder starts |
+
+Roll back the control plane first, or both together, and only when no unfinished run has a plan
+with two splits (those awaiting approval too): the older code refuses its archive.
+
 ## When the runner changes
 
 `images/runner/entrypoint.py` runs inside the exec job, so a change to it reaches users only with
