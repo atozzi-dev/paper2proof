@@ -14,12 +14,19 @@ UNTRUSTED_NOTICE = (
 # so no tag can be rebuilt from fragments and no content can be swallowed; the replacement has
 # the same length and can't create a new occurrence.
 _NAME = re.compile(r"untrusted_document", re.IGNORECASE)
+# Unicode's Default_Ignorable_Code_Point characters outside Cf: the combining grapheme joiner,
+# Hangul fillers, Khmer inherent vowels, Mongolian and other variation selectors.
+_INVISIBLE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u3164\ufe00-\ufe0f\uffa0"
+    "\U000e0100-\U000e01ef]"
+)
 TRUNCATION_MARK = "\n[truncated]"
 
 
 def _strip_format_chars(text: str) -> str:
-    """Zero-width and other Cf characters carry no content but can hide a delimiter."""
-    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    """Zero-width and other Cf characters carry no content but can hide a delimiter; so do the
+    other characters that are drawn as nothing."""
+    return _INVISIBLE.sub("", "".join(ch for ch in text if unicodedata.category(ch) != "Cf"))
 
 
 def _defang(text: str) -> str:
