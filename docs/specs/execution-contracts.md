@@ -321,6 +321,34 @@ reason `NOT_MEASURED`, decided by code.
   `full = plan.scale is FULL and len(records) == len(plan.setup) and all(matches_paper)`.
   A plan stored before this rule has no `setup` and keeps its scale.
 
+### 6.2 Hints on what the script measures (A-74)
+
+A script can pass every check and measure the wrong thing. Each of these stops `finish` once and
+never fails a run; finishing again unchanged goes on.
+
+- **Shapes.** `images/runner/library_help.py` watches the first subtraction between a tensor that
+  needs a gradient and one that does not, with the same number of rows, where the
+  output has one column and the target several ((N, 1) against (N, k)), or one has no column
+  axis ((N,) against (N, 1)). Not an (N, k) output minus (N, 1) data, which is how log-softmax
+  is written, and never under `torch.jit.trace`. Its `p2p-note: ` line at the
+  end of stderr uses the words of PyTorch's own `mse_loss` warning, read by the same check.
+- **`dtype == object`** in a file that uses pandas: since pandas 3 it finds no text column.
+- **The review** (`app/orchestrator/experiment_review.py`), after every other check has passed:
+  `REVIEWER` and `REVIEWER_DEEP` read the script with the claims, the paper's excerpt, the setup
+  and the facts of the machine (rows, columns and the only split on disk, library versions).
+  `REVIEWER` then checks every defect said to invalidate a measured claim, and only those it
+  confirms are kept. The first review's findings go to the Coder once; a changed script is
+  reviewed once more, and those findings never go back.
+- **A hint never costs the run.** The script the first review held back is kept: if the Coder
+  then runs out of smoke runs, turns, packages, inference money or its model, or finishes
+  measuring nothing, that script runs (the experiment has its own cloud budget check). Two
+  exceptions: a package request the Coder makes after a hint drops the kept script, which never
+  passed in the new environment; and a later `finish` may leave single claims `unmeasured`.
+- **`smoke_result.json` records it**: `review: {answered, findings, hints}`. `findings` are open
+  when the script runs (`{claim_ids, where, line, problem, fix}`, `where` written by code, the
+  rest model text): a `REVIEW_FINDING` warning each, and a "To check" line in the claim's
+  Limitations. `decide()` never sees them. `hints` are the first review's, for the audit.
+
 ## 7. Runner entrypoint (`images/runner/entrypoint.py`)
 
 1. Read `/etc/p2p/manifest.json`; validate against the schema; exit 30 on failure.

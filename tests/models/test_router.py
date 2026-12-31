@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from app.models.client import Role
+from app.models.client import Message, Role, chat_request
+from app.models.pricing import Pricing
 from app.models.router import RouterError, resolve_roles
 from tests.models.conftest import FIXTURES, NANO, SUPER, config, models_list
 
@@ -72,3 +73,21 @@ def test_reasoning_roles_leave_room_for_their_answer_after_thinking() -> None:
     assert roles[Role.PLANNER].max_output >= 24000
     assert roles[Role.JUDGE].max_output >= 8000
     assert roles[Role.UTILITY].max_output >= 4000
+
+
+def test_the_reviewer_is_not_the_coders_model_and_asks_for_its_effort() -> None:
+    """A-74: a second opinion from the model that wrote the script is worth less. gpt-oss takes
+    `reasoning_effort`, not the on/off switch of Nemotron."""
+    cfg = config()
+    resolved = resolve_roles(models_list(), cfg)
+    message = [Message(role="user", content="x")]
+    bodies = {
+        role: chat_request(cfg, resolved, role, message).body()
+        for role in (Role.REVIEWER, Role.REVIEWER_DEEP, Role.CODER)
+    }
+    assert bodies[Role.REVIEWER]["model"] != bodies[Role.CODER]["model"]
+    assert bodies[Role.REVIEWER]["reasoning_effort"] == "medium"
+    assert bodies[Role.REVIEWER_DEEP]["reasoning_effort"] == "high"
+    assert "chat_template_kwargs" not in bodies[Role.REVIEWER]
+    assert "reasoning_effort" not in bodies[Role.CODER]
+    assert Pricing.load().estimate(str(bodies[Role.REVIEWER]["model"]), 10**6, 0) == 0.15

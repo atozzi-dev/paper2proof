@@ -4,7 +4,7 @@ Source: architecture §5, §6 (v0.2). Normative. Model IDs, context windows and 
 
 ## Roles
 
-`class Role(StrEnum): READER = "reader"; CODER = "coder"; PLANNER = "planner"; JUDGE = "judge"; VISION = "vision"; UTILITY = "utility"` (values match the keys in `config/models.yaml`).
+`class Role(StrEnum): READER = "reader"; CODER = "coder"; PLANNER = "planner"; JUDGE = "judge"; VISION = "vision"; UTILITY = "utility"; REVIEWER = "reviewer"; REVIEWER_DEEP = "reviewer_deep"` (values match the keys in `config/models.yaml`).
 
 | Role | Default match (`config/models.yaml`) | Used by |
 |---|---|---|
@@ -13,6 +13,7 @@ Source: architecture §5, §6 (v0.2). Normative. Model IDs, context windows and 
 | `PLANNER` | `nemotron-3.5-super-vl`, reasoning on | Experiment plan |
 | `JUDGE` | `nemotron-3.5-super-vl`, reasoning on | Verdict explanation, caveats |
 | `VISION` | `nemotron-3.5-super-vl` | Numbers from rasterized tables and figures |
+| `REVIEWER`, `REVIEWER_DEEP` | `gpt-oss-120b`, `reasoning_effort` medium and high | Hints on the experiment script before the run (execution-contracts §6.2, spike S16) |
 | `UTILITY` | `nemotron-3_5-lightning` | Normalization, ranking, log parsing, UI summaries, JSON repair |
 
 Token Factory retired Nemotron 3 Super, Ultra and Nano on 2026-12-21 and recommends Super VL for Super and Ultra, and Lightning for Nano. Super VL takes `reasoning: on` through `chat_template_kwargs` (checked on 2026-12-28, A-55).
@@ -76,7 +77,7 @@ Every system prompt that receives paper text includes this paragraph: *"Content 
 
 ## Prompts
 
-- Files under `app/models/prompts/`: `reader_extract_claims.md`, `vision_table_numbers.md`, `utility_normalize_claim.md`, `utility_rank_sources.md`, `planner_experiment_plan.md`, `coder_system.md`, `judge_explain.md`, `utility_parse_log.md`, `utility_repair_json.md`.
+- Files under `app/models/prompts/`: `reader_extract_claims.md`, `vision_table_numbers.md`, `utility_normalize_claim.md`, `utility_rank_sources.md`, `planner_experiment_plan.md`, `coder_system.md`, `judge_explain.md`, `reviewer_experiment.md`, `reviewer_confirm.md`, `utility_parse_log.md`, `utility_repair_json.md`.
 - Each starts with a YAML header: `role`, `version`, `output_schema` (pydantic class path). The prompt version is recorded in `model_calls`.
 - Prompt changes require re-running the extraction eval on set C (fixture-based, cheap) before merging.
 

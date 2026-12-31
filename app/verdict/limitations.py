@@ -55,6 +55,7 @@ def limitations(
     setup: Sequence[SetupRecord] = (),
     not_started: Sequence[int] = (),
     cut: Sequence[int] = (),
+    review: Sequence[tuple[str, str | None]] = (),
 ) -> str:
     """`gpu` is what the job reported (results.json: "cpu" without a GPU); `platform` and
     `preset` are where EXECUTING submitted it (None for runs recorded before they were kept).
@@ -108,6 +109,7 @@ def limitations(
             + ", ".join(stand_in_flags)
             + ") and was changed before the experiment ran: check the code in the Proof Bundle."
         )
+    lines += [f"To check: {review_line(problem, where)}." for problem, where in review]
     lines += [f"Setup: {setup_line(r)}." for r in differ]
     lines += [f"Deviation: {_plain(d)}" for d in deviations if _plain(d)]
     return "\n".join(f"- {line}" for line in lines)
@@ -146,6 +148,21 @@ def _hardware(gpu: str | None, platform: str | None, preset: str | None) -> str:
     if platform or gpu:
         return f"CPU only, no GPU{where}"
     return "not reported"
+
+
+def review_line(problem: str, where: str | None) -> str:
+    """What the automated review of the script still said when it ran (A-74): model text, shown
+    as such next to a result it had no part in."""
+    place = f" ({_shown_path_line(where)})" if where else ""
+    return (
+        "an automated review of the script, which can be wrong, says it may not measure this "
+        f"claim (model text): {shown(problem)}{place}"
+    )
+
+
+def _shown_path_line(where: str) -> str:
+    path, _, line = where.rpartition(":")
+    return f"{_shown_path(path)}, line {line}" if line.isdigit() else WITHHELD
 
 
 WITHHELD = "(withheld)"

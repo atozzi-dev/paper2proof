@@ -51,6 +51,7 @@ class ReasonCode(StrEnum):
     IMPLAUSIBLE_GAP = "IMPLAUSIBLE_GAP"  # ABSOLUTE, more than implausible_ratio times off
     BASELINE_MISMATCH = "BASELINE_MISMATCH"  # RELATIVE: our baseline did not reach the paper's
     TIE_EXCEEDED = "TIE_EXCEEDED"  # a claimed tie: the method was clearly better
+    IDENTICAL_VALUES = "IDENTICAL_VALUES"  # RELATIVE: method and baseline equal at every seed
     NOT_MEASURED = "NOT_MEASURED"  # the experiment does not measure this claim (code-set)
 
 

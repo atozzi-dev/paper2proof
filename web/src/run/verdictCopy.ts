@@ -33,6 +33,8 @@ export const REASON_TEXT: Record<ReasonCode, string> = {
     "The measured value is several times off the paper's: more likely a broken experiment or a unit mismatch than a wrong claim.",
   BASELINE_MISMATCH:
     "Our baseline did not reach the paper's own baseline, so the run is not at the paper's level and its result cannot count against the claim.",
+  IDENTICAL_VALUES:
+    'The method and its baseline gave exactly the same value at every seed: more likely a broken experiment than a real tie, so it says nothing about the claim.',
   TIE_EXCEEDED:
     'The method was clearly better than the baseline, while the paper claims a tie. Nothing to hold against the paper.',
 }
@@ -49,6 +51,8 @@ const WARNING_TITLE: Readonly<Record<string, string>> = {
   REPO_SNAPSHOT_UNAVAILABLE: 'Repository files unavailable',
   REPO_TOO_LARGE: 'Repository too large to fetch',
   STAND_IN_FLAGGED: 'Stand-in refused',
+  REVIEW_FINDING: 'To check in the script',
+  REVIEW_UNAVAILABLE: 'Script not reviewed',
   SETUP_DEVIATION: "Not the paper's setup",
   VISION_PAGE_SKIPPED: 'A page could not be read',
   JOB_PREEMPTED: 'GPU job preempted',

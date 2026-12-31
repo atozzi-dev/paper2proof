@@ -1611,7 +1611,13 @@ async def _fell_back(artifacts: LocalArtifactStore, *, fallback_seen: bool) -> N
     )
     artifacts.put_json(
         f"runs/{RUN}/workspace.json",
-        {"files": {}, "smoke_runs": 14, "searches": 0, "fallback": fallback_seen},
+        {
+            "files": {},
+            "smoke_runs": 14,
+            "searches": 0,
+            "fallback": fallback_seen,
+            **({} if fallback_seen else {"reviews": [{}], "passed": {"files": {}}}),
+        },
     )
 
 
@@ -1627,6 +1633,7 @@ async def test_after_the_gpu_fallback_the_coder_gets_its_smoke_runs_again(
     assert result.next is StepName.EXECUTING
     state = artifacts.get_json(f"runs/{RUN}/workspace.json")
     assert (state["smoke_runs"], state["fallback"]) == (2, True)
+    assert (state["reviews"], state["passed"]) == ([], None)  # A-74: of the GPU plan's script
     _, first = models.requests[0]
     assert any("No GPU was available" in str(m.content) for m in first)
 
@@ -1867,6 +1874,20 @@ async def test_a_broadcasting_loss_is_shown_and_stops_finish_once(
     assert "warning: a loss got a target of size [500] and an input of size [500, 1]" in results[1]
     assert results[2].startswith("ERROR: warning: a loss got a target")
     assert "call finish again unchanged" in results[2]
+    assert result.next is StepName.EXECUTING  # the same finish then passes
+
+
+async def test_text_columns_looked_up_as_object_stop_finish_once(
+    store: Store, tmp_path: Path
+) -> None:
+    """CatBoost (1706.09516, 2026-12-29): under pandas 3 every categorical feature became 0."""
+    ctx, artifacts = await _setup(store, tmp_path)
+    smoke = FakeSmokeExecutor([PASS])
+    step, models = _step("finish_object_dtype", artifacts, smoke, FakeRunStorage())
+    result = await step.run(ctx)
+    stopped = _tool_results(models)[2]
+    assert stopped.startswith("ERROR: workspace/train.py:9: pandas 3 is installed")
+    assert "call finish again unchanged" in stopped
     assert result.next is StepName.EXECUTING  # the same finish then passes
 
 

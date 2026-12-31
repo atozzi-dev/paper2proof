@@ -178,6 +178,7 @@ where it pays off.
 | Utility | Nemotron 3.5 Lightning | Ranking repository candidates, repairing invalid JSON |
 | Planner | Nemotron 3.5 Super VL, reasoning on | Planning the experiment within the budget |
 | Coder | Nemotron 3.5 Super VL | Writing and fixing the experiment through tool calls |
+| Reviewer | gpt-oss-120b, two readings (medium and high effort) | Reading the script before the run and giving the Coder hints (never stopping a run or deciding a verdict) |
 | Judge | Nemotron 3.5 Super VL, reasoning on | Explaining the verdict (never deciding it) |
 
 Token Factory retired Nemotron 3 Super, Ultra and Nano on 2026-12-21. The Reader, the Coder, the

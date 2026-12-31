@@ -10,6 +10,7 @@ const ROLES: { role: string; family: string; job: string }[] = [
   { role: 'Vision', family: 'Nemotron 3.5 Super VL', job: 'Reads tables and figures the text extraction cannot (PDF papers).' },
   { role: 'Planner', family: 'Nemotron 3.5 Super VL', job: "Turns the claims into an experiment plan: scale, seeds, packages, datasets, compute minutes and the paper's setup to check." },
   { role: 'Coder', family: 'Nemotron 3.5 Super VL', job: 'Writes and fixes the experiment code, smoke-tested in an isolated sandbox with no network.' },
+  { role: 'Reviewer', family: 'gpt-oss-120b', job: 'Reads the script before the run and tells the Coder where it may measure the wrong thing. Hints only: it cannot stop a run or change a verdict.' },
   { role: 'Judge', family: 'Nemotron 3.5 Super VL', job: 'Explains the verdict in plain words. It cannot change the verdict.' },
   { role: 'Utility', family: 'Nemotron 3.5 Lightning', job: 'Small classification and summarization tasks.' },
 ]
@@ -133,7 +134,7 @@ export function AboutPage() {
         <h2 id="models-h">The models, and what they may not do</h2>
         <p className="about-text">
           Every model call goes to Nebius Token Factory, through the run&rsquo;s budget check and cost ledger. Each role
-          maps to a Nemotron model by configuration, checked against the live model list at startup. Model output never
+          maps to a model by configuration, checked against the live model list at startup. Model output never
           decides a verdict and is never run as a privileged command: package installs, jobs and network access are done
           by deterministic code after validation.
         </p>
@@ -297,7 +298,7 @@ function ArchitectureDiagram() {
         </defs>
         {box(10, 10, 130, 'Browser', 'this page, SSE')}
         {box(200, 10, 220, 'API + orchestrator', 'our host, behind TLS')}
-        {box(480, 10, 150, 'Token Factory', 'Nemotron roles')}
+        {box(480, 10, 150, 'Token Factory', 'Model roles')}
         {arrow(140, 36, 198, 36)}
         {arrow(420, 36, 478, 36)}
         <rect className="arch-zone" x={10} y={100} width={620} height={80} rx={12} />

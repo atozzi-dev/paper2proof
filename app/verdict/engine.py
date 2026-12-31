@@ -188,7 +188,11 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
         # A tie's band is in the paper's unit: a factor of 100 is no excuse, at any scale. And two
         # under-trained models tie at chance level: below the paper's level it shows nothing.
         far_off = _implausible_gap if band is not None else _implausible_method
-        if (
+        if band is None and measurements.per_seed == base:
+            # Two models never agree to the last bit at every seed: the script compared a model
+            # with itself or measured nothing (an empty test set), so no trend was tested (A-74).
+            kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.IDENTICAL_VALUES
+        elif (
             (full or band is not None)
             and reported is not None
             and cfg.implausible_ratio is not None

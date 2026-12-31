@@ -24,6 +24,11 @@ roles:
   judge:   { match: "nemotron-3.5-super-vl", max_output: 8000, temperature: 0.0, reasoning: "on", timeout_s: 300 }
   vision:  { match: "nemotron-3.5-super-vl", max_output: 2000, temperature: 0.0, reasoning: "off" }  # S-2: no Nano Omni
   utility: { match: "nemotron-3_5-lightning", max_output: 4000, temperature: 0.0, reasoning: "off" }
+  # Reads the experiment script before the run and gives hints (A-74, spike S16): not the Coder's
+  # model. Two readings, because medium and high effort find different defects; the thinking
+  # counts as output, and 3 of 16 answers at high effort were cut off at 16000.
+  reviewer:      { match: "gpt-oss-120b", max_output: 10000, temperature: 0.0, reasoning_effort: "medium" }
+  reviewer_deep: { match: "gpt-oss-120b", max_output: 16000, temperature: 0.0, reasoning_effort: "high" }
 
 # A fallback is a different model. Super VL is the only large NVIDIA model left, so the roles
 # on it have none: retrying the same model is not a fallback. The Judge only writes the
@@ -33,6 +38,8 @@ fallbacks:
   judge: utility
   coder: null
   reader: null
+  reviewer: null       # a run goes on without its review (startup still needs the model listed)
+  reviewer_deep: null
   utility: null
   vision: null      # no text-only substitute: skip figure extraction and log a warning
 

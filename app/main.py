@@ -774,6 +774,7 @@ def build_runtime(
                 smoke_folder=folder,
             ),
             tavily=tavily,
+            review=True,
         ),
         StepName.EXECUTING: ExecutingStep(
             artifacts=artifacts, storage=storage, config=execution, cloud=cloud

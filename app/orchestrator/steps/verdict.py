@@ -175,6 +175,7 @@ class VerdictStep:
                 where,
                 _flags(smoke),
                 _setup(smoke),
+                _findings(smoke, claim.id),
             )
             for claim, _ in await planned_claims(ctx, plan)
         ]
@@ -206,6 +207,7 @@ class VerdictStep:
         where: tuple[str | None, str | None] = (None, None),
         flags: list[str] | None = None,
         setup: Sequence[SetupRecord] = (),
+        review: Sequence[tuple[str, str | None]] = (),
     ) -> dict[str, Any]:
         """One claim: decide() on its measurements (none if it was not measured), the reason
         adjusted by code, the Limitations by code, the Judge's prose only as explanation."""
@@ -249,6 +251,7 @@ class VerdictStep:
             setup=setup,
             not_started=analysis.seeds_not_started,
             cut=analysis.seeds_cut,
+            review=review if measured is not None else (),
         )
         text = None  # unmeasured: nothing to explain beyond the code's own reason
         if measured is not None:
@@ -305,6 +308,22 @@ def _flags(smoke: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
     return [f for f in raw if isinstance(f, str) and _FLAG.fullmatch(f)][:10]
+
+
+def _findings(smoke: Any, claim_id: str) -> list[tuple[str, str | None]]:
+    """What the review of the script still said about this claim when it ran (A-74), for the
+    Limitations only: decide() never sees it (invariant 2)."""
+    review = smoke.get("review") if isinstance(smoke, dict) else None
+    rows = review.get("findings") if isinstance(review, dict) else None
+    found: list[tuple[str, str | None]] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get("problem"), str):
+            continue
+        ids, where = row.get("claim_ids"), row.get("where")
+        if isinstance(ids, list) and claim_id in ids:
+            place = where if isinstance(where, str) and _FLAG.fullmatch(where) else None
+            found.append((row["problem"], place))
+    return found[:5]
 
 
 def _setup(smoke: Any) -> list[SetupRecord]:

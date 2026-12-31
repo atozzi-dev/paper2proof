@@ -218,12 +218,13 @@ describe('About', () => {
     window.location.hash = '#/about'
     render(<App />)
     const roles = await screen.findByRole('table', { name: 'Model roles' })
-    for (const role of [/Reader/, /Vision/, /Coder/]) {
+    for (const role of [/^Reader/, /^Vision/, /^Coder/]) {
       expect(within(roles).getByRole('row', { name: role })).toHaveTextContent('Nemotron 3.5 Super VL')
     }
     expect(within(roles).getByRole('row', { name: /Utility/ })).toHaveTextContent('Nemotron 3.5 Lightning')
     expect(roles).not.toHaveTextContent(/Super(?! VL)|Nano/) // retired on 2026-11-09, and no Nano Omni
-    expect(within(roles).getByRole('row', { name: /Coder/ })).not.toHaveTextContent('Sandboxes')
+    expect(within(roles).getByRole('row', { name: /^Coder/ })).not.toHaveTextContent('Sandboxes')
+    expect(within(roles).getByRole('row', { name: /^Reviewer/ })).toHaveTextContent('gpt-oss-120b')
   })
 
   it('states the Set A results with their date, and the rule as the engine applies it', async () => {

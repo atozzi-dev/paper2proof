@@ -5,4 +5,5 @@ models:
   nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B: { input: 0.10, output: 0.20 }
   nvidia/Nemotron-3.5-Super-VL: { input: 1.00, output: 2.00 }
   nvidia/Nemotron-3_5-Lightning: { input: 0.10, output: 0.20 }
+  openai/gpt-oss-120b: { input: 0.10, output: 0.50 }
 batch_discount: 0.5

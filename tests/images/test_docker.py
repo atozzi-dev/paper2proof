@@ -295,6 +295,40 @@ def test_a_failing_smoke_script_sees_what_the_library_offers(script: str, expect
     assert expected in first
 
 
+@pytest.mark.parametrize("first", ["import torch", "import datasets, torch"])
+def test_a_loss_that_broadcasts_by_hand_is_noted_with_the_real_torch(first: str) -> None:
+    """KAN (production, 2026-12-31): one output against three target columns (A-74)."""
+    script = (
+        f"{first}\nx = torch.rand(64, 2)\ny = torch.rand(64, 3)\n"
+        "for width in (3, 1):\n    out = torch.nn.Linear(2, width)(x)\n"
+        "    ((out - y) ** 2).mean().backward()\n"
+    )
+    stderr = _run("p2p-runner-cpu", "-c", HELP_SCRIPT, script, entrypoint="python")
+    assert "target size (torch.Size([64, 3]))" in stderr
+    assert "input size (torch.Size([64, 1]))" in stderr
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "torch.jit.trace(m, x)(x)",  # its check compares two graphs: the watch must add nothing
+        "torch.compile(m, backend='eager', fullgraph=True)(x).backward()",
+        "torch.export.export(m, (x,))",
+    ],
+)
+def test_the_watch_of_a_smoke_run_changes_nothing_in_a_traced_model(use: str) -> None:
+    script = (
+        "import torch\nclass M(torch.nn.Module):\n"
+        "    def __init__(self):\n        super().__init__()\n"
+        "        self.l = torch.nn.Linear(2, 3)\n"
+        "        self.register_buffer('y', torch.ones(64, 3))\n"
+        "    def forward(self, x):\n        return ((self.l(x) - self.y) ** 2).mean()\n"
+        f"m, x = M(), torch.rand(64, 2)\n{use}\nprint('done')\n"
+    )
+    stderr = _run("p2p-runner-cpu", "-c", HELP_SCRIPT, script, entrypoint="python")
+    assert "Error" not in stderr and "p2p-note" not in stderr
+
+
 DESCRIBE_SCRIPT = """
 import json, os, pathlib, subprocess, sys, time
 sys.path.insert(0, '/opt/p2p')
