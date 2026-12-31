@@ -264,8 +264,8 @@ import json, os, pathlib, subprocess, sys, time
 sys.path.insert(0, '/opt/p2p')
 import provision, pyarrow as pa, pyarrow.parquet as pq
 src = pathlib.Path('/work/org__images'); src.mkdir()
-png = b'\\x89PNG\\r\\n\\x1a\\n' + bytes(8) + (28).to_bytes(4, 'big') * 2 + os.urandom(100_000)
-images = [{'bytes': png, 'path': None}] * 1000
+png = b'\\x89PNG\\r\\n\\x1a\\n' + bytes(8) + (28).to_bytes(4, 'big') * 2
+images = [{'bytes': png + os.urandom(100_000), 'path': None} for _ in range(1000)]
 pq.write_table(pa.table({'image': images, 'label': [3, 4] * 500}), src / 'train.parquet')
 smoke = pathlib.Path('/work/smoke')
 provision.parquet_smoke(src, smoke, 64)
