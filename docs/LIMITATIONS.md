@@ -61,8 +61,11 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
 - **The fidelity check is a tripwire, not a proof.** A run is at full scale only when every
   condition the Planner listed from the paper matches what the Coder declared its script
   uses (`docs/specs/execution-contracts.md` §6.1). That check has known holes:
-  - a number passes when it is written in the cited file, even in a constant the script never
-    uses;
+  - a number passes when the script's code reads it anywhere, even only to print it (a constant
+    nobody reads and a number in a comment are refused);
+  - the number of training rows is compared with the rows really on disk only when the plan has
+    one dataset; if a repository ships its own test data, a run that did use every row is still
+    judged at reduced scale;
   - a choice (an optimizer, a tuning protocol, a preprocessing step) counts by the Coder's own
     declaration, because papers state choices in words that code cannot match with a script;
   - a condition the Planner does not list is not checked, and at most 8 are listed;

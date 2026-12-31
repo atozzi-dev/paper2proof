@@ -86,6 +86,7 @@ from app.orchestrator.fsm import StepResult
 from app.orchestrator.script_checks import object_dtype_tests
 from app.orchestrator.setup_check import (
     Declared,
+    impossible_rows,
     off_plan,
     setup_problems,
     setup_records,
@@ -183,6 +184,7 @@ class _State:
         self.difference_warned: set[str] = set()  # this attempt only: a hint, not a rule
         self.option_warned: set[str] = set()  # the same, for extra generator options
         self.setup_warned: set[str] = set()  # the same, for setup values off the plan
+        self.rows_warned: set[str] = set()  # the same, for impossible training rows (A-76)
         self.broadcast_warned = False  # the same, for a loss PyTorch broadcast (A-50)
         self.dtype_warned = False  # the same, for text columns looked up as object (A-74)
         self.refused: tuple[str, str] | None = None  # (workspace sha256, why) of the last refusal
@@ -697,6 +699,7 @@ class SmokeTestingStep:
                             given,
                             plan.setup,
                             review if self._review else None,
+                            _rows_of_the_only_split(plan, schemas),
                         )
                     else:  # pragma: no cover - parse_args only returns the types above
                         raise ToolError(f"unsupported tool {call.name}")
@@ -947,13 +950,14 @@ class SmokeTestingStep:
         state: _State,
         setup: Sequence[SetupItem],
         args: Finish,
+        rows: int | None,
     ) -> list[SetupRecord]:
         """The paper's conditions against what the script declares it uses (execution-contracts
-        §6.1): every condition once, each value written in the file it cites (a text search, a
-        tripwire and not a proof), and one hint per condition whose value is off the plan's.
-        Only the cited files go to the CPU pool; nothing is read outside the workspace and the
-        repository snapshot. The errors carry ids and the Coder's own words, never the
-        conditions' names or values, which are the paper's text."""
+        §6.1): every condition once, each number one the cited file uses (a tripwire and not a
+        proof), one hint per condition whose value is off the plan's, and one per count of
+        training rows the only split on disk cannot give (A-76; `rows` is that split's). Nothing
+        is read outside the workspace and the repository snapshot. The errors carry ids and the
+        Coder's own words, never the conditions' names or values, which are the paper's text."""
         declared = [Declared(d.id, d.value, d.where, d.as_paper) for d in args.setup]
         files: dict[str, str] = {}
         for where in {d.where for d in declared}:
@@ -961,8 +965,26 @@ class SmokeTestingStep:
                 files[where] = ws.files[where.removeprefix("workspace/")].decode("utf-8", "replace")
             elif where.startswith("repo/") and where.removeprefix("repo/") in ws.repo:
                 files[where] = ws.repo[where.removeprefix("repo/")]
+        impossible = impossible_rows(setup, declared, rows)
+        told = [ident for ident in impossible if ident not in state.rows_warned]
+        if told:
+            state.rows_warned.update(told)
+            state.setup_warned.update(told)  # the planned number may be as impossible
+            raise ToolError(
+                f"setup {', '.join(told)}: the script cannot train on that many rows. The only "
+                f"split on disk has {rows}, and the rows it is tested on come from the same "
+                f"{rows}. Declare the number of rows the full run really trains on, as a constant "
+                "the script uses; finished again unchanged, the run is judged at reduced scale"
+            )
+        sources = {
+            f"workspace/{path}": data.decode("utf-8", "replace")
+            for path, data in ws.files.items()
+            if path.endswith(".py")
+        }
         try:
-            problems = await ctx.run_cpu(setup_problems, list(setup), declared, files, timeout_s=10)
+            problems = await ctx.run_cpu(
+                setup_problems, list(setup), declared, files, sources, timeout_s=10
+            )
         except TimeoutError:
             raise ToolError("the setup check timed out: cite a smaller file") from None
         if problems:
@@ -971,10 +993,14 @@ class SmokeTestingStep:
                 + "; ".join(printable(p) for p in problems)
                 + ". List every condition of the setup table once in finish `setup`, with the "
                 "value the full run uses and the workspace/ or repo/ file where that value is "
-                "written as an explicit constant"
+                "written as an explicit constant the script uses. If the script uses another "
+                "value, declare that one"
             )
-        records = setup_records(setup, declared)
-        departed = [ident for ident in off_plan(setup, declared) if ident not in state.setup_warned]
+        known_rows = {ident: rows for ident in impossible if rows is not None}
+        records = setup_records(setup, declared, known_rows)
+        planned = [Declared(i.id, i.planned or i.paper, "", as_paper=True) for i in setup]
+        no_hint = {*state.setup_warned, *impossible_rows(setup, planned, rows)}
+        departed = [ident for ident in off_plan(setup, declared) if ident not in no_hint]
         if departed:  # a hint, once per condition: the plan's value may not run here
             state.setup_warned.update(departed)
             raise ToolError(
@@ -1012,6 +1038,7 @@ class SmokeTestingStep:
         paper_text: str = "",
         setup: Sequence[SetupItem] = (),
         review: Callable[[dict[str, Any]], Awaitable[Review]] | None = None,
+        rows: int | None = None,
     ) -> StepResult:
         if not args.measures:  # the Coder says nothing can be tested faithfully here
             _check_measures(claims, args, {}, state.difference_warned)  # each claim, once
@@ -1087,7 +1114,7 @@ class SmokeTestingStep:
                 "was trained (1.0 for all of it, less when the deadline or a time cap shortened "
                 "it; the smallest over the models). Write it, then run_smoke again"
             )
-        records = await self._setup_records(ctx, ws, state, setup, args)
+        records = await self._setup_records(ctx, ws, state, setup, args, rows)
         try:
             options = await ctx.run_cpu(extra_generator_options, ws.files, paper_text, timeout_s=10)
         except TimeoutError:  # a hint, never a reason to fail the run
@@ -1608,6 +1635,16 @@ def _data_schemas(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
             "the number of classes from the paper, not from the rows read."
         )
     return out
+
+
+def _rows_of_the_only_split(plan: Plan, schemas: Sequence[dict[str, Any]]) -> int | None:
+    """How many rows the experiment has for training and testing together, when the plan has one
+    dataset and provisioning counted it. With two, the test rows may come from the other."""
+    if len(plan.datasets) != 1:
+        return None
+    name = plan.datasets[0].id.replace("/", "__")
+    rows = next((s.get("rows") for s in schemas if s.get("name") == name), None)
+    return rows if type(rows) is int and rows > 0 else None
 
 
 def _machine_facts(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:

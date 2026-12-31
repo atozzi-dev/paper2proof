@@ -1,12 +1,85 @@
 """Mistakes in the Coder's script that no run shows: it passes and measures something else
-(A-74). Pure functions for the CPU pool; the caller turns what they find into hints."""
+(A-74), or states a number it never uses (A-76). Pure functions for the CPU pool; the caller
+turns what they find into hints."""
 
 import ast
 import warnings
+from collections.abc import Iterable
+from typing import NamedTuple
 
 MAX_FOUND = 3
 _OBJECT_NAMES = frozenset({"object", "O"})
 _PANDAS_3_READY = ("is_string_dtype", "is_numeric_dtype")
+
+
+_EVERY_NAME = frozenset({"globals", "locals", "vars"})  # `config = {k: v for k in globals()}`
+
+
+def parsed(code: str) -> ast.Module | None:
+    try:
+        with warnings.catch_warnings():  # invalid escapes: a warning per line, to stderr
+            warnings.simplefilter("ignore")
+            return ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def names_read(trees: Iterable[ast.Module]) -> frozenset[str] | None:
+    """The names some file reads, as a variable, an attribute, an import under another name or
+    a text (getattr); None when a file can read them all at once."""
+    read: set[str] = set()
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                read.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                read.add(node.attr)
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                read.add(node.target.id)
+            elif isinstance(node, ast.alias) and node.asname:
+                read.add(node.name)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                read.add(node.value)
+    return None if read & _EVERY_NAME else frozenset(read)
+
+
+class Constants(NamedTuple):
+    """The literals of a file the run can meet, and those only given to a name nobody reads."""
+
+    used: list[object]
+    idle: list[tuple[str, object]]
+
+
+def constants(tree: ast.Module, read: frozenset[str] | None) -> Constants:
+    """Comments are not in the tree and docstrings are skipped. A class body is its instances'
+    fields, and a call has effects whatever its result is given to: both count as used."""
+    found = Constants([], [])
+    fields = {
+        id(statement)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        for statement in node.body
+    }
+    todo: list[tuple[ast.AST, str | None]] = [(tree, None)]
+    while todo:
+        node, idle = todo.pop()
+        if isinstance(node, ast.Constant):
+            if idle is None:
+                found.used.append(node.value)
+            else:
+                found.idle.append((idle, node.value))
+            continue
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue  # a docstring, or a value on a line of its own
+        if isinstance(node, ast.Assign | ast.AnnAssign) and id(node) not in fields:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [t.id for t in targets if isinstance(t, ast.Name)]
+            calls = any(isinstance(n, ast.Call | ast.Await) for n in ast.walk(node))
+            unread = read is not None and not read & set(names)
+            if names and len(names) == len(targets) and unread and not calls:
+                idle = names[0]
+        todo.extend((child, idle) for child in ast.iter_child_nodes(node))
+    return found
 
 
 def _is_dtype(node: ast.expr) -> bool:
@@ -32,11 +105,8 @@ def object_dtype_tests(files: dict[str, bytes]) -> list[str]:
         code = files[path].decode("utf-8", "replace")
         if "pandas" not in code or any(name in code for name in _PANDAS_3_READY):
             continue
-        try:
-            with warnings.catch_warnings():  # invalid escapes: a warning per line, to stderr
-                warnings.simplefilter("ignore")
-                tree = ast.parse(code)
-        except (SyntaxError, ValueError, RecursionError, MemoryError):
+        tree = parsed(code)
+        if tree is None:
             continue
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):

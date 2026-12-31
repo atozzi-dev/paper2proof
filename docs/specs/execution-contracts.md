@@ -303,9 +303,18 @@ reason `NOT_MEASURED`, decided by code.
 - **`finish` declares what the script uses**: `setup: [{id, value, where, as_paper}]`, every
   item of the plan exactly once; `where` is a `workspace/<path>` file or a `repo/<path>`
   file of the repository snapshot.
-  - `NUMBER`: `value` must be a number written in the cited file as a whole numeric token: a
-    text search, a tripwire and not a proof. Code compares it with the paper's value;
-    `as_paper` is not read.
+  - `NUMBER`: `value` must be a number the cited file uses (A-76). In a Python file of the
+    workspace it must be a literal of its code: not in a comment or a docstring, and not only
+    given to a name that no file of the workspace reads. In any other file, or one that does
+    not parse, it must be written there as a whole numeric token. A tripwire and not a proof: a
+    constant that is only printed passes. Code compares it with the paper's value; `as_paper`
+    is not read.
+  - **Training rows (A-76).** When the plan has one dataset, provisioning counted its rows and a
+    `NUMBER` condition names the number of training rows ("training cases", "training data
+    size"), a declared value of at least that count is impossible: the test rows come from the
+    same split. `finish` says so once; finished again unchanged, the record has `matches_paper:
+    false` and `used` says "fewer than N", so the run is judged at reduced scale. The planned
+    value gets no off-plan hint when it is impossible too.
   - `CHOICE`: `value` says what the script uses and `as_paper` whether that is the paper's
     choice. The declaration decides, as for the metric's unit: code cannot read an optimizer
     or a protocol out of a script.

@@ -10,6 +10,7 @@ from app.orchestrator.setup_check import (
     Declared,
     as_number,
     correct_setup,
+    impossible_rows,
     number_written_in,
     off_plan,
     reduced_by,
@@ -310,3 +311,94 @@ def test_a_long_value_is_cut_not_refused() -> None:
     assert notes == [] and len(kept.paper) <= 80 and kept.paper == kept.planned
     (record,) = setup_records([kept], [used("s1", "StandardScaler()")])
     assert record.paper == kept.paper
+
+
+# --- a declared number must really be used (A-76) ---------------------------------------------
+
+
+def _problem(code: str, value: str = "200", **others: str) -> list[str]:
+    files = {TRAIN: code}
+    sources = {**files, **{f"workspace/{name}.py": text for name, text in others.items()}}
+    return setup_problems([item()], [used("s1", value)], files, sources)
+
+
+def test_a_constant_nobody_reads_is_not_what_the_script_uses() -> None:
+    """Production, 2026-12-31: `TRAIN_CASES = 60000`, never read, trained on 50,000 rows, and
+    the run was shown at full scale with every condition matching the paper."""
+    assert _problem("EPOCHS = 200\ntrain(20)\n") == [
+        "s1: 200 is only given to EPOCHS in workspace/train.py, which nothing reads"
+    ]
+    assert _problem("def main():\n    n: int = 200\n    train(20)\n") == [
+        "s1: 200 is only given to n in workspace/train.py, which nothing reads"
+    ]
+
+
+def test_a_number_in_a_comment_or_a_docstring_is_not_used() -> None:
+    said = ["s1: 200 is only in a comment or a docstring of workspace/train.py"]
+    assert _problem("# 200 epochs, as in the paper\ntrain(20)\n") == said
+    assert _problem('"""Trains 200 epochs."""\ntrain(20)\n') == said
+
+
+def test_the_ways_a_script_really_uses_a_number_pass() -> None:
+    for code in (
+        "EPOCHS = 200\ntrain(EPOCHS)\n",
+        "EPOCHS = 200  # paper\nfor _ in range(EPOCHS): step()\n",
+        "train(epochs=2e2)\n",
+        "history = train(200)\n",  # the name is idle, the call is not
+        "p.add_argument('--epochs', type=int, default=200)\n",
+        "CONFIG = {'epochs': 200}\ntrain(**CONFIG)\n",
+        "class Config:\n    epochs: int = 200\ntrain(asdict(Config()))\n",
+        "run(['--epochs', '200'])\n",  # a repository's own script
+        "run('--epochs=200')\n",
+        "epochs = 200\nconfig = {k: v for k, v in globals().items()}\n",
+        "EPOCHS = 200\nprint(getattr(this, 'EPOCHS'))\n",
+        "epochs = 200\nepochs -= 1\n",
+        "if smoke:\n    n = 5\nelse:\n    n = 200\ntrain(n)\n",
+    ):
+        assert _problem(code) == [], code
+
+
+def test_a_constant_read_by_another_file_is_used() -> None:
+    assert _problem("EPOCHS = 200\n", main="import train\nfit(train.EPOCHS)\n") == []
+    assert _problem("EPOCHS = 200\n", main="from train import EPOCHS as n\nfit(n)\n") == []
+    assert _problem("EPOCHS = 200\n", main="fit(20)\n") != []
+
+
+def test_what_is_not_python_is_searched_as_text() -> None:
+    for where, text in (
+        ("repo/train.py", "EPOCHS = 200\n"),  # read by files the snapshot may not hold
+        ("workspace/config.yaml", "epochs: 200\n"),
+        ("workspace/broken.py", "epochs = 200 (\n"),
+    ):
+        files = {where: text}
+        assert setup_problems([item()], [used("s1", "200", where)], files, files) == []
+
+
+def test_more_training_rows_than_the_only_split_can_give_is_impossible() -> None:
+    """MNIST: the train split alone is on disk, 60,000 rows. The test rows come from it too, so
+    no script trained on 60,000 (5 of 5 Distillation scripts said they did)."""
+    rows = item("s1", "MNIST training cases", paper="60000")
+    assert impossible_rows([rows], [used("s1", "60000")], 60_000) == ["s1"]
+    assert impossible_rows([rows], [used("s1", "70,000")], 60_000) == ["s1"]
+    assert impossible_rows([rows], [used("s1", "50000")], 60_000) == []
+    assert impossible_rows([rows], [used("s1", "60000")], 70_000) == []
+    assert impossible_rows([rows], [used("s1", "60000")], None) == []  # rows not known
+
+
+def test_only_a_count_of_training_rows_is_compared_with_the_rows() -> None:
+    def named(name: str) -> bool:
+        return bool(impossible_rows([item(name=name)], [used("s1", "200")], 100))
+
+    for name in ("training cases", "training data size", "number of training examples",
+                 "Training set size", "size of the training set", "train samples"):  # fmt: skip
+        assert named(name), name
+    for name in ("training iterations", "training batch size", "training image size", "epochs",
+                 "training samples per step", "test examples", "pre-training steps"):  # fmt: skip
+        assert not named(name), name
+
+
+def test_an_impossible_row_count_never_matches_the_paper() -> None:
+    rows = item("s1", "training cases", paper="60000")
+    (record,) = setup_records([rows], [used("s1", "60000")], impossible={"s1": 60_000})
+    assert record.matches_paper is False
+    assert record.used == "fewer than 60000: the test rows come from the same 60000"
