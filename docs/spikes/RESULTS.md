@@ -356,3 +356,27 @@
   ```
 - **Verdict:** PASS on the question it was run for. The script reports PARTIAL only because the CLI create blocks until the job ends, so RUNNING is never polled; the timing comes from the job's own timestamps.
 - **Facts:** the API takes a job timeout over 1 h, so a 60-minute GPU budget (90-minute job) needs no change to `gpu_minutes`. The start time is unchanged since October.
+
+## S16 — 2026-12-31: can a model find the defects of an experiment script before it runs? (A-74)
+
+- **Command:** on the VPS, `spikes/s16_experiment_review.py --cases <dir> --models <ids> --confirm-spend`, over 12 scripts of real runs and 5 corrected by hand. Labelled by hand: 9 measure the wrong thing, 6 are right, 2 differ from the paper in ways that leave the comparison meaningful. Spent: 0.47 USD.
+- **Output (key facts):**
+  ```
+  round 1, no facts about the machine, 16 scripts, 16,000 output tokens:
+    gpt-oss-120b (high):          real defect found in 5 of 9; 3 answers cut off
+    Nemotron 3.5 Super VL (on):   real defect found in 5 of 9; 7 answers cut off
+    DeepSeek V4.1 Flash, GLM 5.3 Flash: cut off on the one script tried
+  round 2, with row counts and library versions, 17 scripts:
+    gpt-oss-120b (medium):        real defect found in 6 of 9; none cut off; 0.002 USD a script
+    the two gpt-oss rounds together: 8 of 9
+    right scripts with at least one false "invalidates": 6 of 6
+  second look at every finding (gpt-oss-120b, medium), 0.002 USD a script:
+    no real defect dropped; right scripts still flagged: 4 of 6
+  ```
+- **Verdict:** PASS as a source of hints, FAIL as a gate. A review that blocked the run would stop most right scripts.
+- **Facts:**
+  - Row counts and library versions matter: with them the empty and the one-row test sets were found, without them neither model saw either.
+  - Both models found the CatBoost script that compared 0/1 labels with the text `" >50K"`. Its two REPRODUCED_AT_REDUCED_SCALE verdicts (run of 2026-12-29, private) measured nothing.
+  - pandas 3 gives text columns the dtype `str`, so `dtype == object` is False: the same script turned every categorical feature into 0. No model was asked about this one; it was found by hand.
+  - No round found what is wrong in the NAU script of 2026-12-31 (the success threshold, and an NMU written in log space).
+- **Limits:** 17 scripts from 5 papers, one answer each, and the prompt was adjusted between the rounds on the same scripts. Treat the rates as rough.
