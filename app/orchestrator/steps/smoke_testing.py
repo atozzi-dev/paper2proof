@@ -68,6 +68,7 @@ from app.orchestrator.coder_tools import (
     check_user_args,
     describe_changes,
     error_hints,
+    error_signature,
     failing_lines,
     loss_broadcast,
     parse_args,
@@ -83,7 +84,7 @@ from app.orchestrator.experiment_review import (
 )
 from app.orchestrator.fallback import package_requests
 from app.orchestrator.fsm import StepResult
-from app.orchestrator.script_checks import object_dtype_tests
+from app.orchestrator.script_checks import hand_written_gradients, object_dtype_tests
 from app.orchestrator.setup_check import (
     Declared,
     impossible_rows,
@@ -127,6 +128,11 @@ FINISH_NOW: ToolChoice = {"type": "function", "function": {"name": "finish"}}
 PASSES_BEFORE_FINISH = 3  # since the last finish
 FINISH_BELOW = 0.2  # of the run's token or inference cap: also what the later steps need
 _MODEL_KINDS = (SpendKind.TOKENS_IN, SpendKind.TOKENS_OUT, SpendKind.INFERENCE_USD)
+# A-78: failing smoke runs (repeats refused unrun count too) a fix of the reviewer's hint may take
+# before the script that had passed runs instead. KAN rewrote its own, failed 6 times and spent
+# 1M tokens (production, 2026-12-31).
+FIX_RUNS = 3
+LATE_TURNS = 3  # turns a fix that passed has left to finish, once the budget is under its floor
 MAX_REVIEWS = 2  # A-74: the script the Coder finished, and once more if it then changed it
 # Ends of the loop that a hint may have led to: the script that had passed every check runs then.
 _KEEP_REVIEWED = frozenset(
@@ -193,6 +199,14 @@ class _State:
         self.disk_full = full if isinstance(full, int) and not isinstance(full, bool) else 0
         last = data.get("last_smoke")
         self.last_smoke: dict[str, Any] | None = last if isinstance(last, dict) else None
+        # A-78: every smoke run that failed in this environment (its number, script, args,
+        # workspace and error), and how many failed since the reviewer's hint
+        runs, fixes = data.get("failed_runs"), data.get("failed_fixes")
+        self.failed_runs: list[dict[str, Any]] = (
+            [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+        )
+        self.failed_fixes = fixes if isinstance(fixes, int) and not isinstance(fixes, bool) else 0
+        self.gradients_warned = False  # this attempt only: a hint, not a rule
         self.difference_warned: set[str] = set()  # this attempt only: a hint, not a rule
         self.option_warned: set[str] = set()  # the same, for extra generator options
         self.setup_warned: set[str] = set()  # the same, for setup values off the plan
@@ -221,6 +235,11 @@ class _State:
         """A smoke run of a script happened in this environment (an outage is not one)."""
         return self.last_smoke is not None
 
+    def new_environment(self) -> None:
+        """What failed or passed before says nothing about the next smoke runs."""
+        self.last_smoke, self.passes, self.passed = None, 0, None
+        self.failed_runs, self.failed_fixes = [], 0
+
     def dump(self, workspace: Workspace) -> dict[str, Any]:
         return {
             "files": workspace.snapshot(),
@@ -229,6 +248,8 @@ class _State:
             "searches": self.searches,
             "disk_full": self.disk_full,
             "last_smoke": self.last_smoke,
+            "failed_runs": self.failed_runs,
+            "failed_fixes": self.failed_fixes,
             "stand_in_flags": self.stand_in_flags,
             "swap_hints": self.swap_hints,
             "fallback": self.fallback,
@@ -541,7 +562,8 @@ class SmokeTestingStep:
             # The review is often wrong (S16), so a hint never costs the run (A-74): the script
             # that had passed every check runs, with what the review said next to its result.
             files = {path: text.encode() for path, text in kept["files"].items()}
-            return await self._hand_over(ctx, files, kept["body"])
+            why = err.message if isinstance(err, P2PError) else str(err)
+            return await self._hand_over(ctx, files, {**kept["body"], "kept_after": why})
 
     async def _work(self, ctx: RunContext) -> StepResult:
         active = await active_plan(ctx, self._json)  # A-47: CPU after a fallback
@@ -550,10 +572,10 @@ class SmokeTestingStep:
         state = await self._state(ctx)
         fallback = active.fallback is not None and not state.fallback
         if fallback:  # A-47: the CPU plan is a new task for the script, with its own allowance
-            state.smoke_runs, state.last_smoke, state.fallback = 0, None, True
-            state.passes = 0
+            state.smoke_runs, state.fallback = 0, True
+            state.new_environment()  # its script is another one (A-74)
             state.disk_full = 0  # the CPU plan's inputs are its own (A-51)
-            state.reviews, state.passed = [], None  # and its script is another one (A-74)
+            state.reviews = []
         ws = Workspace.from_snapshot(state.files, await self._repo(ctx))
         if fallback:  # now: a script kept for the GPU plan must never run on this one
             await self._put(f"runs/{ctx.run_id}/workspace.json", state.dump(ws))
@@ -606,6 +628,7 @@ class SmokeTestingStep:
                 self._models, request, files, measured, run_id=ctx.run_id, step=ctx.step.value
             )
 
+        late = 0  # turns under the budget's floor with a fix that passed (A-78)
         reads = 0  # read_file calls since the last change or smoke run
         failed: tuple[str, str] | None = None  # the last call, if it failed
         usual: ToolChoice = "auto"
@@ -618,6 +641,13 @@ class SmokeTestingStep:
             why = None if forced or refused else await self._must_finish(ctx, ws, state)
             if why is not None:
                 forced = FINISH_NOW
+            elif state.passed is not None:  # A-78: the script that had passed is waiting
+                if state.failed_fixes >= FIX_RUNS:
+                    raise _fix_dropped(f"{FIX_RUNS} smoke runs of the fix failed or were repeats")
+                if await _budget_left(ctx) < FINISH_BELOW:
+                    late += 1  # a fix that passed may finish still: its last finish was refused
+                    if late > LATE_TURNS or not await self._passes_as_it_is(ctx, ws, state):
+                        raise _fix_dropped("the model budget is almost used up")
             choice, forced = forced or usual, None
             completion = await self._models.complete(
                 Role.CODER,
@@ -696,6 +726,10 @@ class SmokeTestingStep:
                             result += "\n" + wrap_untrusted(
                                 changes, source="workspace", max_chars=CHANGE_CHARS + 100
                             )
+                        if state.failed_runs:
+                            sha = await ctx.run_cpu(_workspace_sha256, ws.files)
+                            if (old := _failed_before(state, sha)) is not None:
+                                result += f"\nnote: this is {_circle(old)}"
                     elif isinstance(args, RunSmoke):
                         reads = 0
                         if state.smoke_runs >= max_runs:
@@ -755,17 +789,21 @@ class SmokeTestingStep:
         """Why it is time to finish the script as it is, which passed its last smoke run (A-77):
         "budget" or "passes". A loss that broadcasts is known to be wrong: only the end of the
         budget sends it on."""
-        last = state.last_smoke
-        if last is None or last.get("exit_code") != 0 or not last.get("metrics"):
-            return None
+        broadcast = (state.last_smoke or {}).get("broadcast")
         if await _budget_left(ctx) < FINISH_BELOW:
             why = "budget"
-        elif state.passes >= PASSES_BEFORE_FINISH and not last.get("broadcast"):
+        elif state.passes >= PASSES_BEFORE_FINISH and not broadcast:
             why = "passes"
         else:
             return None
-        same = last.get("workspace_sha256") == await ctx.run_cpu(_workspace_sha256, ws.files)
-        return why if same else None
+        return why if await self._passes_as_it_is(ctx, ws, state) else None
+
+    async def _passes_as_it_is(self, ctx: RunContext, ws: Workspace, state: _State) -> bool:
+        """The last smoke run passed, and nothing changed since."""
+        last = state.last_smoke
+        if last is None or last.get("exit_code") != 0 or not last.get("metrics"):
+            return False
+        return bool(last.get("workspace_sha256") == await ctx.run_cpu(_workspace_sha256, ws.files))
 
     async def _run_smoke(
         self,
@@ -795,10 +833,17 @@ class SmokeTestingStep:
             and last.get("args") == list(args.args)
             and last.get("workspace_sha256") == sha
         ):  # checked first: a repeat costs no other check either
+            state.failed_fixes += state.passed is not None
             raise ToolError(
                 f"nothing changed since the last failing smoke run of {script} (exit code "
                 f"{last.get('exit_code')}): it would fail the same way. Change the script first "
                 "(read it to copy its lines exactly into a patch); no smoke run was spent"
+            )
+        old = _failed_before(state, sha, script=script, args=list(args.args))
+        if old is not None:
+            state.failed_fixes += state.passed is not None
+            raise ToolError(  # A-78: NAU went round the same three scripts until its runs ended
+                f"this is {_circle(old)}. It would fail the same way: no smoke run was spent"
             )
         if state.refused is not None and state.refused[0] == sha:  # the checks below, again
             raise ToolError(state.refused[1])
@@ -816,6 +861,19 @@ class SmokeTestingStep:
                 "only the experiment, which the runner calls with --seed, --out and --smoke: put "
                 "any check you need (shapes, a first loss) inside it, printed under --smoke (no "
                 "smoke run was spent)"
+            )
+        by_hand = None
+        if not state.gradients_warned:
+            with contextlib.suppress(TimeoutError):  # a hint, never a reason to fail the run
+                by_hand = await ctx.run_cpu(hand_written_gradients, ws.files, timeout_s=10)
+        if by_hand is not None:  # A-78: NAU's 14 smoke runs went on numpy matrix products
+            state.gradients_warned = True
+            raise ToolError(
+                f"workspace/{by_hand} computes gradients by hand. Write the model in PyTorch, "
+                "which is installed, and let loss.backward() compute them: gradients written by "
+                "hand are easy to get wrong. If the paper's method is itself a way to compute "
+                "gradients, or this function does something else, call run_smoke again unchanged "
+                "(no smoke run was spent)"
             )
         state.smoke_runs += 1
         try:
@@ -842,7 +900,11 @@ class SmokeTestingStep:
         except SmokeContractError as err:
             raise ToolError(str(err)) from None
         state.disk_full = 0  # the platform ran it: a full disk counts again from zero
-        state.passes += bool(outcome.exit_code == 0 and outcome.metrics)
+        if outcome.exit_code == 0 and outcome.metrics:
+            state.passes += 1
+            state.failed_fixes = 0
+        else:
+            state.failed_fixes += state.passed is not None
         broadcast = None
         with contextlib.suppress(TimeoutError):  # a hint, never a reason to fail the run
             broadcast = await ctx.run_cpu(loss_broadcast, outcome.stderr, timeout_s=10)
@@ -856,6 +918,7 @@ class SmokeTestingStep:
             "broadcast": broadcast,  # finish stops once on it (A-50)
         }
         await self._emit_output(ctx, state.smoke_runs, outcome)
+        repeated = await self._record_failure(ctx, state, outcome) if outcome.exit_code else []
         failing: list[str] = []  # the line with its neighbours, numbered: a patch can copy them
         if outcome.exit_code != 0:
             try:
@@ -875,6 +938,7 @@ class SmokeTestingStep:
                 f"exit code: {outcome.exit_code} ({outcome.duration_s:.1f} s)",
                 f"metrics.json: {json.dumps(outcome.metrics) if outcome.metrics else 'missing'}",
                 *([broadcast] if broadcast else []),
+                *repeated,
                 *_smoke_hint(outcome, state.passes),
                 "stdout (tail):",
                 wrap_untrusted(outcome.stdout[-4000:], source="smoke", max_chars=4000),
@@ -883,6 +947,30 @@ class SmokeTestingStep:
                 *failing,
             ]
         )
+
+    async def _record_failure(
+        self, ctx: RunContext, state: _State, outcome: SmokeResult
+    ) -> list[str]:
+        """Remembers the smoke run that just failed; a note when an earlier one ended in the
+        same error at the same line (A-78)."""
+        error = None
+        with contextlib.suppress(TimeoutError):  # a hint, never a reason to fail the run
+            error = await ctx.run_cpu(error_signature, outcome.stderr, timeout_s=10)
+        before = next((r for r in state.failed_runs if error and r.get("error") == error), None)
+        last = state.last_smoke or {}
+        state.failed_runs.append(
+            {
+                "run": state.smoke_runs,
+                "error": error,
+                **{key: last.get(key) for key in ("script", "args", "workspace_sha256")},
+            }
+        )
+        if before is None:
+            return []
+        return [
+            f"note: smoke run {before.get('run')} ended in the same error at the same line, so "
+            f"the changes since then did not solve it. {_ANOTHER_WAY}"
+        ]
 
     async def _check_workspace(self, ctx: RunContext, ws: Workspace, datasets: bool) -> None:
         """Mistakes refused before the sandbox: no smoke run is spent on them."""
@@ -981,9 +1069,7 @@ class SmokeTestingStep:
                 "see the warnings). If an ImportError names a module, request the package that "
                 "provides it (the names can differ)"
             )
-        state.last_smoke = None  # ran in the old environment: its ImportError is being fixed
-        state.passes = 0
-        state.passed = None  # so did this one: only a script that passed in the new one may run
+        state.new_environment()  # its ImportError is being fixed
         await save()
         key = f"runs/{ctx.run_id}/package_request_{ctx.attempt}.json"
         await self._put(
@@ -1268,6 +1354,9 @@ class SmokeTestingStep:
         }  # fmt: skip
         if not first or not hints or state.smoke_runs >= ctx.limits.per_run.fix_iterations:
             return
+        if await _budget_left(ctx) < FINISH_BELOW:  # A-78: nothing left to fix it with
+            return
+        state.failed_fixes = 0
         state.passed = {"files": ws.snapshot(), "body": body}
         await self._put(f"runs/{ctx.run_id}/workspace.json", state.dump(ws))
         told = [{k: f[k] for k in ("claim_ids", "where", "line", "problem", "fix")} for f in hints]
@@ -1280,8 +1369,9 @@ class SmokeTestingStep:
                 source="reviewer",
                 max_chars=TOOL_RESULT_CHARS,
             )
-            + "\nIf a point is right, fix the script and run_smoke again. If none is, call finish "
-            "again unchanged: this is said only once"
+            + "\nIf a point is right, change only the lines it is about, with apply_patch (never a "
+            "new script), and run_smoke again. If none is, call finish again unchanged: this is "
+            f"said only once. After {FIX_RUNS} failing smoke runs the script runs as it was"
         )
 
     async def _hand_over(
@@ -1810,6 +1900,29 @@ async def _budget_left(ctx: RunContext) -> float:
         for kind in _MODEL_KINDS
     ]
     return max(0.0, 1.0 - max(spent))
+
+
+_ANOTHER_WAY = (
+    "Do this step another way instead of changing the line again: let a library do it (gradients "
+    "come from PyTorch's loss.backward(), layers from torch.nn), or print the shapes first"
+)
+
+
+def _failed_before(state: _State, sha: str, **same: Any) -> dict[str, Any] | None:
+    """The first smoke run that failed on exactly this workspace, with `same` values (A-78)."""
+    wanted = {"workspace_sha256": sha, **same}
+    return next(
+        (r for r in state.failed_runs if all(r.get(k) == v for k, v in wanted.items())), None
+    )
+
+
+def _circle(old: dict[str, Any]) -> str:
+    return f"exactly the script that failed at smoke run {old.get('run')}. {_ANOTHER_WAY}"
+
+
+def _fix_dropped(why: str) -> P2PError:
+    """Ends the loop: `run` hands over the script that had passed before the hint."""
+    return P2PError(ErrorCode.SMOKE_EXHAUSTED, f"the reviewed script runs as it was: {why}")
 
 
 def _smoke_hint(outcome: SmokeResult, passes: int) -> list[str]:

@@ -53,8 +53,9 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   stand-in that nothing in the script admits to is not caught by it, only by the implausibility
   rule above when its numbers are far enough off.
 - **The review of the script is a hint, not a gate.** Before the run another model reads the
-  script and says where it may measure the wrong thing. The Coder sees this once; what is still
-  open is listed under *Limitations* as "To check", and never changes the verdict. In our trial
+  script and says where it may measure the wrong thing. The Coder sees this once, and has three
+  smoke runs to fix it: after that the script runs as it was, even when the hint was right. What
+  is still open is listed under *Limitations* as "To check", and never changes the verdict. In our trial
   (17 scripts from 5 papers, `docs/spikes/RESULTS.md` S16) it found the defect in 8 of 9 wrong
   scripts and raised a false alarm on 4 of 6 right ones, so "To check" may be wrong and an empty
   list proves nothing.
@@ -86,7 +87,8 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   lets it go on; otherwise a mistake it was still looking for stays in, and only the script's
   review may point at it. A
   run that never gets a passing smoke run fails
-  (`SMOKE_EXHAUSTED`) without a verdict. A script that starts processes or runs other files is
+  (`SMOKE_EXHAUSTED`) without a verdict. A script that already failed is refused when it comes
+  back, but a Coder that cannot solve a problem still fails. A script that starts processes or runs other files is
   refused before it spends a smoke run, and so is one that looks for a dataset's parquet files
   with a non-recursive pattern: Hugging Face keeps them in subfolders, and smoke runs only see
   a small subset, so that mistake would show only in the experiment.

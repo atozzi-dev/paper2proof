@@ -1,8 +1,9 @@
 """Mistakes in the Coder's script that no run shows: it passes and measures something else
-(A-74), or states a number it never uses (A-76). Pure functions for the CPU pool; the caller
-turns what they find into hints."""
+(A-74), or states a number it never uses (A-76); and gradients written by hand (A-78). Pure
+functions for the CPU pool; the caller turns what they find into hints."""
 
 import ast
+import re
 import warnings
 from typing import NamedTuple
 
@@ -14,6 +15,9 @@ _PANDAS_3_READY = ("is_string_dtype", "is_numeric_dtype")
 _EVERY_NAME = frozenset(
     {"globals", "locals", "vars", "dir", "exec", "eval", "getmembers", "__dict__"}
 )
+_BY_HAND = re.compile(r"_*(backward(_?(pass|prop\w*))?|back_?prop\w*)", re.IGNORECASE)
+MAX_BY_HAND_BYTES = 500_000
+_AUTOGRAD = frozenset({"torch", "jax", "tensorflow", "autograd"})
 _EVERY_ATTRIBUTE = frozenset({"getmembers", "__dict__"})
 
 
@@ -120,3 +124,29 @@ def object_dtype_tests(files: dict[str, bytes]) -> list[str]:
             if any(map(_is_dtype, sides)) and any(map(_is_object, sides)):
                 found.append(f"{path}:{node.lineno}")
     return sorted(set(found))[:MAX_FOUND]
+
+
+def hand_written_gradients(files: dict[str, bytes]) -> str | None:
+    """Where a workspace that imports no library with automatic gradients defines a backward pass
+    of its own, as "path:line"; None too when a file does not parse (the smoke run says why)."""
+    found: list[tuple[str, int]] = []
+    if not any(b"back" in data.lower() for data in files.values()):  # only then is it parsed
+        return None
+    if sum(map(len, files.values())) > MAX_BY_HAND_BYTES:  # no single experiment is this long
+        return None
+    for path in sorted(p for p in files if p.endswith(".py")):
+        tree = parsed(files[path].decode("utf-8", "replace"))
+        if tree is None:
+            return None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported = {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                imported = {(node.module or "").split(".")[0]}
+            else:
+                imported = set()
+            if imported & _AUTOGRAD:
+                return None
+            if isinstance(node, ast.FunctionDef) and _BY_HAND.fullmatch(node.name):
+                found.append((path, node.lineno))
+    return f"{min(found)[0]}:{min(found)[1]}" if found else None

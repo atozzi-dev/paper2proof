@@ -277,6 +277,17 @@ free until its next smoke run, and so does a restart of the step. Forced by `"pa
 with unmeasured claims is refused. `smoke_result.json` keeps `finish_forced` and `loss_broadcast`,
 and the timeline shows the warning `FINISH_FORCED`.
 
+**No circles (A-78).** `run_smoke` is refused, and no smoke run is spent, on a workspace that
+already failed with the same script and arguments, at any earlier smoke run and not only the last;
+the edit that brings it back says so too. A failure with the error (numbers aside) and the line of
+an earlier one says which run that was. New packages and the CPU fallback clear this memory. A
+workspace that imports no library with automatic gradients and defines a backward pass of its own
+is questioned once. After a reviewer's hint (§6.2), the script that had passed runs as soon as 3
+smoke runs of the fix in a row failed or wrote no `metrics.json` (refused repeats count), or less
+than 20% of the run's token or inference cap is left; a fix that passed has 3 more turns then to
+finish. With that little left, the hint is recorded and not sent back. `smoke_result.json` says in
+`kept_after` why the kept script ran.
+
 ### 6.1 The paper's setup (`Plan.setup`) and the effective scale
 
 `scale: FULL` is a fact code derives, never a label a model writes alone.
@@ -362,8 +373,8 @@ never fails a run; finishing again unchanged goes on.
   confirms are kept. The first review's findings go to the Coder once; a changed script is
   reviewed once more, and those findings never go back.
 - **A hint never costs the run.** The script the first review held back is kept: if the Coder
-  then runs out of smoke runs, turns, packages, inference money or its model, or finishes
-  measuring nothing, that script runs (the experiment has its own cloud budget check). Two
+  then fails 3 smoke runs (A-78, "No circles" above), runs out of smoke runs, turns, packages,
+  model budget or its model, or finishes measuring nothing, that script runs (the experiment has its own cloud budget check). Two
   exceptions: a package request the Coder makes after a hint drops the kept script, which never
   passed in the new environment; and a later `finish` may leave single claims `unmeasured`.
 - **`smoke_result.json` records it**: `review: {answered, findings, hints}`. `findings` are open

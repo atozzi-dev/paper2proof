@@ -9,6 +9,8 @@ tool error instead of being executed (invariant 3).
 import ast
 import bisect
 import difflib
+import hashlib
+import itertools
 import json
 import re
 import sys
@@ -735,6 +737,28 @@ def _plain_value(node: ast.expr) -> str:
     except ValueError:  # an integer too long to print
         return ""
     return f"={text}" if len(text) <= 40 else ""
+
+
+_ERROR_LINE = re.compile(r"[\w.]{0,100}(?:Error|Exception)\b")
+
+
+def error_signature(stderr: str) -> str | None:
+    """A digest of the last error and of the Coder's own line it came from, without the error's
+    numbers (sizes and positions change between two tries of one mistake); None when stderr
+    holds no such pair (A-78). Pure (CPU pool)."""
+    lines = [line for line in stderr.splitlines()[-TRACEBACK_LINES:] if len(line) <= 1000]
+    error = next((line for line in reversed(lines) if _ERROR_LINE.match(line)), None)
+    code = next(
+        (
+            after.strip()
+            for frame, after in reversed(list(itertools.pairwise(lines)))
+            if (match := _FRAME.search(frame)) and WORKSPACE in match.group(1)
+        ),
+        None,
+    )
+    if error is None or code is None:
+        return None
+    return hashlib.sha256(f"{code}\n{re.sub(r'[0-9]+', '#', error)}".encode()).hexdigest()
 
 
 def failing_lines(files: dict[str, bytes], stderr: str) -> str | None:
