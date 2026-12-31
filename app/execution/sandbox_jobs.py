@@ -258,7 +258,9 @@ async def _in_thread[T](work: Callable[..., T], *args: Any) -> T:
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        await asyncio.wait([task])
+        while not task.done():  # a shutdown may cancel this again
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait([task])
         raise
 
 
@@ -452,16 +454,20 @@ class SandboxesJobBackend:
                 while left > 0:
                     chunk = await _in_thread(os.read, fd, min(CHUNK, left))
                     if not chunk:  # shorter than hashed: never a transient failure
-                        self._hashes.pop(key, None)
                         raise JobBackendError("a run input changed during its upload")
                     sent.update(chunk)
                     left -= len(chunk)
                     yield chunk
 
-            uuid = await self._send(chunks(), sha, info.st_size)
-            if sent.hexdigest() != sha:  # rewritten between the hash and the send
-                self._hashes.pop(key, None)
-                raise JobBackendError("a run input changed during its upload")
+            try:
+                uuid = await self._send(chunks(), sha, info.st_size)
+                if sent.hexdigest() != sha:  # rewritten between the hash and the send
+                    raise JobBackendError("a run input changed during its upload")
+            except _Transient:
+                raise
+            except JobBackendError:
+                self._hashes.pop(key, None)  # hashed again next time: the digest may be wrong
+                raise
             return uuid
 
         return await self._retrying(send, sha)

@@ -446,14 +446,13 @@ class ExecutingStep:
             archives=archives,
             workspace_sha256=_workspace_digest(smoke),
         )
-        if not where.gpu:
-            shards = shard_manifests(manifest, ctx.limits.per_run.cpu_parallel)
-            if shards:  # no job receives the attempt's own manifest: it states the least
-                shares = [s.seed_seconds for s in shards if s.seed_seconds is not None]
-                manifest = manifest.model_copy(update={"seed_seconds": min(shares, default=None)})
-            kept = self._shards_key(ctx, attempt)
-            if shards or await self._exists(kept):  # a crash may have left another split
-                await self._put_shards(kept, shards)
+        shards = [] if where.gpu else shard_manifests(manifest, ctx.limits.per_run.cpu_parallel)
+        if shards:  # no job receives the attempt's own manifest: it states the least
+            shares = [s.seed_seconds for s in shards if s.seed_seconds is not None]
+            manifest = manifest.model_copy(update={"seed_seconds": min(shares, default=None)})
+        kept = self._shards_key(ctx, attempt)
+        if shards or await self._exists(kept):  # a crash may have left another split
+            await self._put_shards(kept, shards)
         await self._put(key, manifest.model_dump(mode="json", by_alias=True))
         return manifest
 
@@ -931,13 +930,18 @@ class ExecutingStep:
 
         tasks = [asyncio.create_task(watch(k, part)) for k, part in enumerate(shards, start=1)]
         try:  # a shutdown ends here, whatever the jobs' own bookkeeping raises on the way out
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            first, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
         finally:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        tasks.sort(key=lambda t: t not in first)  # stable; the error that stopped the others
         errors = [err for t in tasks if not t.cancelled() and (err := t.exception()) is not None]
         if errors:
+            for err in errors[1:]:
+                log.warning(
+                    "another parallel job failed", extra={"run_id": ctx.run_id}, exc_info=err
+                )
             try:
                 await stop_jobs(
                     ctx,
@@ -951,7 +955,7 @@ class ExecutingStep:
                     "parallel jobs not stopped", extra={"run_id": ctx.run_id}, exc_info=True
                 )
             raise errors[0]
-        ended = [task.result() for task in tasks]
+        ended = [task.result() for task in tasks]  # none failed: all in `first`, in order
         ran = [p for p in ended if isinstance(p, _Placed)]
         if "cancelled" in ended or any(p.outcome.run_cancelled for p in ran):
             return StepResult(next=RunStatus.CANCELLED)

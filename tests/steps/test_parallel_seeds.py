@@ -447,6 +447,35 @@ async def test_a_job_the_budget_refuses_stops_the_ones_that_started(
     assert await _held(ctx) == 0
 
 
+async def test_the_run_ends_with_the_error_that_came_first(store: Store, tmp_path: Path) -> None:
+    """Job 1's bookkeeping also fails, while job 3's error stops it: job 3's is the cause."""
+    ctx, artifacts, storage = await _parallel(store, tmp_path)
+    step = _exec(artifacts, storage)
+
+    async def scripted(*args: Any, shard: int, **kwargs: Any) -> Any:
+        if shard == 3:
+            raise BudgetExceeded("cloud_usd_per_day")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise RuntimeError("the ledger write failed")
+
+    step._place = scripted  # type: ignore[method-assign,assignment]
+    with pytest.raises(BudgetExceeded):
+        await step.run(_with(ctx, Shards(storage)))
+
+
+async def test_a_gpu_attempt_clears_a_split_left_by_a_crash(store: Store, tmp_path: Path) -> None:
+    ctx, artifacts, storage = await _parallel(store, tmp_path)
+    await _exec(artifacts, storage).run(_with(ctx, Shards(storage)))
+    (tmp_path / f"runs/{RUN}/exec_manifest_1.json").unlink()
+    for _ in range(2):  # and the resumed step does not mistake it for a split attempt
+        backend = ScriptedBackend({1: OK})
+        step = _step(artifacts, storage, TaskClock(600))  # type: ignore[arg-type]
+        await step.run(_with(ctx, backend))
+    assert artifacts.get_json(SHARDS_KEY)["shards"] == []
+
+
 async def test_a_shutdown_leaves_every_job_running(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

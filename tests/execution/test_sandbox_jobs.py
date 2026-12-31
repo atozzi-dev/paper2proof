@@ -433,8 +433,31 @@ async def test_parallel_jobs_send_each_shared_input_once(
     assert api.uploads == 4 + 3  # overlay, repo, data and workspace once; three manifests
 
 
+async def test_a_wrong_cached_digest_fails_one_upload_only(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    backend = _backend(tmp_path, local, storage)
+    fd = backend._open_local(RUN, "staging/overlay.tar.zst")
+    assert fd is not None
+    try:
+        info = os.fstat(fd)
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        backend._hashes[key] = "0" * 64
+        with pytest.raises(JobBackendError):
+            await backend._upload_local(fd)
+        assert await backend._upload_local(fd)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("times", [1, 2])
 async def test_a_cancelled_upload_waits_for_the_thread_that_reads_the_file(
-    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    local: Path,
+    storage: FakeRunStorage,
+    api: Api,
+    monkeypatch: pytest.MonkeyPatch,
+    times: int,
 ) -> None:
     """A-67: one job's error cancels the others. A descriptor closed under the hashing thread
     may be another file's by the time it reads: a wrong digest, kept for that file."""
@@ -452,8 +475,9 @@ async def test_a_cancelled_upload_waits_for_the_thread_that_reads_the_file(
     monkeypatch.setattr(module, "_hash_fd", slow)
     task = asyncio.create_task(_backend(tmp_path, local, storage).submit(_shard_spec(1)))
     await asyncio.to_thread(started.wait, 10)
-    task.cancel()
-    await asyncio.sleep(0.05)
+    for _ in range(times):  # the second one: a shutdown while the first is still ending
+        task.cancel()
+        await asyncio.sleep(0.05)
     go_on.set()
     with pytest.raises(asyncio.CancelledError):
         await task
