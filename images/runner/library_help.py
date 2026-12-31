@@ -1,8 +1,11 @@
-"""What the installed library offers, after a smoke run's script failed on a call into it (A-73).
+"""What the installed library offers, after a smoke run's script failed on a call into it (A-73),
+and a prediction that broadcasts against its target (A-74).
 
 images/runner/smoke.py copies this file as `sitecustomize.py` to a folder that comes first on the
-script's PYTHONPATH, so Python imports it before the script. It only adds an exception hook: the
-traceback is printed as always, then up to MAX_LINES lines that start with `p2p-help: `. They
+script's PYTHONPATH, so Python imports it before the script. It adds an exception hook: the
+traceback is printed as always, then up to MAX_LINES lines that start with `p2p-help: `. And it
+watches the subtractions of PyTorch tensors until the first whose shapes look like a loss that
+broadcasts, noted once at the end in a `p2p-note: ` line; no value ever changes. Both
 come from inside the untrusted script's process, so the control plane treats them as the rest of
 its stderr. Smoke runs only: the experiment itself never has this hook. Standard library only.
 """
@@ -230,4 +233,72 @@ def _hook(kind, error, trace):
             signal.setitimer(signal.ITIMER_REAL, 0)
 
 
+def _misaligned(left, right):
+    """The (target, output) shapes when one side comes from the model, the other is data, both
+    have a row per example and only one a column per value: PyTorch repeats the single column."""
+    if left.requires_grad == right.requires_grad:
+        return None  # centring, or data against data
+    output, target = (left, right) if left.requires_grad else (right, left)
+    a, b = tuple(output.shape), tuple(target.shape)
+    if a == b or not a or not b or a[0] != b[0] or a[0] < 2:
+        return None
+    columns = sorted((a[1:], b[1:]), key=len)
+    if columns == [(), (1,)]:  # (N,) against (N, 1): an N x N matrix
+        return b, a
+    if len(a) == len(b) == 2 and 1 in (a[1], b[1]):
+        return b, a
+    return None
+
+
+def _watch(torch):
+    """PyTorch warns about this in F.mse_loss, never in a loss written by hand."""
+    import atexit
+
+    original = torch.Tensor.__sub__
+
+    def note(target, output):
+        print(  # PyTorch's own words: the control plane reads both the same way (A-50)
+            f"p2p-note: Using a target size (torch.Size({list(target)})) that is different to "
+            f"the input size (torch.Size({list(output)}))",
+            file=sys.stderr,
+        )
+
+    def subtract(self, other):
+        try:
+            shapes = _misaligned(self, other) if isinstance(other, torch.Tensor) else None
+        except Exception:  # a note only, whatever the tensor is
+            shapes = None
+        if shapes is not None:
+            torch.Tensor.__sub__ = original
+            atexit.register(note, *shapes)
+        return original(self, other)
+
+    torch.Tensor.__sub__ = subtract
+
+
+class _TorchFinder:
+    """Runs _watch once, right after the script (or a library) imports torch."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name != "torch":
+            return None
+        import contextlib
+        import importlib.util
+
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(name)
+        load = getattr(getattr(spec, "loader", None), "exec_module", None)
+        if load is None:
+            return spec
+
+        def exec_module(module):
+            load(module)
+            with contextlib.suppress(Exception):
+                _watch(module)
+
+        spec.loader.exec_module = exec_module
+        return spec
+
+
 sys.excepthook = _hook
+sys.meta_path.insert(0, _TorchFinder())

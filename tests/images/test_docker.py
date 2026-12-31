@@ -295,6 +295,18 @@ def test_a_failing_smoke_script_sees_what_the_library_offers(script: str, expect
     assert expected in first
 
 
+def test_a_loss_that_broadcasts_by_hand_is_noted_with_the_real_torch() -> None:
+    """KAN (production, 2026-12-31): one output against three target columns (A-74)."""
+    script = (
+        "import torch\nx = torch.rand(64, 2)\ny = torch.rand(64, 3)\n"
+        "for width in (3, 1):\n    out = torch.nn.Linear(2, width)(x)\n"
+        "    ((out - y) ** 2).mean().backward()\n"
+    )
+    stderr = _run("p2p-runner-cpu", "-c", HELP_SCRIPT, script, entrypoint="python")
+    assert "target size (torch.Size([64, 3]))" in stderr
+    assert "input size (torch.Size([64, 1]))" in stderr
+
+
 DESCRIBE_SCRIPT = """
 import json, os, pathlib, subprocess, sys, time
 sys.path.insert(0, '/opt/p2p')

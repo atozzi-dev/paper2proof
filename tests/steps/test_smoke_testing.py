@@ -1870,6 +1870,20 @@ async def test_a_broadcasting_loss_is_shown_and_stops_finish_once(
     assert result.next is StepName.EXECUTING  # the same finish then passes
 
 
+async def test_text_columns_looked_up_as_object_stop_finish_once(
+    store: Store, tmp_path: Path
+) -> None:
+    """CatBoost (1706.09516, 2026-12-29): under pandas 3 every categorical feature became 0."""
+    ctx, artifacts = await _setup(store, tmp_path)
+    smoke = FakeSmokeExecutor([PASS])
+    step, models = _step("finish_object_dtype", artifacts, smoke, FakeRunStorage())
+    result = await step.run(ctx)
+    stopped = _tool_results(models)[2]
+    assert stopped.startswith("ERROR: workspace/train.py:9: pandas 3 is installed")
+    assert "call finish again unchanged" in stopped
+    assert result.next is StepName.EXECUTING  # the same finish then passes
+
+
 async def test_the_experiment_must_report_its_share_of_the_schedule(
     store: Store, tmp_path: Path
 ) -> None:

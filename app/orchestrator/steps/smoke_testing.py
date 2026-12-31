@@ -75,6 +75,7 @@ from app.orchestrator.coder_tools import (
 from app.orchestrator.context import RunContext
 from app.orchestrator.fallback import package_requests
 from app.orchestrator.fsm import StepResult
+from app.orchestrator.script_checks import object_dtype_tests
 from app.orchestrator.setup_check import (
     Declared,
     off_plan,
@@ -165,6 +166,7 @@ class _State:
         self.option_warned: set[str] = set()  # the same, for extra generator options
         self.setup_warned: set[str] = set()  # the same, for setup values off the plan
         self.broadcast_warned = False  # the same, for a loss PyTorch broadcast (A-50)
+        self.dtype_warned = False  # the same, for text columns looked up as object (A-74)
         self.refused: tuple[str, str] | None = None  # (workspace sha256, why) of the last refusal
         flags = data.get("stand_in_flags")
         self.stand_in_flags: list[str] = (  # every refusal, kept for the run's record
@@ -909,6 +911,23 @@ class SmokeTestingStep:
             )
         return records
 
+    async def _check_dtypes(self, ctx: RunContext, ws: Workspace, state: _State) -> None:
+        """A hint, once (A-74): the test may be on a numpy array, where it still works."""
+        if state.dtype_warned:
+            return
+        try:
+            places = await ctx.run_cpu(object_dtype_tests, ws.files, timeout_s=10)
+        except TimeoutError:  # a hint, never a reason to fail the run
+            return
+        if places:
+            state.dtype_warned = True
+            raise ToolError(
+                f"{', '.join(f'workspace/{p}' for p in places)}: pandas 3 is installed, where a "
+                "text column has dtype `str`, not `object`, so this test finds no text column. "
+                "Use `not pd.api.types.is_numeric_dtype(df[c])` and run_smoke again. If it is "
+                "about a numpy array, call finish again unchanged"
+            )
+
     async def _finish(
         self,
         ctx: RunContext,
@@ -962,6 +981,7 @@ class SmokeTestingStep:
             raise ToolError(
                 f"{broadcast}. If the shapes are right as they are, call finish again unchanged"
             )
+        await self._check_dtypes(ctx, ws, state)
         found = await ctx.run_cpu(stand_in, ws.files)
         if found is not None:
             where = f"workspace/{found[0]}:{found[1]}"  # the excerpt is workspace text: not shown
