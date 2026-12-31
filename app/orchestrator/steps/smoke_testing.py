@@ -52,7 +52,7 @@ from app.execution.smoke import (
 from app.models.client import Message, ModelClient, Role, ToolChoice
 from app.models.prompt_files import load_prompt
 from app.models.untrusted import UNTRUSTED_NOTICE, wrap_untrusted
-from app.orchestrator.budget import BudgetExceeded
+from app.orchestrator.budget import BudgetExceeded, SpendKind
 from app.orchestrator.coder_tools import (
     CHANGE_CHARS,
     TOOL_DEFS,
@@ -119,6 +119,14 @@ READS_PER_CHANGE = 8
 # repeated finish (after a hint) or run_smoke (after a full disk) is part of the protocol.
 REWRITE: ToolChoice = {"type": "function", "function": {"name": "write_file"}}
 DETERMINISTIC = frozenset({"apply_patch", "write_file", "read_file"})
+# A-77: NAU passed 9 of its 11 smoke runs, rewrote its script after each and ran out of tokens
+# without a finish (production, 2026-12-31); no completed run had passed more than 2 before its
+# finish. After this many, or with this little of the model budget left, a passing script is
+# finished: the call is forced, and a finish that is refused leaves the Coder free to fix it.
+FINISH_NOW: ToolChoice = {"type": "function", "function": {"name": "finish"}}
+PASSES_BEFORE_FINISH = 3  # since the last finish
+FINISH_BELOW = 0.2  # of the run's token or inference cap: also what the later steps need
+_MODEL_KINDS = (SpendKind.TOKENS_IN, SpendKind.TOKENS_OUT, SpendKind.INFERENCE_USD)
 MAX_REVIEWS = 2  # A-74: the script the Coder finished, and once more if it then changed it
 # Ends of the loop that a hint may have led to: the script that had passed every check runs then.
 _KEEP_REVIEWED = frozenset(
@@ -178,6 +186,7 @@ class _State:
         files = data.get("files")
         self.files: dict[str, str] = files if isinstance(files, dict) else {}
         self.smoke_runs = int(data.get("smoke_runs", 0))
+        self.passes = int(data.get("passes", 0))  # smoke runs passed since a finish (A-77)
         self.fallback = data.get("fallback") is True  # the CPU plan's fresh start was given (A-47)
         self.searches = int(data.get("searches", 0))
         full = data.get("disk_full")  # A-51: full sandbox disks in a row, across restarts
@@ -216,6 +225,7 @@ class _State:
         return {
             "files": workspace.snapshot(),
             "smoke_runs": self.smoke_runs,
+            "passes": self.passes,
             "searches": self.searches,
             "disk_full": self.disk_full,
             "last_smoke": self.last_smoke,
@@ -245,13 +255,18 @@ def compact_history(messages: list[Message]) -> list[Message]:
     short note: every turn resends the whole history, and dozens of 8k-character results and
     100 KB writes would reach the run's token cap. The instructions, the task and the latest
     KEEP_FULL_MESSAGES messages stay as they are; every tool call keeps a result (the API needs
-    the pairs), and arguments stay valid JSON. Idempotent."""
+    the pairs), and arguments stay valid JSON. The Coder's own long answers are trimmed too: a
+    whole script written in prose stayed for good (A-77, NAU). Idempotent."""
     cut = len(messages) - KEEP_FULL_MESSAGES
     out: list[Message] = []
     for i, message in enumerate(messages):
         if i < 2 or i >= cut:
             out.append(message)
-        elif message.role == "tool" and len(str(message.content or "")) > _TRIM_ABOVE:
+            continue
+        if message.role == "assistant" and len(str(message.content or "")) > _TRIM_ABOVE:
+            note = f"[earlier answer trimmed: {len(str(message.content))} characters]"
+            message = message.model_copy(update={"content": note})
+        if message.role == "tool" and len(str(message.content or "")) > _TRIM_ABOVE:
             note = (
                 f"[earlier result trimmed: {len(str(message.content))} characters; "
                 "read the file or run the smoke test again if you need it]"
@@ -536,6 +551,7 @@ class SmokeTestingStep:
         fallback = active.fallback is not None and not state.fallback
         if fallback:  # A-47: the CPU plan is a new task for the script, with its own allowance
             state.smoke_runs, state.last_smoke, state.fallback = 0, None, True
+            state.passes = 0
             state.disk_full = 0  # the CPU plan's inputs are its own (A-51)
             state.reviews, state.passed = [], None  # and its script is another one (A-74)
         ws = Workspace.from_snapshot(state.files, await self._repo(ctx))
@@ -592,9 +608,17 @@ class SmokeTestingStep:
 
         reads = 0  # read_file calls since the last change or smoke run
         failed: tuple[str, str] | None = None  # the last call, if it failed
-        choice: ToolChoice = "auto"
+        usual: ToolChoice = "auto"
+        forced: ToolChoice | None = None  # for the next turn only
+        # No forced finish until the next smoke run: after a refused one the Coder may have to fix
+        # something, and after a restart it has seen neither its script nor its metrics.
+        refused = state.tried()
         for _ in range(max_runs * TURNS_PER_RUN):
             messages = compact_history(messages)
+            why = None if forced or refused else await self._must_finish(ctx, ws, state)
+            if why is not None:
+                forced = FINISH_NOW
+            choice, forced = forced or usual, None
             completion = await self._models.complete(
                 Role.CODER,
                 messages,
@@ -611,9 +635,10 @@ class SmokeTestingStep:
                         role="user", content="Use the tools. Call finish when the smoke run passes."
                     ),
                 ]
-                choice = "required"  # Super VL answered in prose turn after turn otherwise
+                # Super VL answered in prose turn after turn otherwise, and later wrote each new
+                # script in prose first, cut at the output cap (A-77): from now on, always a call.
+                usual = "required"
                 continue
-            choice = "auto"
             messages.append(Message.tool_request(completion.content, completion.tool_calls))
             for call in completion.tool_calls:
                 signature = (call.name, call.arguments)
@@ -621,7 +646,7 @@ class SmokeTestingStep:
                     if signature == failed:
                         # After any repeat, not only a patch's: InterpretML sent the same
                         # refused read 20 times (production, 2026-12-29, A-62).
-                        choice = REWRITE
+                        forced = REWRITE
                         raise ToolError(
                             "this is the exact call that just failed, and it fails the same way "
                             "again: do not send it again. Copy the lines exactly from the file "
@@ -686,14 +711,24 @@ class SmokeTestingStep:
                             )
                         finally:  # a refusal's counters too: a full disk survives a restart
                             await save()
+                        refused = False
                         left = max_runs - state.smoke_runs
-                        result += f"\nsmoke runs left: {left} of {max_runs}"
+                        result += f"\nsmoke runs left: {left} of {max_runs}; model budget left: "
+                        result += f"{await _budget_left(ctx):.0%}"
                     elif isinstance(args, SearchDocs):
                         result = await self._search(ctx, state, args)
                         await save()
                     elif isinstance(args, RequestPackages):
                         return await self._request_packages(ctx, ws, state, args, save, plan)
                     elif isinstance(args, Finish):
+                        state.passes = 0  # refused, it gives the Coder as many tries again
+                        if why == "passes" and args.unmeasured:
+                            missing = ", ".join(u.claim_id for u in args.unmeasured)
+                            raise ToolError(
+                                f"the script does not measure {missing} yet: write what measures "
+                                "it and call run_smoke. If it cannot be tested here, call finish "
+                                "again unchanged"
+                            )
                         return await self._finish(
                             ctx,
                             ws,
@@ -704,15 +739,33 @@ class SmokeTestingStep:
                             plan.setup,
                             review if self._review else None,
                             _rows_of_the_only_split(plan, schemas),
+                            why,
                         )
                     else:  # pragma: no cover - parse_args only returns the types above
                         raise ToolError(f"unsupported tool {call.name}")
                     failed = None
                 except ToolError as err:
                     result = f"ERROR: {err}"
+                    refused = refused or call.name == "finish"
                     failed = signature if call.name in DETERMINISTIC else None
                 messages.append(Message(role="tool", tool_call_id=call.id, content=result))
         raise P2PError(ErrorCode.SMOKE_EXHAUSTED, "the Coder did not finish within its turns")
+
+    async def _must_finish(self, ctx: RunContext, ws: Workspace, state: _State) -> str | None:
+        """Why it is time to finish the script as it is, which passed its last smoke run (A-77):
+        "budget" or "passes". A loss that broadcasts is known to be wrong: only the end of the
+        budget sends it on."""
+        last = state.last_smoke
+        if last is None or last.get("exit_code") != 0 or not last.get("metrics"):
+            return None
+        if await _budget_left(ctx) < FINISH_BELOW:
+            why = "budget"
+        elif state.passes >= PASSES_BEFORE_FINISH and not last.get("broadcast"):
+            why = "passes"
+        else:
+            return None
+        same = last.get("workspace_sha256") == await ctx.run_cpu(_workspace_sha256, ws.files)
+        return why if same else None
 
     async def _run_smoke(
         self,
@@ -789,6 +842,7 @@ class SmokeTestingStep:
         except SmokeContractError as err:
             raise ToolError(str(err)) from None
         state.disk_full = 0  # the platform ran it: a full disk counts again from zero
+        state.passes += bool(outcome.exit_code == 0 and outcome.metrics)
         broadcast = None
         with contextlib.suppress(TimeoutError):  # a hint, never a reason to fail the run
             broadcast = await ctx.run_cpu(loss_broadcast, outcome.stderr, timeout_s=10)
@@ -821,7 +875,7 @@ class SmokeTestingStep:
                 f"exit code: {outcome.exit_code} ({outcome.duration_s:.1f} s)",
                 f"metrics.json: {json.dumps(outcome.metrics) if outcome.metrics else 'missing'}",
                 *([broadcast] if broadcast else []),
-                *_smoke_hint(outcome),
+                *_smoke_hint(outcome, state.passes),
                 "stdout (tail):",
                 wrap_untrusted(outcome.stdout[-4000:], source="smoke", max_chars=4000),
                 "stderr (tail):",
@@ -928,6 +982,7 @@ class SmokeTestingStep:
                 "provides it (the names can differ)"
             )
         state.last_smoke = None  # ran in the old environment: its ImportError is being fixed
+        state.passes = 0
         state.passed = None  # so did this one: only a script that passed in the new one may run
         await save()
         key = f"runs/{ctx.run_id}/package_request_{ctx.attempt}.json"
@@ -1071,6 +1126,7 @@ class SmokeTestingStep:
         setup: Sequence[SetupItem] = (),
         review: Callable[[dict[str, Any]], Awaitable[Review]] | None = None,
         rows: int | None = None,
+        forced: str | None = None,
     ) -> StepResult:
         if not args.measures:  # the Coder says nothing can be tested faithfully here
             _check_measures(claims, args, {}, state.difference_warned)  # each claim, once
@@ -1176,6 +1232,8 @@ class SmokeTestingStep:
             "files": sorted(ws.files),
             "workspace_sha256": last["workspace_sha256"],
             "smoke_runs": state.smoke_runs,
+            "finish_forced": forced,  # A-77: "passes" or "budget"
+            "loss_broadcast": last.get("broadcast") is not None,
             "stand_in_flags": state.stand_in_flags,
             "swap_hints": state.swap_hints,
             "setup": [record.model_dump(mode="json") for record in records],
@@ -1246,6 +1304,19 @@ class SmokeTestingStep:
                         "message": setup_line(record),
                     },
                 )
+        if body.get("finish_forced"):
+            why = "its model budget was nearly used up"
+            if body["finish_forced"] == "passes":
+                why = f"its script had passed {PASSES_BEFORE_FINISH} smoke runs"
+            wrong = ", and PyTorch warned that a loss or a metric got mismatched shapes"
+            await ctx.emit(
+                EventType.WARNING,
+                {
+                    "code": "FINISH_FORCED",
+                    "message": f"the Coder was told to stop changing the experiment: {why}"
+                    + (wrong if body.get("loss_broadcast") else ""),
+                },
+            )
         review = body.get("review")
         if review is not None and not review["answered"]:
             await ctx.emit(
@@ -1731,7 +1802,17 @@ def _difference_of(key: str, baseline_key: str, metrics: dict[str, Any]) -> str 
     return None
 
 
-def _smoke_hint(outcome: SmokeResult) -> list[str]:
+async def _budget_left(ctx: RunContext) -> float:
+    """The share of the run's model budget still free, of the cap closest to its end."""
+    caps = ctx.limits.per_run
+    spent = [
+        await ctx.budget.run_spend(ctx.run_id, kind) / float(getattr(caps, kind.value))
+        for kind in _MODEL_KINDS
+    ]
+    return max(0.0, 1.0 - max(spent))
+
+
+def _smoke_hint(outcome: SmokeResult, passes: int) -> list[str]:
     """What a passing run means, so the Coder finishes instead of tuning toward the paper."""
     if outcome.exit_code != 0:
         return []
@@ -1740,10 +1821,17 @@ def _smoke_hint(outcome: SmokeResult) -> list[str]:
             "note: the script exited 0 but wrote no metrics.json: write it into the directory "
             "given by --out (the runner passes a different one at every run)"
         ]
+    again = (
+        f"This is passing smoke run {passes}: before another change, name the line that is wrong. "
+        if passes > 1
+        else ""
+    )
     return [
-        "note: this smoke run passed. Its values come from a small subset and are not expected "
-        "to match the paper: do not tune the experiment toward the paper's numbers. A value at "
-        "chance level or the same for every input means the script is broken: fix it. "
+        "note: this smoke run passed. It trains on little data for a time too short for a good "
+        "score, so a score of 0 or at chance level is not by itself a reason to change the "
+        "script, and its values are not expected to match the paper: do not tune the experiment "
+        "toward the paper's numbers. Change it only for a mistake you can point to in the code "
+        f"(wrong labels, shapes or loss, a model that is never trained). {again}"
         "Otherwise, if every claim's value is in metrics.json, call finish now."
     ]
 

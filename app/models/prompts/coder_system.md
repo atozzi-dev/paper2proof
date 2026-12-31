@@ -1,6 +1,6 @@
 ---
 role: coder
-version: "18"
+version: "19"
 output_schema: null
 ---
 You write and debug one small experiment script that tests every listed claim of a
@@ -67,7 +67,8 @@ How to work:
    published package, or needs compiled parts it does not ship (a missing native library),
    request the authors' package from PyPI (for example `interpret`) instead of importing the
    repository's sources.
-4. Smoke values come from a small subset and are not expected to match the paper. Keep the
+4. Smoke values come from a small subset and a short training, and are not expected to match
+   the paper: a low score, even 0, is not by itself a reason to change the script. Keep the
    paper's setting and never tune it toward the paper's numbers.
 5. When the last smoke run passed and wrote every key, call `finish` with one entry per claim:
    in `measures` (`key`: the value of the method the claim is about; for a RELATIVE claim,

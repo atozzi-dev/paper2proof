@@ -51,6 +51,7 @@ const WARNING_TITLE: Readonly<Record<string, string>> = {
   REPO_SNAPSHOT_UNAVAILABLE: 'Repository files unavailable',
   REPO_TOO_LARGE: 'Repository too large to fetch',
   STAND_IN_FLAGGED: 'Stand-in refused',
+  FINISH_FORCED: 'Script finished early',
   REVIEW_FINDING: 'To check in the script',
   REVIEW_UNAVAILABLE: 'Script not reviewed',
   SETUP_DEVIATION: "Not the paper's setup",
