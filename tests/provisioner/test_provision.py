@@ -5,6 +5,7 @@ are in tests/images/test_docker.py. Two phases: `packages` (lock, overlay, the s
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -81,12 +82,17 @@ class FakeRunner:
         self.fail_on = fail_on
         self.stderr = stderr
         self.lock = lock
+        self.describe_fails: Exception | None = None
 
     def __call__(
         self, argv: Sequence[str], *, env: dict[str, str], timeout: float, cwd: Path | None = None
     ) -> str:
         argv = list(argv)
         self.calls.append((argv, env, timeout))
+        if "--describe" in argv:  # the real child process, on the test's real files
+            if self.describe_fails is not None:
+                raise self.describe_fails
+            return str(provision.subprocess_runner(argv, env=dict(os.environ), timeout=timeout))
         if self.fail_on and self.fail_on in argv:
             raise subprocess.CalledProcessError(1, argv, output="", stderr=self.stderr)
         if argv[:3] == ["uv", "pip", "compile"]:
@@ -900,27 +906,32 @@ def test_names_from_the_dataset_are_cleaned_and_shortened(tmp_path: Path) -> Non
     assert column["name"].isprintable() and len(column["name"]) <= 100
 
 
-def test_the_fetch_report_describes_the_datasets_it_can_read(tmp_path: Path) -> None:
+def _fetched(tmp_path: Path, runner: FakeRunner, **overrides: Any) -> dict[str, Any]:
     def fetch(dataset_id: str, split: str | None, dest: Path, max_bytes: int) -> None:
         if dataset_id == "org/broken":
-            return fake_fetch(dataset_id, split, dest, max_bytes)  # not a parquet file
-        _parquet(dest / "train.parquet", {"label": list(range(20))})
-        return None
+            fake_fetch(dataset_id, split, dest, max_bytes)  # not a parquet file
+        else:
+            _parquet(dest / "train.parquet", {"label": list(range(20))})
 
     datasets = [
         {"kind": "hf", "id": i, "split": "train", "max_bytes": 10**9}
         for i in ("org/good", "org/broken")
     ]
+    given = {"datasets": datasets, "smoke_subset": {"dataset": "org/good", "rows": 5}, **overrides}
     report = provision.provision(
-        provision.validate_manifest(
-            fetch_manifest(datasets=datasets, smoke_subset={"dataset": "org/good", "rows": 5})
-        ),
+        provision.validate_manifest(fetch_manifest(**given)),
         _paths(tmp_path, cache="absent"),
-        FakeRunner(),
+        runner,
         fetch,
         provision.parquet_smoke,
         deadline_s=1080,
     )
+    return dict(report)
+
+
+def test_the_fetch_report_describes_the_datasets_it_can_read(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    report = _fetched(tmp_path, runner)
     assert report["datasets"] == ["org__good", "org__broken"]
     [described] = report["dataset_schemas"]
     assert (described["name"], described["rows"], described["smoke_rows"]) == ("org__good", 20, 5)
@@ -928,13 +939,72 @@ def test_the_fetch_report_describes_the_datasets_it_can_read(tmp_path: Path) -> 
 
     parsed = parse_fetch_report(json.dumps(report).encode(), RUN)  # the reader agrees
     assert parsed is not None and parsed["dataset_schemas"] == [described]
+    calls = [(argv, timeout) for argv, _, timeout in runner.calls if "--describe" in argv]
+    assert len(calls) == 2
+    # apart from the job's own process: a file that is too much for it costs only its description
+    assert all(argv[1] == "-I" and timeout <= 60 for argv, timeout in calls)
 
 
-def test_the_largest_description_leaves_room_in_the_report(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.CalledProcessError(-9, ["python"], output="", stderr="Killed"),
+        subprocess.TimeoutExpired(["python"], 60),
+    ],
+)
+def test_a_describe_step_killed_or_too_slow_costs_only_the_description(
+    tmp_path: Path, error: Exception
+) -> None:
+    runner = FakeRunner()
+    runner.describe_fails = error
+    report = _fetched(tmp_path, runner)
+    assert report["dataset_schemas"] == []
+    assert report["datasets"] == ["org__good", "org__broken"]
+    assert len(report["data_archives"]) == 3
+    assert not (tmp_path / "work/data/org__good").exists()  # the disk is freed all the same
+
+
+def test_one_unreadable_or_huge_cell_costs_only_its_sample(tmp_path: Path) -> None:
+    import datetime as dt
+
+    source = tmp_path / "org__mixed"
+    stamps = pa.array([1], pa.timestamp("ns"))  # as_py needs pandas for its nanoseconds
+    tags = pa.array([[("k", b"secret bytes")]], pa.map_(pa.string(), pa.binary()))
+    big = pa.array(["x" * (provision.MAX_CELL_BYTES + 1)])
+    _parquet(
+        source / "train.parquet",
+        {"when": stamps, "tags": tags, "big": big, "day": [dt.date(2026, 1, 2)], "a.b": [7]},
+    )
+    described = provision.describe_parquet(source, None)
+    assert _column(described, "when")["sample"] == "(not shown)"
+    assert _column(described, "big")["sample"] == "(a cell of 16 MB)"
+    assert _column(described, "tags")["sample"] == "[['k', <12 bytes>]]"
+    assert "2026" in _column(described, "day")["sample"]
+    assert _column(described, "a.b")["sample"] == "7"
+
+
+def test_columns_with_the_same_name_keep_their_own_values(tmp_path: Path) -> None:
+    source, smoke = tmp_path / "org__twice", tmp_path / "smoke"
+    source.mkdir()
+    table = pa.table([pa.array([1, 1]), pa.array(["a", "b"])], names=["x", "x"])
+    pq.write_table(table, source / "train.parquet")
+    provision.parquet_smoke(source, smoke, 2)
+    columns = provision.describe_parquet(source, smoke)["columns"]
+    assert [(c["sample"], c["smoke_values"]) for c in columns] == [("1", 1), ("'a'", 2)]
+
+
+def test_a_report_near_its_cap_is_written_without_descriptions(tmp_path: Path) -> None:
     from app.orchestrator.steps.provisioning import MAX_REPORT_BYTES
 
-    source = tmp_path / "big"
-    row = {f"{i:03}" + "\u00e8" * 200: ["\u00e8" * 500] for i in range(60)}
-    _parquet(source / "train.parquet", row)
-    size = len(json.dumps(provision.describe_parquet(source, None), ensure_ascii=False).encode())
-    assert 3 * size + 2 * provision.MAX_REQUIREMENT_CHARS < MAX_REPORT_BYTES
+    big = [{"name": "d", "columns": "\U0001f600" * 100_000}]
+    report = {"schema": "p2p.fetch-report/v1", "requirement_files": {"r.txt": "\u20ac" * 43_000}}
+    small = {**report, "dataset_schemas": [{"name": "d"}]}
+    assert json.loads(provision.encode_report(small)) == small
+    encoded = provision.encode_report({**report, "dataset_schemas": big})
+    assert json.loads(encoded) == {**report, "dataset_schemas": []}
+    assert provision.MAX_REPORT_WITH_SCHEMAS < MAX_REPORT_BYTES
+
+
+def test_the_tests_read_parquet_with_the_version_of_the_image() -> None:
+    locked = (ROOT / "images/provisioner/requirements.lock").read_text(encoding="utf-8")
+    assert f"\npyarrow=={pa.__version__} " in locked

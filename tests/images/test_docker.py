@@ -259,6 +259,39 @@ def test_the_fetch_phase_builds_a_smoke_subset_with_pyarrow() -> None:
     assert _run("p2p-provisioner", "-c", script, entrypoint="python").strip() == "64"
 
 
+DESCRIBE_SCRIPT = """
+import json, os, pathlib, subprocess, sys, time
+sys.path.insert(0, '/opt/p2p')
+import provision, pyarrow as pa, pyarrow.parquet as pq
+src = pathlib.Path('/work/org__images'); src.mkdir()
+png = b'\\x89PNG\\r\\n\\x1a\\n' + bytes(8) + (28).to_bytes(4, 'big') * 2 + os.urandom(100_000)
+images = [{'bytes': png, 'path': None}] * 1000
+pq.write_table(pa.table({'image': images, 'label': [3, 4] * 500}), src / 'train.parquet')
+smoke = pathlib.Path('/work/smoke')
+provision.parquet_smoke(src, smoke, 64)
+env = provision.build_env(provision.Paths(staging=smoke, cache=smoke, work=pathlib.Path('/work')))
+clock = provision.Clock(time.time() + 1000)
+[found] = provision._describe(src, smoke, provision.subprocess_runner, env, clock)
+low = "import sys, pathlib; sys.path.insert(0, '/opt/p2p'); import provision; "
+low += "provision.DESCRIBE_MEMORY = 200 * 2**20; "
+low += f"sys.exit(provision.describe_main(pathlib.Path('{src}'), None))"
+starved = subprocess.run([sys.executable, '-c', low], capture_output=True, check=True)
+print(json.dumps({'found': found, 'starved': json.loads(starved.stdout)}))
+"""
+
+
+def test_the_fetch_phase_describes_a_dataset_in_a_limited_child_process() -> None:
+    # A-69, as in the job: read-only code, the image's Python, the memory limit of Linux
+    result = json.loads(_run("p2p-provisioner", "-c", DESCRIBE_SCRIPT, entrypoint="python"))
+    image, label = result["found"]["columns"]
+    assert image["type"].startswith("struct<bytes: binary") and "PNG 28x28" in image["sample"]
+    assert (label["sample"], label["smoke_values"]) == ("3", 2)
+    assert (result["found"]["rows"], result["found"]["smoke_rows"]) == (1000, 64)
+    # the limit is really applied: a read over it costs that column's sample, nothing else
+    assert result["starved"]["rows"] == 1000
+    assert result["starved"]["columns"][0]["sample"] == "(not shown)"
+
+
 def test_the_fetch_phase_refuses_a_mounted_cache(tmp_path: Path) -> None:
     # defence in depth behind JobSpec: the job that parses untrusted bytes never sees the cache
     cache = tmp_path / "cache"

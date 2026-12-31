@@ -169,7 +169,9 @@ its loader without spending smoke runs to find out:
 `smoke_rows` is null for a dataset the smoke subset was not cut from; `smoke_values` counts the
 distinct values of an integer, boolean or text column in that subset. At most 40 columns are
 listed; names, types and samples are shortened to 100, 200 and 120 printable characters. A dataset
-that cannot be described is left out: that never fails the job. All of it comes from the dataset's
+that cannot be described is left out: that never fails the job (each is read in a child process
+with its own memory and time limits), and all are left out of a report near its size cap. The
+Proof Bundle's copy of the report never has this field, because samples quote a row. All of it comes from the dataset's
 bytes: the control plane checks every field again and shows it to the Coder as untrusted text.
 
 The control plane validates both reports (strict shape, whitelisted fields) and stores their

@@ -107,6 +107,7 @@ async def make_run(store: Store, tmp_path: Path) -> Run:
             "overlay_sha256": "a" * 64,
             "lock_sha256": sha(LOCK),
             "data_archives": [{"name": "uoft-cs__cifar10", "sha256": "b" * 64}],
+            "dataset_schemas": [{"name": "uoft-cs__cifar10", "columns": [{"sample": "Jane Doe"}]}],
         },
     )
     artifacts.put_json(

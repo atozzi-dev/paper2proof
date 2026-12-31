@@ -391,6 +391,30 @@ Use a dedicated VPS with nothing else on it. Keep the checkout owned by root (re
      `docker ps -a` on the host, and its smoke and exec jobs in
      `/var/lib/p2p/jobs/sandbox-jobs/` (Sandboxes) or in `nebius ai job list` (GPU).
 
+## When the provisioner changes
+
+`images/provisioner/provision.py` runs in the provision and fetch jobs, so a change to it reaches
+users only with a new `p2p-provisioner` image. Unless its section below says otherwise, the
+control plane works with the older and the newer image. Each step that changes the cloud is the
+human's.
+
+1. Check the free disk space of the build machine (`df -h`, `docker system df`).
+2. Build it from the commit to deploy: `docker build --platform linux/amd64
+   -f images/provisioner/Dockerfile -t p2p-provisioner:dev .`, and run the provisioner's tests
+   in `tests/images/test_docker.py` (they use the `dev` tag).
+3. Push it to the `p2p-sandbox` registry and note its digest.
+4. Pre-pull it on the host by digest, before the switch: the host keeps no registry login.
+5. Note the current `P2P_PROVISIONER_IMAGE`, for a rollback.
+6. `uv run python -m app.admin_cli drain on`, then wait until no run is in PROVISIONING: a run
+   resumed there with another image is refused, because its container already exists.
+7. Set `P2P_PROVISIONER_IMAGE` to the new digest and restart. The digest is part of the overlay
+   cache key, so each package overlay is rebuilt once.
+
+To roll back, drain, put the old digest back and restart.
+
+A-69 (the datasets' columns shown to the Coder) needs both the image and the control plane; with
+only one of them, runs go on as before.
+
 ## When the runner changes
 
 `images/runner/entrypoint.py` runs inside the exec job, so a change to it reaches users only with
