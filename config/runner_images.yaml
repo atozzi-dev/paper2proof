@@ -12,6 +12,8 @@ time_target:
   - sha256:c0606e62fe76570bb07739e0ad2a3f3c4f54838241a860dca821f7be02802dac
   # p2p-runner-cpu built from cb4c56a (A-73), 2026-12-31
   - sha256:892138c46b85a7d03c550a267106b743b7d5456fcb81c114422b416198caf7d8
+  # p2p-runner-cpu built from 60ef2bf (A-74), 2026-12-31
+  - sha256:bed137f1b9185ebfe6b03634cc5c8a8710b594a1bd64c24faa6ffce035a3b594
 
 # p2p-runner-cpu digests built from A-50 or later: their smoke runner extracts the smoke
 # subset into its dataset's folder (the smoke manifest's smoke_folder). An older one puts it in
@@ -25,6 +27,8 @@ smoke_folder:
   - sha256:c0606e62fe76570bb07739e0ad2a3f3c4f54838241a860dca821f7be02802dac
   # p2p-runner-cpu built from cb4c56a (A-73), 2026-12-31
   - sha256:892138c46b85a7d03c550a267106b743b7d5456fcb81c114422b416198caf7d8
+  # p2p-runner-cpu built from 60ef2bf (A-74), 2026-12-31
+  - sha256:bed137f1b9185ebfe6b03634cc5c8a8710b594a1bd64c24faa6ffce035a3b594
 
 # p2p-runner-cpu digests built from A-65 or later: they accept the manifest's seed_seconds,
 # which every CPU manifest carries. An older one refuses it (exit 30), so P2P_ENV=prod refuses
@@ -35,3 +39,5 @@ seed_deadline:
   - sha256:c0606e62fe76570bb07739e0ad2a3f3c4f54838241a860dca821f7be02802dac
   # p2p-runner-cpu built from cb4c56a (A-73), 2026-12-31
   - sha256:892138c46b85a7d03c550a267106b743b7d5456fcb81c114422b416198caf7d8
+  # p2p-runner-cpu built from 60ef2bf (A-74), 2026-12-31
+  - sha256:bed137f1b9185ebfe6b03634cc5c8a8710b594a1bd64c24faa6ffce035a3b594
