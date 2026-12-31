@@ -65,6 +65,8 @@ MAX_DATASET_BYTES = 20 * 2**30
 MAX_SMOKE_ROWS = 100_000
 MAX_SMOKE_BYTES = 50 * 2**20
 MAX_REPO_BYTES = 2**30
+MAX_SCHEMA_COLUMNS = 40  # what the report says of a dataset (A-69), as the control plane reads it
+MAX_COLUMN_NAME, MAX_COLUMN_TYPE, MAX_SAMPLE_CHARS = 100, 200, 120
 MAX_REQUIREMENT_FILE = 64 * 1024
 MAX_REQUIREMENT_FILES = 10
 MAX_REQUIREMENT_CHARS = 128 * 1024  # all files together, in the report
@@ -648,7 +650,86 @@ def hf_fetch(  # pragma: no cover - runs in the image
     )
 
 
-def parquet_smoke(source: Path, dest: Path, rows: int) -> None:  # pragma: no cover - in image
+def _printable(text: str, limit: int) -> str:
+    """One line of plain text, shortened: it comes from the dataset and ends up in a prompt."""
+    clean = "".join(c if c.isprintable() else " " for c in text[: limit + 1])
+    return clean if len(clean) <= limit else clean[: limit - 3] + "..."
+
+
+def _sample(value: Any, depth: int = 0) -> str:
+    """A cell in a few characters: its structure matters, not its content."""
+    if isinstance(value, bytes):
+        kind = ""
+        if value.startswith(b"\x89PNG\r\n") and len(value) >= 24:
+            width, height = (int.from_bytes(value[i : i + 4], "big") for i in (16, 20))
+            kind = f", PNG {width}x{height}"
+        elif value.startswith(b"\xff\xd8\xff"):
+            kind = ", JPEG"
+        return f"<{len(value)} bytes{kind}>"
+    if isinstance(value, dict | list) and depth >= 3:
+        return "..."
+    if isinstance(value, dict):
+        fields = [f"{str(k)[:40]}: {_sample(v, depth + 1)}" for k, v in list(value.items())[:6]]
+        return "{" + ", ".join(fields) + ("}" if len(value) <= 6 else ", ...}")
+    if isinstance(value, list):
+        items = ", ".join(_sample(v, depth + 1) for v in value[:3])
+        return f"[{items}]" if len(value) <= 3 else f"[{items}, ... {len(value)} items]"
+    return repr(value[:MAX_SAMPLE_CHARS] if isinstance(value, str) else value)
+
+
+def describe_parquet(source: Path, smoke: Path | None) -> dict[str, Any]:
+    """What the dataset's files hold (A-69): columns, types, one shortened cell of each, and how
+    the smoke subset cut from it differs. Read as data only, a row and a few columns at a time."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    files = sorted(source.rglob("*.parquet"))
+    first = pq.ParquetFile(files[0])
+    schema = first.schema_arrow
+    listed = list(schema)[:MAX_SCHEMA_COLUMNS]
+    row: dict[str, Any] = {}
+    for batch in first.iter_batches(batch_size=1):
+        row = {f.name: batch.column(i)[0].as_py() for i, f in enumerate(listed)}
+        break
+    counted = [  # never the images: only what a class or a category may be
+        f.name
+        for f in listed
+        if pa.types.is_integer(f.type) or pa.types.is_boolean(f.type) or pa.types.is_string(f.type)
+    ]
+    subset = pq.ParquetFile(smoke / "smoke.parquet") if smoke is not None else None
+    cells = subset.read(columns=counted) if subset is not None else None
+    columns = [
+        {
+            "name": _printable(f.name, MAX_COLUMN_NAME),
+            "type": _printable(str(f.type), MAX_COLUMN_TYPE),
+            "sample": _printable(_sample(row.get(f.name)), MAX_SAMPLE_CHARS),
+            "smoke_values": pc.count_distinct(cells.column(f.name)).as_py()
+            if cells is not None and f.name in counted
+            else None,
+        }
+        for f in listed
+    ]
+    return {
+        "name": source.name,
+        "files": len(files),
+        "rows": sum(pq.ParquetFile(path).metadata.num_rows for path in files),
+        "smoke_rows": None if subset is None else subset.metadata.num_rows,
+        "columns_total": len(schema),
+        "columns": columns,
+    }
+
+
+def _describe(source: Path, smoke: Path | None) -> list[dict[str, Any]]:
+    """The dataset's description, or none: a help for the Coder, never a reason to fail."""
+    try:
+        return [describe_parquet(source, smoke)]
+    except Exception as err:
+        print(f"dataset not described: {type(err).__name__}", file=sys.stderr)
+        return []
+
+
+def parquet_smoke(source: Path, dest: Path, rows: int) -> None:
     """First `rows` rows of the downloaded parquet files: no dataset code is ever executed."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -675,8 +756,9 @@ def fetch_datasets(
     clock: Clock,
     fetch: Fetcher,
     smoke: SmokeBuilder,
-) -> list[dict[str, str]]:
-    """Returns [{name, sha256}] for each archive written under staging/data/."""
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """[{name, sha256}] for each archive written under staging/data/, and what the datasets
+    look like (A-69)."""
     archives: list[dict[str, str]] = []
     names = []
     for dataset in manifest.datasets:
@@ -699,9 +781,13 @@ def fetch_datasets(
             raise _fail("smoke subset over 50 MB: lower smoke_subset.rows")
         digest = _pack(dest, paths.staging / "data" / "smoke.tar.zst", runner, env, clock)
         archives.append({"name": "smoke", "sha256": digest})
+    schemas = []
+    subset_of = (manifest.smoke_dataset or "").replace("/", "__")
     for name in names:  # packed (and the smoke subset built): free the local disk
-        shutil.rmtree(paths.work / "data" / name, ignore_errors=True)
-    return archives
+        source = paths.work / "data" / name
+        schemas += _describe(source, paths.work / "smoke" if name == subset_of else None)
+        shutil.rmtree(source, ignore_errors=True)
+    return archives, schemas
 
 
 PHASE_OUTPUTS = {  # each phase replaces its own files only: a later attempt reuses the fetch's
@@ -748,7 +834,7 @@ def _fetch(
     smoke: SmokeBuilder,
 ) -> dict[str, Any]:
     repo = clone_repo(manifest, paths, runner, env, clock)
-    archives = fetch_datasets(manifest, paths, runner, env, clock, fetch, smoke)
+    archives, schemas = fetch_datasets(manifest, paths, runner, env, clock, fetch, smoke)
     return {
         "schema": "p2p.fetch-report/v1",
         "run_id": manifest.run_id,
@@ -760,6 +846,7 @@ def _fetch(
         "repo_sha256": repo.archive_sha256,
         "data_archives": archives,
         "smoke": manifest.smoke_dataset is not None,
+        "dataset_schemas": schemas,
     }
 
 

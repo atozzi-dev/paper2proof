@@ -12,6 +12,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -827,3 +829,112 @@ def test_the_provisioner_and_the_policy_agree_on_typosquats() -> None:
         for b in names:
             assert provision.levenshtein(a, b, 2) == policy.levenshtein(a, b, 2), (a, b)
             assert provision.typosquat_threshold(a, b) == policy.typosquat_threshold(a, b)
+
+
+# --- what the datasets look like (A-69): real parquet files ---------------------------------------
+
+PNG_28 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (28).to_bytes(4, "big") * 2 + b"\x08\x00" + b"x" * 40
+)
+
+
+def _parquet(path: Path, columns: dict[str, list[Any]], schema: Any = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(columns, schema=schema), path)
+
+
+def _column(described: dict[str, Any], name: str) -> dict[str, Any]:
+    [column] = [c for c in described["columns"] if c["name"] == name]
+    return dict(column)
+
+
+def test_an_image_dataset_is_described_with_its_smoke_subset(tmp_path: Path) -> None:
+    source, smoke = tmp_path / "ylecun__mnist", tmp_path / "smoke"
+    images = [{"bytes": PNG_28, "path": None}] * 30
+    _parquet(source / "mnist/train-0.parquet", {"image": images, "label": [5, 0, 4] * 10})
+    _parquet(source / "mnist/train-1.parquet", {"image": images, "label": [1, 2, 3] * 10})
+    provision.parquet_smoke(source, smoke, 12)
+    described = provision.describe_parquet(source, smoke)
+    assert (described["name"], described["files"]) == ("ylecun__mnist", 2)
+    assert (described["rows"], described["smoke_rows"]) == (60, 12)
+    image = _column(described, "image")
+    assert image["type"].startswith("struct<bytes: binary")
+    size = len(PNG_28)
+    assert image["sample"] == f"{{bytes: <{size} bytes, PNG 28x28>, path: None}}"
+    assert image["smoke_values"] is None
+    label = _column(described, "label")
+    assert (label["type"], label["sample"], label["smoke_values"]) == ("int64", "5", 3)
+
+
+def test_a_table_is_described_without_a_smoke_subset(tmp_path: Path) -> None:
+    source = tmp_path / "org__table"
+    _parquet(
+        source / "train.parquet",
+        {
+            "x": [0.25, 1.0],
+            "text": ["a\n" + "long " * 100, "b"],
+            "ids": [[1, 2, 3, 4, 5], [6]],
+            "none": pa.array([None, None], pa.string()),
+        },
+    )
+    described = provision.describe_parquet(source, None)
+    assert described["smoke_rows"] is None and described["columns_total"] == 4
+    assert _column(described, "x")["sample"] == "0.25"
+    text = _column(described, "text")["sample"]
+    assert text.startswith("'a\\nlong long") and len(text) <= 120 and text.isprintable()
+    assert _column(described, "ids")["sample"] == "[1, 2, 3, ... 5 items]"
+    assert _column(described, "none")["sample"] == "None"
+
+
+def test_a_wide_table_lists_its_first_columns(tmp_path: Path) -> None:
+    source = tmp_path / "wide"
+    _parquet(source / "train.parquet", {f"pixel{i}": [i] for i in range(784)})
+    described = provision.describe_parquet(source, None)
+    assert described["columns_total"] == 784 and len(described["columns"]) == 40
+
+
+def test_names_from_the_dataset_are_cleaned_and_shortened(tmp_path: Path) -> None:
+    source = tmp_path / "odd"
+    _parquet(source / "train.parquet", {"a\nb\u202e" + "c" * 200: [1]})
+    [column] = provision.describe_parquet(source, None)["columns"]
+    assert column["name"].isprintable() and len(column["name"]) <= 100
+
+
+def test_the_fetch_report_describes_the_datasets_it_can_read(tmp_path: Path) -> None:
+    def fetch(dataset_id: str, split: str | None, dest: Path, max_bytes: int) -> None:
+        if dataset_id == "org/broken":
+            return fake_fetch(dataset_id, split, dest, max_bytes)  # not a parquet file
+        _parquet(dest / "train.parquet", {"label": list(range(20))})
+        return None
+
+    datasets = [
+        {"kind": "hf", "id": i, "split": "train", "max_bytes": 10**9}
+        for i in ("org/good", "org/broken")
+    ]
+    report = provision.provision(
+        provision.validate_manifest(
+            fetch_manifest(datasets=datasets, smoke_subset={"dataset": "org/good", "rows": 5})
+        ),
+        _paths(tmp_path, cache="absent"),
+        FakeRunner(),
+        fetch,
+        provision.parquet_smoke,
+        deadline_s=1080,
+    )
+    assert report["datasets"] == ["org__good", "org__broken"]
+    [described] = report["dataset_schemas"]
+    assert (described["name"], described["rows"], described["smoke_rows"]) == ("org__good", 20, 5)
+    from app.orchestrator.steps.provisioning import parse_fetch_report
+
+    parsed = parse_fetch_report(json.dumps(report).encode(), RUN)  # the reader agrees
+    assert parsed is not None and parsed["dataset_schemas"] == [described]
+
+
+def test_the_largest_description_leaves_room_in_the_report(tmp_path: Path) -> None:
+    from app.orchestrator.steps.provisioning import MAX_REPORT_BYTES
+
+    source = tmp_path / "big"
+    row = {f"{i:03}" + "\u00e8" * 200: ["\u00e8" * 500] for i in range(60)}
+    _parquet(source / "train.parquet", row)
+    size = len(json.dumps(provision.describe_parquet(source, None), ensure_ascii=False).encode())
+    assert 3 * size + 2 * provision.MAX_REQUIREMENT_CHARS < MAX_REPORT_BYTES

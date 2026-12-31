@@ -40,6 +40,7 @@ dev = [
     "moto[s3]>=5.0",
     "mypy>=1.13",
     "pre-commit>=4.0",
+    "pyarrow==26.0.0",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
     "pytest-cov>=6.0",
