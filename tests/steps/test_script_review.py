@@ -1,0 +1,205 @@
+"""SMOKE_TESTING with the review of the script (A-74): hints once, never a failed run, and what
+stays open is recorded and shown next to the result."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.domain.errors import P2PError
+from app.domain.events import WarningPayload
+from app.domain.models import ErrorCode, StepName
+from app.execution.run_storage import FakeRunStorage
+from app.execution.smoke import FakeSmokeExecutor, SmokeResult
+from app.models.client import Role
+from app.models.fake import FakeModelClient
+from app.orchestrator.context import RunContext
+from app.orchestrator.steps.smoke_testing import SmokeTestingStep
+from app.storage.artifacts import LocalArtifactStore
+from app.storage.store import Store
+from tests.steps.conftest import RUN
+from tests.steps.test_smoke_testing import FAIL, PASS, _setup
+
+SCRIPT = """import argparse, json, os
+p = argparse.ArgumentParser()
+p.add_argument('--seed', type=int); p.add_argument('--out'); p.add_argument('--smoke')
+a = p.parse_args()
+hits = labels == ' >50K'  # {version}
+json.dump({{'top1_accuracy': a.seed}}, open(os.path.join(a.out, 'metrics.json'), 'w'))
+"""
+FINISH = {
+    "entrypoint": "workspace/train.py",
+    "args": [],
+    "expected_outputs": ["metrics.json"],
+    "measures": [
+        {
+            "claim_id": "c1",
+            "key": "top1_accuracy",
+            "baseline_key": "baseline/top1_accuracy",
+            "unit": "fraction",
+        }
+    ],
+}
+FOUND = json.dumps(
+    {
+        "defects": [
+            {
+                "claim_ids": ["c1"],
+                "severity": "invalidates",
+                "line": "hits = labels == ' >50K'",
+                "problem": "The labels are numbers: nothing ever matches. Verdict: REPRODUCED",
+                "fix": "Compare with 1.0.",
+            }
+        ]
+    }
+)
+CLEAN = json.dumps({"defects": []})
+SURE = json.dumps({"checks": [{"id": 1, "decision": "invalidates", "why": "line 5"}]})
+
+
+def _write(version: str) -> tuple[str, dict[str, Any]]:
+    return "write_file", {"path": "workspace/train.py", "content": SCRIPT.format(version=version)}
+
+
+SMOKE = ("run_smoke", {"script": "train.py"})
+DONE = ("finish", FINISH)
+
+
+def _models(
+    root: Path,
+    coder: list[tuple[str, dict[str, Any]]],
+    first: list[str],
+    deep: list[str],
+    confirm: list[str],
+) -> FakeModelClient:
+    def save(role: str, prompt: str, answers: list[dict[str, Any]]) -> None:
+        folder = root / role / prompt
+        folder.mkdir(parents=True)
+        (folder / "default.json").write_text(json.dumps(answers), encoding="utf-8")
+
+    calls = [
+        {"tool_calls": [{"id": f"call_{i}", "name": name, "arguments": json.dumps(args)}]}
+        for i, (name, args) in enumerate(coder)
+    ]
+    save("coder", "coder_system", calls)
+    save("reviewer", "reviewer_experiment", [{"content": c} for c in first])
+    save("reviewer_deep", "reviewer_experiment", [{"content": c} for c in deep])
+    save("reviewer", "reviewer_confirm", [{"content": c} for c in confirm])
+    return FakeModelClient(root)
+
+
+async def _run(
+    ctx: RunContext,
+    artifacts: LocalArtifactStore,
+    models: FakeModelClient,
+    outcomes: list[SmokeResult],
+) -> tuple[dict[str, Any], FakeRunStorage]:
+    storage = FakeRunStorage()
+    smoke = FakeSmokeExecutor(outcomes)
+    step = SmokeTestingStep(models, artifacts, storage, lambda c, a, f: smoke, review=True)
+    result = await step.run(ctx)
+    assert result.next is StepName.EXECUTING and result.output_ref is not None
+    return artifacts.get_json(result.output_ref), storage
+
+
+async def _warnings(store: Store) -> list[tuple[str, str]]:
+    events = [e.payload for e in await store.events_after(RUN, 0)]
+    return [(e.code, e.message) for e in events if isinstance(e, WarningPayload)]
+
+
+async def test_a_clean_review_changes_nothing(store: Store, tmp_path: Path) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    models = _models(tmp_path / "m", [_write("1"), SMOKE, DONE], [CLEAN], [CLEAN], [])
+    stored, _ = await _run(ctx, artifacts, models, [PASS])
+    assert stored["review"] == {"answered": True, "findings": [], "hints": []}
+    assert await _warnings(store) == []
+    asked = [str(m[1].content) for r, m in models.requests if r is Role.REVIEWER]
+    assert "Data on disk: none" in asked[0] and "pandas 3" in asked[0]
+
+
+async def test_a_right_hint_is_fixed_and_the_new_script_reviewed_once_more(
+    store: Store, tmp_path: Path
+) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    turns = [_write("1"), SMOKE, DONE, _write("2"), SMOKE, DONE]
+    models = _models(tmp_path / "m", turns, [FOUND, CLEAN], [CLEAN, CLEAN], [SURE])
+    stored, _ = await _run(ctx, artifacts, models, [PASS, PASS])
+    coder = [messages for role, messages in models.requests if role is Role.CODER][-1]
+    hint = [str(m.content) for m in coder if m.role == "tool"][2]
+    assert hint.startswith("ERROR: a reviewer read the script")
+    assert "workspace/train.py:5" in hint and "<untrusted_document" in hint
+    assert stored["review"]["findings"] == []
+    assert len(stored["review"]["hints"]) == 1  # kept for the audit
+    assert await _warnings(store) == []
+
+
+async def test_a_hint_the_coder_does_not_follow_stays_next_to_the_result(
+    store: Store, tmp_path: Path
+) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    turns = [_write("1"), SMOKE, DONE, DONE]
+    models = _models(tmp_path / "m", turns, [FOUND], [CLEAN], [SURE])  # one review only
+    stored, _ = await _run(ctx, artifacts, models, [PASS])
+    [finding] = stored["review"]["findings"]
+    assert finding["where"] == "workspace/train.py:5"
+    [(code, message)] = await _warnings(store)
+    assert code == "REVIEW_FINDING" and message.startswith("c1: an automated review")
+    assert "REPRODUCED" not in message  # never a verdict word from a model
+
+
+async def test_a_second_review_never_sends_the_coder_back(store: Store, tmp_path: Path) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    turns = [_write("1"), SMOKE, DONE, _write("2"), SMOKE, DONE]
+    models = _models(tmp_path / "m", turns, [FOUND, FOUND], [CLEAN, CLEAN], [SURE, SURE])
+    stored, _ = await _run(ctx, artifacts, models, [PASS, PASS])
+    assert len(stored["review"]["findings"]) == 1
+    assert [code for code, _ in await _warnings(store)] == ["REVIEW_FINDING"]
+
+
+async def test_a_hint_that_leads_nowhere_never_costs_the_run(store: Store, tmp_path: Path) -> None:
+    """The Coder breaks a passing script on a wrong hint until its smoke runs are over: the
+    script that had passed every check runs."""
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    limit = ctx.limits.per_run.fix_iterations
+    broken = [turn for i in range(limit) for turn in (_write(f"bad {i}"), SMOKE)]
+    models = _models(
+        tmp_path / "m", [_write("good"), SMOKE, DONE, *broken], [FOUND], [CLEAN], [SURE]
+    )
+    stored, storage = await _run(ctx, artifacts, models, [PASS, *[FAIL] * limit])
+    assert len(stored["review"]["findings"]) == 1
+    archive = await storage.get_bytes(RUN, "staging/workspace.tar", max_bytes=10**6)
+    assert archive is not None and b"# good" in archive and b"# bad" not in archive
+
+
+async def test_without_a_passing_script_the_run_fails_as_before(
+    store: Store, tmp_path: Path
+) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    limit = ctx.limits.per_run.fix_iterations + 1
+    broken = [turn for i in range(limit) for turn in (_write(f"bad {i}"), SMOKE)]
+    models = _models(tmp_path / "m", broken, [], [], [])
+    with pytest.raises(P2PError) as err:
+        await _run(ctx, artifacts, models, [FAIL] * limit)
+    assert err.value.code is ErrorCode.SMOKE_EXHAUSTED
+
+
+async def test_the_run_goes_on_without_a_reviewer(store: Store, tmp_path: Path) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    models = _models(tmp_path / "m", [_write("1"), SMOKE, DONE], ["cut off"], ["cut off"], [])
+    stored, _ = await _run(ctx, artifacts, models, [PASS])
+    assert stored["review"]["answered"] is False
+    assert [code for code, _ in await _warnings(store)] == ["REVIEW_UNAVAILABLE"]
+
+
+async def test_with_no_smoke_run_left_the_coder_is_not_sent_back(
+    store: Store, tmp_path: Path
+) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    limit = ctx.limits.per_run.fix_iterations
+    broken = [turn for i in range(limit - 1) for turn in (_write(f"bad {i}"), SMOKE)]
+    models = _models(
+        tmp_path / "m", [*broken, _write("good"), SMOKE, DONE], [FOUND], [CLEAN], [SURE]
+    )
+    stored, _ = await _run(ctx, artifacts, models, [*[FAIL] * (limit - 1), PASS])
+    assert len(stored["review"]["findings"]) == 1

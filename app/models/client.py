@@ -54,6 +54,8 @@ class Role(StrEnum):
     JUDGE = "judge"
     VISION = "vision"
     UTILITY = "utility"
+    REVIEWER = "reviewer"  # reads the experiment script before the run (A-74)
+    REVIEWER_DEEP = "reviewer_deep"  # the same with more reasoning: other defects
 
 
 # --- configuration (config/models.yaml) -------------------------------------------------
@@ -77,6 +79,7 @@ class RoleConfig(_Strict):
     max_output: int = Field(gt=0)
     temperature: float = Field(ge=0, le=2)
     reasoning: Literal["on", "off", "default"] = "default"
+    reasoning_effort: Literal["low", "medium", "high"] | None = None  # models that take one
     timeout_s: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
@@ -712,6 +715,8 @@ def chat_request(
             extra_body["chat_template_kwargs"] = {"enable_thinking": on}
         elif toggle == "system_flag":
             payload.insert(0, {"role": "system", "content": "/think" if on else "/no_think"})
+    if spec.reasoning_effort is not None:
+        extra_body["reasoning_effort"] = spec.reasoning_effort
     return ChatRequest(
         model=resolved[role].model_id,
         messages=payload,

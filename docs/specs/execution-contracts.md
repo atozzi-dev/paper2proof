@@ -321,6 +321,29 @@ reason `NOT_MEASURED`, decided by code.
   `full = plan.scale is FULL and len(records) == len(plan.setup) and all(matches_paper)`.
   A plan stored before this rule has no `setup` and keeps its scale.
 
+### 6.2 Hints on what the script measures (A-74)
+
+A script can pass every check and measure the wrong thing. Each of these stops `finish` once and
+never fails a run; finishing again unchanged goes on.
+
+- **Shapes.** `images/runner/library_help.py` watches the first subtraction between a tensor that
+  needs a gradient and one that does not, with the same number of rows, where only one has a
+  column per value ((N, 1) against (N, k), or (N,) against (N, 1)). Its `p2p-note: ` line at the
+  end of stderr uses the words of PyTorch's own `mse_loss` warning, read by the same check.
+- **`dtype == object`** in a file that uses pandas: since pandas 3 it finds no text column.
+- **The review** (`app/orchestrator/experiment_review.py`), after every other check has passed:
+  `REVIEWER` and `REVIEWER_DEEP` read the script with the claims, the paper's excerpt, the setup
+  and the facts of the machine (rows, columns and the only split on disk, library versions).
+  `REVIEWER` then checks every defect said to invalidate a measured claim, and only those it
+  confirms are kept. The first review's findings go to the Coder once; a changed script is
+  reviewed once more, and those findings never go back.
+- **A hint never costs the run.** The script the first review held back is kept: if the Coder
+  then runs out of smoke runs, turns, packages, money or its model, that script runs.
+- **`smoke_result.json` records it**: `review: {answered, findings, hints}`. `findings` are open
+  when the script runs (`{claim_ids, where, line, problem, fix}`, `where` written by code, the
+  rest model text): a `REVIEW_FINDING` warning each, and a "To check" line in the claim's
+  Limitations. `decide()` never sees them. `hints` are the first review's, for the audit.
+
 ## 7. Runner entrypoint (`images/runner/entrypoint.py`)
 
 1. Read `/etc/p2p/manifest.json`; validate against the schema; exit 30 on failure.

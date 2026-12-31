@@ -52,6 +52,12 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   run's Limitations name the line. This is a tripwire on the script's own words, not a proof: a
   stand-in that nothing in the script admits to is not caught by it, only by the implausibility
   rule above when its numbers are far enough off.
+- **The review of the script is a hint, not a gate.** Before the run another model reads the
+  script and says where it may measure the wrong thing. The Coder sees this once; what is still
+  open is listed under *Limitations* as "To check", and never changes the verdict. In our trial
+  (17 scripts from 5 papers, `docs/spikes/RESULTS.md` S16) it found the defect in 8 of 9 wrong
+  scripts and raised a false alarm on 4 of 6 right ones, so "To check" may be wrong and an empty
+  list proves nothing.
 - **The fidelity check is a tripwire, not a proof.** A run is at full scale only when every
   condition the Planner listed from the paper matches what the Coder declared its script
   uses (`docs/specs/execution-contracts.md` §6.1). That check has known holes:

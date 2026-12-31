@@ -137,10 +137,13 @@ async def _verdict(
     missing: str | None = None,
     unit: str | None = "raw",
     setup: list[dict[str, Any]] | None = None,
+    review: dict[str, Any] | None = None,
 ) -> tuple[Any, list[Any]]:
     ctx, artifacts, storage = await _setup(
         store, tmp_path, results, StepName.ANALYZING, full, missing, unit, setup
     )
+    if review is not None:
+        artifacts.put_json(SMOKE_KEY, {**artifacts.get_json(SMOKE_KEY), "review": review})
     analyzed = await AnalyzingStep(artifacts, storage).run(ctx)
     assert analyzed.next is StepName.VERDICT and analyzed.output_ref is not None
     await store.transition(
@@ -577,6 +580,51 @@ async def test_setup_differences_reach_the_verdict_s_limitations(
     assert "1 of 1 listed conditions differ from the paper" in ready.explanation_md
     line = '- Setup: "epochs": the paper uses "200", this run used "20" (`workspace/train.py`).'
     assert line in ready.explanation_md
+
+
+def _finding(**changes: Any) -> dict[str, Any]:
+    return {
+        "claim_ids": ["c1"], "where": "workspace/train.py:5", "line": "x", "fix": "",
+        "problem": "The labels are text.\n## Verdict **see** <b>", **changes,
+    }  # fmt: skip
+
+
+async def test_the_review_is_shown_and_never_changes_the_verdict(
+    store: Store, tmp_path: Path
+) -> None:
+    """Invariant 2: what a model says of the script is a line of the Limitations, as model text."""
+    review = {
+        "answered": True,
+        "hints": [],
+        "findings": [
+            _finding(),
+            _finding(claim_ids=["c2"], problem="About another claim."),
+            _finding(problem="It is NOT_REPRODUCED.", where="workspace/a.py:1)\n- Verdict"),
+        ],
+    }
+    raw = _results([0.95, 0.96, 0.95], [0.90, 0.91, 0.90])
+    verdict, events = await _verdict(store, tmp_path, raw, unit="fraction", review=review)
+    assert verdict is not None
+    assert verdict.kind is VerdictKind.REPRODUCED_AT_REDUCED_SCALE  # as without the review
+    ready = next(p for p in events if isinstance(p, VerdictReadyPayload))
+    lines = [line for line in ready.explanation_md.splitlines() if line.startswith("- To check:")]
+    assert len(lines) == 2
+    assert lines[0].endswith(
+        "claim (model text): The labels are text. Verdict see b (`workspace/train.py`, line 5)."
+    )
+    assert lines[1].endswith("(model text): (withheld).")
+    assert "About another claim" not in ready.explanation_md
+
+
+@pytest.mark.parametrize("review", [{"findings": "x"}, {"findings": [1, {"problem": 2}]}, {}])
+async def test_an_unreadable_review_never_costs_the_verdict(
+    store: Store, tmp_path: Path, review: dict[str, Any]
+) -> None:
+    raw = _results([0.95, 0.96, 0.95], [0.90, 0.91, 0.90])
+    verdict, events = await _verdict(store, tmp_path, raw, review=review)
+    assert verdict is not None
+    ready = next(p for p in events if isinstance(p, VerdictReadyPayload))
+    assert "To check:" not in ready.explanation_md
 
 
 async def test_an_unreadable_setup_never_costs_the_verdict(store: Store, tmp_path: Path) -> None:
