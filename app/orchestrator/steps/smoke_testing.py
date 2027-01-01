@@ -1203,6 +1203,7 @@ class SmokeTestingStep:
         told = [ident for ident in held_out if ident not in state.rows_warned]
         if told:
             state.rows_warned.update(told)
+            state.setup_warned.update(told)  # the honest number is not the planned one
             raise ToolError(
                 f"setup {', '.join(told)}: {train_rows} rows are the whole training split, and "
                 f"the script takes validation rows out of them ({printable(held_out[told[0]])}), "
@@ -1965,8 +1966,11 @@ def _python_sources(ws: Workspace) -> dict[str, str]:
 
 def _rows_of_the_training_split(plan: Plan, schemas: Sequence[dict[str, Any]]) -> int | None:
     """How many rows the training split has, when the plan has one dataset in two splits: then
-    the whole of it may be trained on, and validation rows come out of it (A-85)."""
+    the whole of it may be trained on, and validation rows come out of it (A-85). Not when the
+    other split is the validation set itself."""
     if len(plan.datasets) != 2 or len({d.id for d in plan.datasets}) != 1:
+        return None
+    if any(re.match(r"val|dev", d.split or "", re.IGNORECASE) for d in plan.datasets):
         return None
     name = plan.datasets[0].id.replace("/", "__")
     rows = next(

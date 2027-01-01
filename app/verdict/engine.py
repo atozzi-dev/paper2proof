@@ -70,33 +70,48 @@ def _below_paper(ours: float, paper: float, sign: float, claim: Claim, cfg: Verd
     better than the paper's is no evidence against our run (a paper that understates its
     baseline is the claim to catch). A fraction against a percent is a unit mismatch, excused
     only when the value times 100 lands on the paper's, never by merely being better."""
-    factor = cfg.calibration_factor
-    if factor is None:
+    if cfg.calibration_factor is None:
         return False
-
-    def band(v: float) -> float:
-        return factor * max(
-            cfg.tol_rel * abs(v), cfg.tol_abs.get(claim.metric, cfg.default_tol_abs)
-        )
-
-    if sign * ours >= sign * paper - band(paper):
+    if sign * ours >= sign * paper - _band(paper, claim, cfg):
         return False
-    unit = abs(100 * ours - paper) <= band(paper) or abs(ours - 100 * paper) <= band(100 * paper)
-    return not unit
+    return not _other_unit(ours, paper, claim, cfg)
+
+
+def _band(value: float, claim: Claim, cfg: VerdictConfig) -> float:
+    """The calibration band around a paper's value."""
+    tolerance = max(cfg.tol_rel * abs(value), cfg.tol_abs.get(claim.metric, cfg.default_tol_abs))
+    return (cfg.calibration_factor or 0.0) * tolerance
+
+
+def _other_unit(ours: float, paper: float, claim: Claim, cfg: VerdictConfig) -> bool:
+    """The same value, one as a fraction and the other in percent."""
+    return abs(100 * ours - paper) <= _band(paper, claim, cfg) or abs(ours - 100 * paper) <= _band(
+        100 * paper, claim, cfg
+    )
 
 
 def baseline_reaches_paper(
     claim: Claim, measurements: Measurements, cfg: VerdictConfig
 ) -> bool | None:
     """Whether a RELATIVE claim's baseline, as measured, reaches the paper's own value for it
-    (A-85); None when that cannot be told."""
+    (A-85); None when that cannot be told: too few seeds, or a value so much better than the
+    paper's that it is another unit or another experiment, which proves nothing."""
     paper, ours = _paper_baseline(claim), measurements.baseline_per_seed
-    if cfg.calibration_factor is None or paper is None or not ours:
+    k = cfg.implausible_ratio
+    if cfg.calibration_factor is None or k is None or paper is None or ours is None:
+        return None
+    if len(ours) < cfg.min_seeds:
         return None
     if not all(math.isfinite(x) and abs(x) <= MAX_METRIC_ABS for x in (paper, *ours)):
         return None
     sign = 1.0 if claim.higher_is_better else -1.0
-    return not _below_paper(math.fsum(ours) / len(ours), paper, sign, claim, cfg)
+    mean = math.fsum(ours) / len(ours)
+    if _below_paper(mean, paper, sign, claim, cfg):
+        return False
+    comparable = mean == paper or (mean * paper > 0 and not _implausible_gap(mean, paper, k))
+    if comparable or _other_unit(mean, paper, claim, cfg):
+        return True
+    return None
 
 
 def is_tie(claim: Claim) -> bool:

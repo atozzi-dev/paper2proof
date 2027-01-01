@@ -14,7 +14,7 @@ from app.domain.models import (
     VerdictConfig,
     VerdictKind,
 )
-from app.verdict.calibration import decide_as_judged, judge_schedule
+from app.verdict.calibration import decide_as_judged, judge_schedule, read_unstated
 from app.verdict.engine import decide
 from app.verdict.results import Analysis, ClaimAnalysis
 
@@ -106,15 +106,6 @@ def test_a_schedule_the_paper_states_changes_nothing() -> None:
     assert _judged(raw, [ALONE, _claim()], []) is raw
 
 
-def test_a_run_already_at_reduced_scale_is_left_as_it_is() -> None:
-    """Planned smaller, or every seed cut by the clock (A-65): it has its own reasons."""
-    raw = _analysis(1000, 1400)
-    for ref, claim in raw.claims.items():
-        reduced = claim.measurements.model_copy(update={"scale": Scale.REDUCED})
-        raw.claims[ref] = claim.model_copy(update={"measurements": reduced})
-    assert _judged(raw, [ALONE, _claim()]) is raw
-
-
 def test_a_comparison_model_with_no_value_shows_nothing() -> None:
     assert _judged(_analysis(74, 146, seeds=0), [ALONE, _claim()]).schedule == "unknown"
 
@@ -133,7 +124,50 @@ def test_a_fraction_is_read_as_the_percent_the_paper_gives() -> None:
     assert judge_schedule(bad, [claim], units, GUESSED, CFG).schedule == "below"
 
 
+@pytest.mark.parametrize(
+    ("higher", "paper", "delta", "ours", "schedule"),
+    [
+        (False, 8.0, -1.5, 0.30, "unknown"),  # 30% error against 9.5%, as a fraction
+        (False, 8.0, -1.5, 0.095, "reached"),  # the paper's 9.5%, as a fraction
+        (False, 8.0, -1.5, 0.0, "unknown"),  # no error at all shows nothing
+        (True, 0.94, 0.02, 70.0, "unknown"),  # 70% against 0.92
+        (True, 0.94, 0.02, 92.0, "reached"),
+        (True, 0.94, 0.02, 0.95, "reached"),
+    ],
+)
+def test_a_value_in_another_unit_is_no_proof_of_training(
+    higher: bool, paper: float, delta: float, ours: float, schedule: str
+) -> None:
+    """A review found it: the delta alone decides the unit, and 1.5 is nowhere in "8.0% error
+    against 9.5%", so 0.30 looked better than 9.5."""
+    claim = _claim(higher_is_better=higher, reported_value=paper, claimed_delta=delta)
+    raw = _analysis(0, 0)
+    m = Measurements(scale=Scale.FULL, per_seed=[ours] * 3, baseline_per_seed=[ours] * 3)
+    raw.claims["c2"] = ClaimAnalysis(measurements=m, used_seeds=[0, 1, 2])
+    assert judge_schedule(raw, [claim], {"c2": "fraction"}, GUESSED, CFG).schedule == schedule
+
+
+def test_a_baseline_that_survived_on_too_few_seeds_shows_nothing() -> None:
+    assert _judged(_analysis(140, 144, seeds=2), [ALONE, _claim()]).schedule == "unknown"
+
+
 def test_with_the_calibration_off_nothing_shows_the_training_is_enough() -> None:
-    off = CFG.model_copy(update={"calibration_factor": None})
-    judged = judge_schedule(_analysis(74, 146), [_claim()], {}, GUESSED, off)
-    assert judged.schedule == "unknown"
+    for rule in ("calibration_factor", "implausible_ratio"):
+        off = CFG.model_copy(update={rule: None})
+        judged = judge_schedule(_analysis(74, 146), [_claim()], {}, GUESSED, off)
+        assert judged.schedule == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("smoke", "unstated"),
+    [
+        ({}, []),  # a run from before the rule
+        ({"unstated_schedule": []}, []),
+        ({"unstated_schedule": ["learning rate"]}, ["learning rate"]),
+        ({"unstated_schedule": None}, GUESSED),
+        ({"unstated_schedule": ["x"]}, GUESSED),
+        ([], GUESSED),
+    ],
+)
+def test_what_cannot_be_read_counts_as_not_stated(smoke: Any, unstated: list[str]) -> None:
+    assert read_unstated(smoke) == unstated

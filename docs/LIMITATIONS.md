@@ -79,7 +79,8 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
     run is at full scale only if its comparison models reach the values the paper gives for them.
     Without such a value an absolute claim ends *Inconclusive* even when our number matches the
     paper's. A comparison model that needs no training can pass this while the method is trained
-    too little, and training done inside a library is not seen;
+    too little. Training is seen in the script's own files only: not inside a library
+    (scikit-learn's neural networks) or the paper's repository;
   - a validation set taken from the declared training rows is seen only by the names of the
     script's variables;
   - the right setup with a wrong implementation of the method is not caught: from the numbers

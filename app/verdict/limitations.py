@@ -80,8 +80,8 @@ def limitations(
     )
     why = {
         "below": "a comparison model measured here is worse than the paper's value for it",
-        "unknown": "the paper gives no value of a comparison model measured here to show that it "
-        "was trained enough",
+        "unknown": "no comparison model whose value the paper gives was measured well enough to "
+        "show that it was trained enough",
     }.get(schedule or "")
     if scale.full and why:  # ANALYZING judged every claim at reduced scale
         lines.append(f"Run at reduced scale: n{chosen}, and {why}.")

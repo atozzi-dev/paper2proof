@@ -58,6 +58,14 @@ class Analysis(BaseModel):
     schedule: Schedule | None = None  # None: the paper states it, or there is none
 
     @property
+    def lowered(self) -> bool:
+        """Whether a run planned at full scale was judged, in whole or in part, at reduced
+        scale: a used seed the runner's clock cut trained less than planned (A-65), or the
+        script's own schedule may train too little (A-85)."""
+        cut = set(self.seeds_cut) & set(self.used_seeds)
+        return bool(cut) or self.schedule in ("below", "unknown")
+
+    @property
     def used_seeds(self) -> list[int]:
         """Every seed that gave at least one claim a usable value (the run's conditions)."""
         return sorted({s for c in self.claims.values() for s in c.used_seeds})

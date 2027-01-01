@@ -95,11 +95,11 @@ def parsed(code: str) -> ast.Module | None:
 
 MAX_NAME = 80
 # A size of a validation set, not the set itself (`val_loader` may read the test split).
+_SET = r"(?:val|valid|validation|held_?out|holdout|dev)"
+_OF = r"(?:(?:set|data|rows|cases|samples|examples|images)_)?"  # never batch, classes, device
 _HELD_OUT = re.compile(
-    r"(?:^|_)(?:val|valid|validation|held_?out|holdout|dev)_(?:\w+_)?"
-    r"(?:n|num|size|frac|fraction|ratio|share|split|rows|cases|count|pct|percent)$"
-    r"|^(?:n|num|size|frac|fraction|ratio|rows|count)_(?:\w+_)?"
-    r"(?:val|valid|validation|held_?out|holdout|dev)$",
+    rf"(?:^|_){_SET}_{_OF}(?:n|num|size|frac|fraction|ratio|share|split|rows|cases|pct|percent)$"
+    rf"|^(?:n|num|size|frac|fraction|ratio|rows)_{_OF}{_SET}$",
     re.IGNORECASE,
 )
 

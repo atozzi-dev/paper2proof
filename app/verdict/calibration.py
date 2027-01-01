@@ -24,11 +24,11 @@ _UNITS: dict[str, MetricUnit] = {"fraction": "fraction", "percent": "percent", "
 
 
 def read_unstated(smoke: Any) -> list[str]:
-    """`unstated_schedule` of smoke_result.json. Missing: a run from before the rule. Anything
-    we did not write counts as a schedule nobody stated."""
-    raw = smoke.get("unstated_schedule") if isinstance(smoke, dict) else None
-    if raw is None or raw == []:
+    """`unstated_schedule` of smoke_result.json. Without the field: a run from before the rule.
+    Anything we did not write counts as a schedule nobody stated."""
+    if isinstance(smoke, dict) and smoke.get("unstated_schedule", []) == []:
         return []
+    raw = smoke.get("unstated_schedule") if isinstance(smoke, dict) else None
     known = [part for part in SCHEDULE_PARTS if isinstance(raw, list) and part in raw]
     return known or list(SCHEDULE_PARTS)
 
@@ -40,9 +40,8 @@ def judge_schedule(
     unstated: Sequence[str],
     cfg: VerdictConfig,
 ) -> Analysis:
-    """`units`: what finish declared for each claim's values."""
-    full = any(c.measurements.scale is Scale.FULL for c in analysis.claims.values())
-    if not unstated or not full:  # a run already at reduced scale has its own reasons
+    """For a run planned at full scale. `units`: what finish declared for each claim's values."""
+    if not unstated:
         return analysis
     shown = [
         reached

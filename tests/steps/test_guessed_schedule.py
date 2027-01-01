@@ -47,6 +47,36 @@ async def test_validation_rows_are_told_once_and_then_judged_at_reduced_scale(
     assert record["matches_paper"] is False and "validation" in record["used"]
 
 
+def test_a_validation_split_of_its_own_takes_no_training_rows() -> None:
+    own = TEST.model_copy(update={"split": "validation"})
+    schemas = [TRAIN_SCHEMA, {**TEST_SCHEMA, "split": "validation"}]
+    assert _rows_of_the_training_split(_plan(TRAIN, own), schemas) is None
+
+
+async def test_the_honest_number_after_the_hint_is_not_sent_back_to_the_planned_one(
+    store: Store, tmp_path: Path
+) -> None:
+    honest = HOLDS_OUT.replace("TRAIN_CASES = 60000", "TRAIN_CASES = 54000") + FOLDERS
+    turns = [
+        _write(HOLDS_OUT + FOLDERS), SMOKE, _finish("60000"),
+        _write(honest), SMOKE, _finish("54000"),
+    ]  # fmt: skip
+    stored, told, _ = await _run(
+        store, tmp_path, turns, 60000, 2, datasets=TWO, splits=("train", "test")
+    )
+    assert len(told) == 1 and stored["setup"][0]["used"] == "54000"
+
+
+async def test_a_run_planned_at_reduced_scale_keeps_its_own_reasons(
+    store: Store, tmp_path: Path
+) -> None:
+    raw = verdicts._results([0.90, 0.91, 0.90], [0.92, 0.93, 0.92])
+    _, events = await verdicts._verdict(store, tmp_path, raw, unstated=["learning rate"])
+    ready = next(p for p in events if isinstance(p, VerdictReadyPayload))
+    assert "Run at reduced scale: 10% of the data" in ready.explanation_md
+    assert "were chosen for this run" not in ready.explanation_md
+
+
 @pytest.mark.parametrize(
     ("unstated", "kind"),
     [

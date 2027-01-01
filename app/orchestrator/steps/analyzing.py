@@ -113,7 +113,8 @@ class AnalyzingStep:
             analysis = await self._analyze(ctx, manifest, str(execution["results_key"]))
         if analysis.exit_reason == "contract_error":
             raise P2PError(ErrorCode.CONTRACT_ERROR, analysis.problem or "results.json is invalid")
-        analysis = await self._at_scale(ctx, analysis)
+        if manifest.scale.full:  # a run planned smaller has its own reasons
+            analysis = await self._at_scale(ctx, analysis)
         key = f"runs/{ctx.run_id}/analysis_{manifest.attempt}.json"
         jobs = range(1, len(shards) + 1)
         leaves = [shard_leaf(manifest.attempt, k) for k in jobs or [None]]

@@ -221,9 +221,7 @@ class VerdictStep:
         unit = units.get(claim.id)
         if measured is None:  # declared unmeasured at finish (or not in this job)
             empty = Measurements(
-                scale=Scale.FULL
-                if manifest.scale.full and analysis.schedule in (None, "reached")
-                else Scale.REDUCED,
+                scale=Scale.FULL if manifest.scale.full and not analysis.lowered else Scale.REDUCED,
                 per_seed=[],
                 baseline_per_seed=[] if claim.claim_type is ClaimType.RELATIVE else None,
             )

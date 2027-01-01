@@ -119,8 +119,9 @@ def test_seeds_cut_by_their_deadline_lower_a_full_run_to_reduced_scale() -> None
         (
             "unknown",
             "- Run at reduced scale: no condition listed from the paper gives the training length "
-            "and the learning rate, so the script's were chosen for this run, and the paper gives "
-            "no value of a comparison model measured here to show that it was trained enough.",
+            "and the learning rate, so the script's were chosen for this run, and no comparison "
+            "model whose value the paper gives was measured well enough to show that it was "
+            "trained enough.",
         ),
         (
             "below",

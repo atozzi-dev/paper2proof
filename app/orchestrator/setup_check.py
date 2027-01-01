@@ -46,19 +46,28 @@ _TRAINING_ROWS = re.compile(
 _OTHER_ROWS = re.compile(r"synthetic|generated|simulated|augmented|pre-?train")
 
 # A-85: training by gradients, as the script's own text shows it.
-_GRADIENTS = re.compile(r"\.backward\(|\bautograd\.grad\(|Trainer\(")
-# A condition that says how long, or how fast, the model is trained. Not a schedule's shape, and
-# not another phase than the training itself.
-_OTHER_PHASE = re.compile(
-    r"warm-?\s?up|pre-?train|decay|milestone|drop|patience|diffusion|sampling"
+_GRADIENTS = re.compile(
+    r"\bbackward\b|\bautograd\b|\btorch\.func\b|\boptim\b|Trainer\b|\bGradientTape\b"
+    r"|\bvalue_and_grad\b"
 )
-_LENGTH = re.compile(
-    r"\bepochs?\b|^(?:number of )?(?:steps|iterations)\b"
-    r"|\b(?:train(?:ing)?|gradient|optimi[sz](?:ation|er)|sgd) "
-    r"(?:steps|iterations|updates|length|time|duration)\b"
+_VALUE = r"[~≈]? ?\.?\d"  # a number the text starts with
+_RATE_WORDS = r"(?:learning[ -]rate|\blr\b)"
+_RATE_STATED = re.compile(rf"{_RATE_WORDS}s? ?(?:of|=|:|is)? ?{_VALUE}")
+# The shape of its schedule or one of its ends: not the learning rate itself.
+_RATE_SHAPE = re.compile(
+    rf"{_RATE_WORDS} (?:decay|schedul|warm|drop|milestone|factor|anneal|step)"
+    rf"|(?:decay|warm-?\s?up|final|end|min|minimum|max|maximum)(?: of)?(?: the)? {_RATE_WORDS}"
 )
-_RATE = re.compile(r"\blearning[ -]rate\b|\blr\b|\bstep[ -]size\b")
 _NO_RATE = re.compile(r"\bl-?bfgs\b")
+_UNITS = r"(?:epochs?|iterations?|steps?|updates|timesteps)"
+_LENGTH_NAME = re.compile(rf"\b{_UNITS}\b|\btrain(?:ing)? (?:length|time|duration)\b")
+_LENGTH_STATED = re.compile(rf"\d ?[km]? (?:(?:training|gradient|optimi[sz]\w+) )?{_UNITS}\b")
+# Another phase or another loop than the training, or a rhythm inside it.
+_OTHER_LOOP = re.compile(
+    r"warm-?\s?up|pre-?train|decay|milestone|drop|patience|interval|eval|inference|sampling"
+    r"|diffusion (?!training)|attack|\bpgd\b|langevin|solver|\bode\b|\btime steps\b|\blocal\b"
+    r"|\binner\b|rollout|unroll|\bper (?:epoch|step)\b|\bevery\b|\bstep[ -]size\b"
+)
 
 
 class Declared(NamedTuple):
@@ -405,19 +414,29 @@ def unstated_schedule(items: Sequence[SetupItem], sources: Mapping[str, str]) ->
     when nothing in the workspace's own code is trained that way."""
     if not any(_GRADIENTS.search(code) for code in sources.values()):
         return []
-    texts = [
-        text
-        for item in items
-        if not _OTHER_PHASE.search(clean(item.name).casefold())
-        for text in [f"{clean(item.name)} {clean(item.paper)}".casefold()]
-    ]
-    numbered = [text for text in texts if re.search(r"\d", text)]
+    stated = [(clean(i.name).casefold(), clean(i.paper).casefold()) for i in items]
     missing = []
-    if not any(_LENGTH.search(text) for text in numbered):
+    if not any(_gives_length(name, paper) for name, paper in stated):
         missing.append(TRAINING_LENGTH)
-    if not any(_RATE.search(t) for t in numbered) and not any(_NO_RATE.search(t) for t in texts):
+    if not any(_gives_rate(name, paper) for name, paper in stated):
         missing.append(LEARNING_RATE)
     return missing
+
+
+def _gives_length(name: str, paper: str) -> bool:
+    if _OTHER_LOOP.search(name) or _RATE_SHAPE.search(name):
+        return False
+    named = _LENGTH_NAME.search(name) and re.match(_VALUE, paper)
+    return bool(named or _LENGTH_STATED.search(paper))
+
+
+def _gives_rate(name: str, paper: str) -> bool:
+    if _NO_RATE.search(f"{name} {paper}"):
+        return True  # a line search finds the step
+    if _RATE_SHAPE.search(name) or re.search("pre-?train", name):
+        return False
+    named = re.search(_RATE_WORDS, name) and re.match(_VALUE, paper)
+    return bool(named or _RATE_STATED.search(paper))
 
 
 def _matches_paper(item: SetupItem, declared: Declared) -> bool:
