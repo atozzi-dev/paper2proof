@@ -5,6 +5,7 @@ the Planner made up is caught before any provisioning or GPU work."""
 
 import hashlib
 import json
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 from urllib.parse import quote
@@ -13,7 +14,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from app.discovery.hf_papers import CACHE_TTL, HF_API, HfUnavailable
-from app.domain.discovery import DEFAULT_SPLIT, MAX_SPLITS_BYTES
+from app.domain.discovery import DEFAULT_SPLIT, HF_SPLIT, MAX_SPLITS_BYTES
 from app.domain.models import DatasetReq
 from app.ingestion.arxiv import USER_AGENT
 from app.storage.store import Store
@@ -22,6 +23,10 @@ MAX_INFO_BYTES = 8 * 2**20  # a dataset with tens of thousands of files: treated
 CACHE_PROVIDER = "hf_dataset"
 
 Info = dict[str, Any]
+MAX_SPLIT_FILES, MAX_NAMED_SPLITS = 5_000, 12  # of a dataset whose splits are looked for
+USUAL_SPLITS = ("train", "validation", "test")
+_SHARD = re.compile(r"-\d+(?:-of-\d+)?(?:-[0-9a-f]{16})?$")
+_FOLDERS = frozenset({"data", "default", "plain_text"})  # usual folders that are no split
 RunCpu = Callable[[Callable[[bytes], Info], bytes], Awaitable[Info]]
 
 
@@ -157,6 +162,24 @@ def _problems(info: Info | None, reqs: Sequence[DatasetReq]) -> list[str | None]
     return found
 
 
+def fetchable_splits(info: Info | None) -> list[str]:
+    """The splits of a dataset the provisioner can fetch, as its files name them: a folder, or
+    `<split>.parquet` / `<split>-00000-of-00001.parquet`."""
+    files = (info or {}).get("files")
+    if not isinstance(files, dict) or len(files) > MAX_SPLIT_FILES:
+        return []  # this runs on the event loop: bounded
+    named: dict[str, None] = {}
+    for name in files:
+        *folders, file = name.split("/")
+        stem = file.removesuffix(".parquet")
+        named |= dict.fromkeys([_SHARD.sub("", stem), *reversed(folders[-2:])])
+    usual = [s for s in USUAL_SPLITS if s in named]
+    splits = usual or [s for s in named if s not in _FOLDERS and HF_SPLIT.fullmatch(s)]
+    if len(splits) > MAX_NAMED_SPLITS:  # names of files, not of splits
+        return []
+    return [s for s in splits if _problem(info, DatasetReq(kind="hf", id="x", split=s)) is None]
+
+
 async def _inline(fn: Callable[[bytes], Info], body: bytes) -> Info:
     return fn(body)
 
@@ -166,7 +189,9 @@ class HfDatasets:
         self._store = store
         self._http = http
 
-    async def _fetch(self, url: str, run_cpu: RunCpu) -> Info | None:
+    async def fetch(
+        self, url: str, run_cpu: RunCpu | None, parse: Callable[[bytes], Info]
+    ) -> Info | None:
         """GET with a byte cap; None for any non-200 but an outage (HF answers 401 for a
         repository that does not exist). An outage raises HfUnavailable, never cached."""
         client = self._http or httpx.AsyncClient(timeout=30)
@@ -186,16 +211,16 @@ class HfDatasets:
         finally:
             if self._http is None:
                 await client.aclose()
-        return await run_cpu(summarize, bytes(body))
+        return await (run_cpu or _inline)(parse, bytes(body))
 
-    async def _info(self, dataset_id: str, run_cpu: RunCpu) -> Info | None:
+    async def info(self, dataset_id: str, run_cpu: RunCpu | None) -> Info | None:
         url = info_url(dataset_id)
         key = hashlib.sha256(url.encode()).hexdigest()
         hit = await self._store.cache_get(CACHE_PROVIDER, key, max_age=CACHE_TTL)
         if hit is not None:
             cached: Info | None = hit.get("info")
             return cached
-        info = await self._fetch(url, run_cpu)
+        info = await self.fetch(url, run_cpu, summarize)
         await self._store.cache_put(CACHE_PROVIDER, key, {"info": info})
         return info
 
@@ -207,7 +232,7 @@ class HfDatasets:
         for ident in dict.fromkeys(req.id for req in datasets):
             of = [i for i, req in enumerate(datasets) if req.id == ident]
             try:
-                info = await self._info(ident, run_cpu or _inline)
+                info = await self.info(ident, run_cpu)
             except HfUnavailable:
                 unchecked.append(ident)
                 continue

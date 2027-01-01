@@ -128,8 +128,14 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
 - Input is an **arXiv ID only**: no URLs, no PDF uploads, no other preprint servers.
 - **Datasets** come with scikit-learn, are generated in the script, or are Hugging Face parquet
   files, with a size cap. The experiment runs offline, so nothing else can be downloaded. A plan
-  that needs other data is re-planned once, then runs without it and says so
-  (`DATASET_UNAVAILABLE`).
+  that needs other data is re-planned once; then the claims on that data leave it
+  (`CLAIM_WITHOUT_DATA`), and a run with no claim left ends before anything is run.
+  - Before it plans, the Planner sees the datasets Hugging Face has **under the names the claims
+    give**. Such a copy is published by anyone: code checks that it can be fetched and compares
+    its rows with the size the paper states as N. Nothing proves it is the paper's data, and the
+    plan's notes say so.
+  - A claim of the paper that was not selected may be tested in place of one without data. The
+    plan's notes and a warning name both.
   - A plan has **at most two splits of a dataset**, usually the training and the test split,
     each fetched into its own folder. Validation rows come out of the training split. The
     Planner decides which splits to list. When it lists one and the paper evaluates on another,
