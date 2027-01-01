@@ -439,7 +439,8 @@ def test_a_disk_warning_opens_one_issue(
     tmp_path: Path, ready: str, open_issue: str, expected: str | None
 ) -> None:
     job = _job("smoke-cron.yml", "disk")
-    assert job["needs"] == "smoke" and "if" not in job
+    assert job["needs"] == "smoke" and "disk" in _job("smoke-cron.yml", "report")["needs"]
+    assert "!cancelled()" in job["if"]  # also when the smoke failed
     run = str(_steps(job)[0]["run"])
     fakes = (
         f"curl() {{ printf '%s' '{ready}'; }}\n"

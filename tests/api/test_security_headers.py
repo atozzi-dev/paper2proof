@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -66,6 +67,14 @@ async def test_readyz_answers_when_the_disk_cannot_be_read(
         raise OSError("no such device")
 
     monkeypatch.setattr("app.api.main.shutil.disk_usage", broken)
+    assert (await client.get("/readyz")).json()["warnings"] == []
+
+
+async def test_readyz_does_not_wait_for_a_busy_thread_pool(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.api.main.DISK_WAIT_S", 0.01)
+    monkeypatch.setattr("app.api.main._disk_filling", lambda database: time.sleep(0.5))
     assert (await client.get("/readyz")).json()["warnings"] == []
 
 

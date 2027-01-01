@@ -75,7 +75,7 @@ jobs:
 
   report:
     name: open or update the failure issue
-    needs: smoke
+    needs: [smoke, disk] # a disk check that breaks is reported too
     if: failure()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -104,6 +104,7 @@ jobs:
   disk:
     name: open or update the disk issue
     needs: smoke
+    if: ${{ !cancelled() && needs.smoke.outputs.url != '' }} # also when the service is not ready
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -116,7 +117,11 @@ jobs:
           P2P_API_URL: ${{ needs.smoke.outputs.url }}
         run: |
           set -euo pipefail
-          ready=$(curl -fsS --proto =https --max-time 20 "$P2P_API_URL/readyz")
+          # no -f: a 503 lists the warnings too; anything that is not JSON fails the job
+          ready=$(curl -sS --proto =https --max-time 20 --retry 3 --retry-delay 20 \
+            --retry-all-errors "$P2P_API_URL/readyz")
+          jq -e 'has("warnings")' <<< "$ready" > /dev/null \
+            || echo "::warning::this release does not report warnings: the disk was not checked"
           full=$(jq -r '(.warnings // []) | index("disk") != null' <<< "$ready")
           [ "$full" = true ] || { echo "no disk warning"; exit 0; }
           title="The server's disk is over 85% full"
