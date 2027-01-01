@@ -28,6 +28,10 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
 - **A method exactly equal to its baseline at every seed** is **Inconclusive**
   (`IDENTICAL_VALUES`), unless the paper claims a tie: two trained models never agree to the
   last digit, so the script compared a model with itself or measured nothing.
+- **A claim that the method is worse than its baseline** is judged in that direction. If we
+  measure the method better instead, the verdict is **Inconclusive** (`BETTER_THAN_CLAIMED`),
+  never an accusation. A method our script implements badly is worse too, so such a claim can
+  be reproduced for the wrong reason.
 - **Reduced scale.** Most papers train longer than a 30-minute budget allows, so most runs
   are at reduced scale. A relative claim ("A beats B by 1.7 points") can then be
   *Reproduced at reduced scale*. An absolute number ("94.1% top-1") cannot: it is

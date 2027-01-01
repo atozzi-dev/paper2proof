@@ -25,6 +25,10 @@ _REASON_NOTES: dict[ReasonCode | None, str] = {  # reasons their name alone does
         "The method was clearly better than the baseline, while the paper claims a tie: nothing "
         "to hold against the paper."
     ),
+    ReasonCode.BETTER_THAN_CLAIMED: (
+        "The claim, as extracted, says the method is worse than the baseline, and we measured it "
+        "better: nothing to hold against the paper."
+    ),
 }
 _SEP = r"[\s_-]+"
 _MENTIONS = [  # longest first: each match is removed before the shorter patterns run

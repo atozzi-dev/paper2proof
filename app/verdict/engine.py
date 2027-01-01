@@ -90,6 +90,14 @@ def is_tie(claim: Claim) -> bool:
     return claim.claim_type is ClaimType.RELATIVE and claim.claimed_delta == 0
 
 
+def is_loss(claim: Claim) -> bool:
+    """The claim, as extracted, says the method is worse than its baseline (A-79)."""
+    delta = claim.claimed_delta
+    if claim.claim_type is not ClaimType.RELATIVE or delta is None or delta == 0:
+        return False
+    return (delta > 0) != claim.higher_is_better
+
+
 def _tie_band(claim: Claim, cfg: VerdictConfig) -> float | None:
     """How far apart two tied values may be, in the paper's own unit. None when the paper gives
     no value: neither the unit nor the size of a gap that matters is known."""
@@ -138,7 +146,9 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
         return _inconclusive(ReasonCode.RUNTIME_ERROR, n)
 
     # Normalize direction: after this, higher is better everywhere.
-    sign = 1.0 if claim.higher_is_better else -1.0
+    # A claimed loss is judged in the paper's direction: after this, positive is what it says.
+    loss = is_loss(claim)
+    sign = 1.0 if claim.higher_is_better != loss else -1.0
     if claim.claim_type is ClaimType.RELATIVE and base is not None:
         values = [sign * x - sign * b for x, b in zip(measurements.per_seed, base, strict=True)]
     else:
@@ -180,6 +190,8 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
         elif ci_low > 0 and mean >= cfg.rho * delta:
             kind = VerdictKind.REPRODUCED if full else VerdictKind.REPRODUCED_AT_REDUCED_SCALE
             reason = None
+        elif ci_high <= 0 and loss:  # better than the paper says: nothing to accuse it of
+            kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.BETTER_THAN_CLAIMED
         elif ci_high <= 0:
             kind = VerdictKind.NOT_REPRODUCED if full else VerdictKind.INCONCLUSIVE
             reason = None if full else ReasonCode.REDUCED_SCALE_CONTRADICTS

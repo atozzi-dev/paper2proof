@@ -45,7 +45,10 @@ function verdictFigures(claim: Claim | null, v: Verdict): Figure[] {
   } else if (tie !== undefined) {
     out.push({ label: overridden ? 'Threshold' : 'Largest gap', value: `±${fmtNum(tie)}` })
   } else if (rho !== undefined && delta !== undefined) {
-    out.push({ label: overridden ? 'Threshold' : 'Gain needed', value: `${lower ? '≤' : '≥'} ${fmtNum(rho * delta)}` })
+    // the paper's own direction: it may say its method is worse (a claimed loss)
+    const down = delta === 0 ? lower : delta < 0
+    const needed = claim !== null && down !== lower ? 'Loss needed' : 'Gain needed'
+    out.push({ label: overridden ? 'Threshold' : needed, value: `${down ? '≤' : '≥'} ${fmtNum(rho * delta)}` })
   }
   return out
 }

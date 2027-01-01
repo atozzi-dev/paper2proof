@@ -211,12 +211,12 @@ describe('CiBandChart', () => {
     expect(svg).toHaveAccessibleName(/a mean change of at most -0\.0085, with the whole interval below 0/)
   })
 
-  it('never shades a gain the rule cannot accept: the whole interval must clear zero', () => {
-    // a lower-is-better claim whose gain came out with the wrong sign: +0.5, so rho x delta = +0.25
+  it('never shades across zero: the whole interval must clear it', () => {
+    // a lower-is-better claim with a positive difference: judged as the loss it states (A-79)
     const lower = { ...claimRel, higher_is_better: false, claimed_delta: 0.5 }
     const v = { ...reproduced, kind: 'NOT_REPRODUCED' as const, mean: 0.1, ci_low: 0.08, ci_high: 0.12, tolerance: { rho: 0.5, delta: 0.5 } }
     const spec = chartSpec(lower, v)
-    expect(spec?.zone?.to).toBe(0)
+    expect(spec?.zone).toMatchObject({ from: 0.25, to: null })
   })
 
   it('says threshold, not "counts as reproduced", when a reason overrides the comparison', () => {
@@ -225,6 +225,21 @@ describe('CiBandChart', () => {
     const svg = container.querySelector('svg') as SVGElement
     expect(svg).not.toHaveTextContent('counts as reproduced')
     expect(svg).toHaveTextContent('≥ 0.9222 would count at full scale')
+  })
+
+  it('asks for a loss when the paper says its method is worse (A-79)', () => {
+    const claim = { ...claimRel, higher_is_better: true, claimed_delta: -2 }
+    const v = { ...reproduced, mean: -2.1, ci_low: -2.5, ci_high: -1.7, tolerance: { rho: 0.5, delta: -2 } }
+    const spec = chartSpec(claim, v)
+    expect(spec?.zone).toEqual({ from: null, to: -1, text: '≤ -1 needed' })
+    expect(spec?.label).toContain('at most -1, with the whole interval below 0')
+    const { unmount } = render(<VerdictFigures claim={claim} verdict={v} />)
+    expect(screen.getByText('Loss needed')).toBeInTheDocument()
+    expect(screen.getByText('≤ -1')).toBeInTheDocument()
+    unmount()
+    const errors = { ...claimRel, higher_is_better: false, claimed_delta: 7 }
+    const more = { ...v, mean: 7, ci_low: 5, ci_high: 9, tolerance: { rho: 0.5, delta: 7 } }
+    expect(chartSpec(errors, more)?.zone).toEqual({ from: 3.5, to: null, text: '≥ 3.5 needed' })
   })
 
   it('draws no paper value for a claim that only says "better than"', () => {

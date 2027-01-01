@@ -10,6 +10,7 @@ from app.domain.models import (
     ClaimType,
     ErrorCode,
     Measurements,
+    ReasonCode,
     Scale,
     StepName,
     VerdictKind,
@@ -287,7 +288,7 @@ def _comparison(text: str, delta: float, *, higher_is_better: bool, metric: str)
 def test_the_prompts_delta_sign_is_the_one_the_verdict_engine_reads() -> None:
     """method - baseline as reported: a better method on a lower-is-better metric has a negative
     delta, and decide() holds the run to its size (docs/specs/verdict-engine.md). With the sign
-    flipped, a much smaller gain than claimed would pass."""
+    flipped the claim reads as a loss (A-79), which no gain reproduces."""
     body = load_prompt(READER_PROMPT).body
     assert "0.2695" in body and "0.2730" in body and "claimed_delta -0.0035" in body
     claim = _comparison(
@@ -306,7 +307,8 @@ def test_the_prompts_delta_sign_is_the_one_the_verdict_engine_reads() -> None:
     )
     assert decide(claim, tiny_gain, cfg).kind is VerdictKind.INCONCLUSIVE
     flipped = claim.model_copy(update={"claimed_delta": 0.0035})
-    assert decide(flipped, tiny_gain, cfg).kind is VerdictKind.REPRODUCED_AT_REDUCED_SCALE
+    for gain in (tiny_gain, as_claimed):
+        assert decide(flipped, gain, cfg).reason is ReasonCode.BETTER_THAN_CLAIMED
 
 
 def test_a_computed_percent_comparison_states_its_delta_with_the_unit() -> None:

@@ -24,7 +24,8 @@ const signed = (x: number) => (x > 0 ? `+${fmtNum(x)}` : fmtNum(x))
 /** What to draw, as docs/specs/verdict-engine.md decides (numbers in the metric's own direction):
  * ABSOLUTE compares our mean with the reported value minus the tolerance (one-sided);
  * a claimed tie needs the whole interval of the per-seed difference within ± the tolerance;
- * RELATIVE needs the whole interval of the per-seed difference past 0 and a mean of ρ·Δ or more.
+ * RELATIVE needs the whole interval of the per-seed difference past 0, on the side the paper
+ * claims, and a mean of ρ·Δ or more.
  * When the verdict carries a reason, the reason decided it: the zone is only a threshold then. */
 export function chartSpec(claim: Claim | null, v: Verdict): ChartSpec | null {
   if (v.ci_low === null || v.ci_high === null || v.mean === null) return null
@@ -55,17 +56,18 @@ export function chartSpec(claim: Claim | null, v: Verdict): ChartSpec | null {
   }
   if (rho !== undefined && delta !== undefined) {
     const needed = rho * delta
-    // The whole interval must clear zero too, so the zone never starts on the wrong side of it.
-    const edge = lower ? Math.min(0, needed) : Math.max(0, needed)
+    // The paper's own direction (it may say its method is worse: a claimed loss), so the zone
+    // never starts on the wrong side of zero, which the whole interval must clear too.
+    const down = delta === 0 ? lower : delta < 0
     const just = claim !== null && (claim.claimed_delta === null || claim.claimed_delta === undefined)
     const base = claim?.baseline_name ?? 'the baseline'
     return {
-      zone: { from: lower ? null : edge, to: lower ? edge : null, text: `${at} ${fmtNum(needed)} ${overridden ? 'was the threshold' : 'needed'}` },
+      zone: { from: down ? null : needed, to: down ? needed : null, text: `${down ? '≤' : '≥'} ${fmtNum(needed)} ${overridden ? 'was the threshold' : 'needed'}` },
       paper: just ? null : { at: delta, text: `paper ${signed(delta)}` },
       zero: true,
       label:
         `${ci} of the per-seed difference vs ${base}; ` +
-        (lower
+        (down
           ? `needs a mean change of at most ${fmtNum(needed)}, with the whole interval below 0`
           : `needs a mean gain of at least ${fmtNum(needed)}, with the whole interval above 0`) +
         (just ? ' (the paper claims only that it is better)' : ` (ρ ${fmtNum(rho)} × claimed ${fmtNum(delta)})`),

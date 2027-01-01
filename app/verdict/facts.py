@@ -10,7 +10,7 @@ claim the mean and CI are of method minus baseline, and `claimed_delta` is on th
 scale (a lower-is-better reduction is stored negative)."""
 
 from app.domain.models import Claim, ClaimType, ReasonCode, Verdict
-from app.verdict.engine import is_tie
+from app.verdict.engine import is_loss, is_tie
 from app.verdict.scale import MetricUnit, ScaleNote
 
 _DIGITS = range(4, 10)  # significant digits: the fewest that keep different numbers apart
@@ -114,7 +114,7 @@ def _measured(claim: Claim, verdict: Verdict, relative: bool, confidence: float)
         f"{confidence:.0%} CI {shown_low} to {shown_high}."
     )
     if relative:
-        text += " " + _sides(claim.higher_is_better, mean, low, high, tie=is_tie(claim))
+        text += " " + _sides(claim, mean, low, high)
     if verdict.std == 0 and verdict.n_seeds >= 2:
         text += (
             f" Every seed gave the same {'difference' if relative else 'value'}, so the CI is "
@@ -123,9 +123,10 @@ def _measured(claim: Claim, verdict: Verdict, relative: bool, confidence: float)
     return text
 
 
-def _sides(higher_is_better: bool, mean: float, low: float, high: float, *, tie: bool) -> str:
+def _sides(claim: Claim, mean: float, low: float, high: float) -> str:
     """Which side the mean and the CI favour, in words (normalized: positive favours the
     method)."""
+    higher_is_better = claim.higher_is_better
     sign = 1.0 if higher_is_better else -1.0
     if mean == 0:
         average = "On average the method and the baseline were equal"
@@ -136,7 +137,7 @@ def _sides(higher_is_better: bool, mean: float, low: float, high: float, *, tie:
             f"On average the method was {'higher' if higher else 'lower'} than the baseline by "
             f"{_fmt(abs(mean))[0]}, which is {'better' if better else 'worse'}"
         )
-    if tie:  # which side of zero the CI is on is not the question
+    if is_tie(claim):  # which side of zero the CI is on is not the question
         return f"{average}."
     low_n, high_n = sorted((sign * low, sign * high))
     if low_n > 0:
@@ -144,27 +145,23 @@ def _sides(higher_is_better: bool, mean: float, low: float, high: float, *, tie:
     elif high_n < 0:
         interval = "the whole CI favours the baseline"
     else:
-        interval = "the CI reaches zero, so it does not show that the method is better"
+        side = "worse" if is_loss(claim) else "better"
+        interval = f"the CI reaches zero, so it does not show that the method is {side}"
     return f"{average}; {interval}."
 
 
 def _relative_paper(claim: Claim, verdict: Verdict) -> list[str]:
     delta = claim.claimed_delta
-    favours = delta is not None and delta != 0 and (delta > 0) == claim.higher_is_better
+    loss = is_loss(claim)
     if is_tie(claim):
         lines = ["The paper claims a tie: no difference between the method and the baseline."]
     elif delta is None:
         lines = ["The paper gives no size for the difference, only that the method is better."]
-    elif favours:
-        side = "higher" if delta > 0 else "lower"
-        lines = [
-            f"The paper claims a difference of {delta:g}: the method {side}, so better, by "
-            f"{abs(delta):g}."
-        ]
     else:
+        side, how = "higher" if delta > 0 else "lower", "worse" if loss else "better"
         lines = [
-            f"The paper's claimed difference was extracted as {delta:g}, which does not favour "
-            "the method."
+            f"The paper claims a difference of {delta:g}: the method {side}, so {how}, by "
+            f"{abs(delta):g}."
         ]
     rho, band = verdict.tolerance.get("rho"), verdict.tolerance.get("tie")
     if band is not None:
@@ -177,14 +174,19 @@ def _relative_paper(claim: Claim, verdict: Verdict) -> list[str]:
             )
     elif rho is None:  # decided before any comparison (too few seeds, no baseline)
         return lines
-    elif favours and delta is not None:
-        bound = "higher" if claim.higher_is_better else "lower"
+    elif delta is not None:
+        bound, winner = "higher" if delta > 0 else "lower", "baseline" if loss else "method"
         lines.append(
-            "The verdict code needs the whole CI to favour the method and a mean difference of "
+            f"The verdict code needs the whole CI to favour the {winner} and a mean difference of "
             f"{_fmt(rho * delta)[0]} or {bound} ({rho:.0%} of the claimed one)."
         )
     else:
         lines.append("The verdict code needs the whole CI to favour the method.")
+    if verdict.reason is ReasonCode.BETTER_THAN_CLAIMED:
+        lines.append(
+            "The method was measured better than the baseline, while the claim says it is worse, "
+            "so nothing counts against the paper."
+        )
     if verdict.reason is ReasonCode.IDENTICAL_VALUES:
         lines.append(
             "The method and the baseline gave exactly the same value at every seed, so the "
