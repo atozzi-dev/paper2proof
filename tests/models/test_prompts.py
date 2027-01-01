@@ -36,7 +36,7 @@ def test_the_coder_is_told_to_stop_training_at_the_seed_deadline() -> None:
     assert "`$P2P_SEED_DEADLINE`" in text
     assert "stop training, evaluate on the test data as usual and write metrics.json" in text
     assert "never wait for the deadline" in text
-    assert "(deadline - time.time()) / models_left" in text  # A-88: each model gets its share
+    assert "(deadline - time.time()) * work / work_left" in text  # A-88: each model gets its share
     assert "also always holds `p2p/schedule_fraction`" in text  # never judge a short run as full
     cpu = " ".join(load_prompt("coder_hardware_cpu").body.split())
     assert "`$P2P_SEED_DEADLINE`" in cpu

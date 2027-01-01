@@ -156,3 +156,87 @@ def test_following_the_deadline_is_bounded() -> None:
     start = time.perf_counter()
     shared_deadline({"train.py": (code + "    f0(d3000)\n").encode()})
     assert time.perf_counter() - start < 5
+
+
+_SPLIT = "time.time() + (deadline - time.time()) / left"
+
+
+@pytest.mark.parametrize(
+    ("lines", "before"),
+    [
+        (["for left in LEFT:", f"    train(m, 9, min(deadline, {_SPLIT}))"], ""),
+        (
+            ["run(a, deadline, 2)", "run(b, deadline, 1)"],
+            f"def run(m, deadline, left):\n    train(m, 9, {_SPLIT})\n"
+            "    for x in y:\n        x()\n",
+        ),
+        (
+            ["run(a, deadline, 2)", "run(b, deadline, 1)"],
+            "def run(m, deadline, left):\n    allowed = (deadline - time.time()) / left\n"
+            "    start = time.time()\n    while time.time() - start < allowed:\n        m.step()\n",
+        ),
+        (
+            [
+                "full = deadline",
+                "for left in LEFT:",
+                "    now = time.time()",
+                "    deadline = now + (full - now) / left",
+                "    train(m, 9, deadline)",
+            ],
+            "",
+        ),
+        (
+            ["train(a, 9, share(deadline, 2))", "train(b, 9, share(deadline, 1))"],
+            "def share(deadline, left):\n    if deadline is None:\n        return deadline\n"
+            f"    return {_SPLIT}\n",
+        ),
+        (["for epoch in tqdm(range(50)):", "    train(a, 1, deadline)"], ""),
+        (["for xb, yb in loader:", "    train(a, 1, deadline)"], ""),
+        (
+            ["train(a, 9, deadline)", "evaluate(a, deadline)"],
+            "def evaluate(m, deadline):\n    for x in y:\n        m(x)\n",
+        ),
+    ],
+    ids=["min", "callee", "callee-budget", "same-name", "helper", "tqdm", "batches", "evaluation"],
+)
+def test_right_scripts_the_review_found_are_left_alone(lines: list[str], before: str) -> None:
+    assert _shared(*lines, before=before) is None
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "def fit_one(m):\n    while time.time() < DEADLINE:\n        m.step()\n",
+        "def limit():\n    return DEADLINE\n"
+        "def fit_one(m):\n    while time.time() < limit():\n        m.step()\n",
+        "def expired():\n    return time.time() > DEADLINE\n"
+        "def fit_one(m):\n    while not expired():\n        m.step()\n",
+        "def fit_one(m):\n    train(m, 9, DEADLINE)\n",
+    ],
+    ids=["module-name", "getter", "expired", "thin-wrapper"],
+)
+def test_a_deadline_the_training_finds_by_itself_is_followed(before: str) -> None:
+    top = 'DEADLINE = float(os.environ["P2P_SEED_DEADLINE"])\n'
+    assert _shared("fit_one(a)", "fit_one(b)", before=top + before, read="def main():\n")
+    assert _shared("fit_one(a)", before=top + before, read="def main():\n") is None
+
+
+def test_rounds_sized_from_the_time_left_still_take_all_of_it() -> None:
+    """EBM and KAN in production: the division is by the time of a round, not by the models."""
+    sized = "def sized(m, deadline):\n    per_round = 2\n"
+    sized += "    for _ in range(int((deadline - time.time()) / per_round)):\n        m.step()\n"
+    sized += "        if time.time() + 1.2 * per_round > deadline:\n            break\n"
+    assert _shared("sized(a, deadline)", "sized(b, deadline)", before=sized)
+
+
+def test_many_parameters_times_many_calls_stay_quick() -> None:
+    """The review's case: 36 KB held a worker for 19 s."""
+    params = ", ".join(f"a{i}" for i in range(3000))
+    calls = "    f(d)\n" * 3000
+    chain = "".join(f"    d{i} = d{i + 1}\n" for i in range(11)) + "    d11 = d\n"
+    code = f"import os\ndef f({params}):\n    pass\n"
+    code += 'def main():\n    d = os.environ["P2P_SEED_DEADLINE"]\n'
+    start = time.perf_counter()
+    shared_deadline({"train.py": (code + calls + chain).encode()})
+    assert time.perf_counter() - start < 2
+    assert shared_deadline({"train.py": b"P2P_SEED_DEADLINE\n" + b"# x\n" * 50_000}) is None

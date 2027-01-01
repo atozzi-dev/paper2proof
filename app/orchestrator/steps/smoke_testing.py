@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import re
 import warnings
@@ -118,6 +119,8 @@ from app.storage.artifacts import ArtifactStore
 from app.verdict.calibration import SCHEDULE_PARTS
 from app.verdict.limitations import review_line, setup_line
 from app.verdict.scale import unit_mismatch
+
+logger = logging.getLogger(__name__)
 
 SMOKE_TIMEOUT_S = 150
 SEARCH_LIMIT = 5
@@ -914,19 +917,26 @@ class SmokeTestingStep:
             state.deadline_accepted = True
         if not state.deadline_accepted and len(state.deadline_told) < DEADLINE_HINTS:
             shared = None
-            with contextlib.suppress(TimeoutError):  # a hint, never a reason to fail the run
-                shared = await ctx.run_cpu(shared_deadline, ws.files, timeout_s=10)
+            if await _budget_left(ctx) >= FINISH_BELOW:  # the last turns are for finishing
+                try:
+                    shared = await ctx.run_cpu(shared_deadline, ws.files, timeout_s=10)
+                except Exception as exc:  # a hint, never a reason to fail the run
+                    logger.warning("shared_deadline_check_failed: %s", type(exc).__name__)
+                    state.deadline_accepted = True  # nor to hold a worker again
             if shared is not None:  # 16 of 17 production scripts; one baseline never trained
+                again = bool(state.deadline_told)
                 state.deadline_told.append(sha)
                 raise ToolError(
-                    f"workspace/{shared} is the first of several trainings that run one after "
-                    "another with the same deadline: the first can take all the time, and the "
-                    "last model is then measured without training. Give each model its share of "
-                    "the time left, computed just before it trains: `end = time.time() + "
-                    "(deadline - time.time()) / models_left`, where models_left counts this one "
-                    "(a bigger model may get more), and pass `end` instead. If the models do "
-                    "share the time already, call run_smoke again unchanged (no smoke run was "
-                    "spent)"
+                    f"workspace/{shared} "
+                    + ("still looks like" if again else "is")
+                    + " the first of several trainings that run one after another with the same "
+                    "deadline: the first can take all the time, and the last model is then "
+                    "measured without training. Give each model its share of the time left, in "
+                    "proportion to its planned work, computed just before it trains: when the "
+                    "deadline is set, `end = time.time() + (deadline - time.time()) * work / "
+                    "work_left`, where work_left counts this model and those after it, and pass "
+                    "`end` instead. If the models share the time already, do not divide it "
+                    "again: call run_smoke again unchanged (no smoke run was spent)"
                 )
         unread = {k: v for k, v in splits.items() if k not in state.splits_accepted}
         mixed = await _mixed_splits(ctx, ws, unread)

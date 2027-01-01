@@ -247,11 +247,15 @@ def hand_written_gradients(files: dict[str, bytes]) -> str | None:
 
 
 _DEADLINE = "P2P_SEED_DEADLINE"
-_SAME_TIME = frozenset({"float", "int", "str", "min", "max", "get", "getenv"})
+_SAME_TIME = frozenset({"float", "int", "str", "get", "getenv"})
+_SHORTER = frozenset({"min", "max"})
 _SHARES = (ast.Mult, ast.Div, ast.FloorDiv)
 _FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
 _COMPREHENSION = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_EVALUATES = re.compile(r"_*(eval|evaluate|test|score|predict)(_|$)", re.IGNORECASE)
+_TURNS = re.compile(r"epoch|batch|loader|chunk|step", re.IGNORECASE)
 MAX_FOLLOWED = 12  # assignments and calls the deadline is followed through
+MAX_DEADLINE_BYTES = 100_000
 
 
 def _called(call: ast.Call) -> str:
@@ -278,26 +282,94 @@ class _Deadline:
         self.functions = {n.name: n for n in ast.walk(tree) if isinstance(n, _FUNCTION)}
         self.scopes: list[ast.AST] = [tree, *self.functions.values()]
         self.own = {id(scope): _own(scope) for scope in self.scopes}
+        self.positional: dict[int, list[str]] = {id(tree): []}
+        self.params: dict[int, set[str]] = {id(tree): set()}
+        for f in self.functions.values():
+            names = [a.arg for a in (*f.args.posonlyargs, *f.args.args)]
+            self.positional[id(f)] = names[names[:1] == ["self"] :]
+            self.params[id(f)] = {*names, *(a.arg for a in f.args.kwonlyargs)}
+        self.apart: dict[int, set[str]] = {id(scope): set() for scope in self.scopes}
+        self.sharing: set[str] = set()  # functions that share the time out themselves
+        self._follow_all()
+        if self._find_shares():  # a name given a share somewhere no longer counts
+            self._follow_all()
+        self._find_trainings()
+
+    def _follow_all(self) -> None:
         self.names: dict[int, set[str]] = {id(scope): set() for scope in self.scopes}
         self.givers: set[str] = set()  # functions that return it
-        # functions that loop or call fit: one call of theirs is a training
-        self.trains = {
-            name
-            for name, f in self.functions.items()
-            if any(
-                isinstance(n, ast.For | ast.While)
-                or (isinstance(n, ast.Call) and _called(n) == "fit")
-                for n in self.own[id(f)]
-            )
-        }
-        self.reads = {  # functions that take it from the environment themselves
-            name
-            for name, f in self.functions.items()
-            if any(isinstance(n, ast.Constant) and n.value == _DEADLINE for n in self.own[id(f)])
-        }
         for _ in range(MAX_FOLLOWED):
             if not self._follow():
                 break
+
+    def _find_shares(self) -> bool:
+        """Where the deadline is divided: `time.time() + (deadline - time.time()) / left`, or a
+        time left divided by a parameter. Not a time left divided by the time of one round."""
+        for scope in self.scopes:
+            for node in self.own[id(scope)]:
+                if (
+                    isinstance(node, ast.Assign | ast.AnnAssign)
+                    and node.value is not None
+                    and any(self._new_end(n, scope) for n in ast.walk(node.value))
+                ):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    self.apart[id(scope)].update(t.id for t in targets if isinstance(t, ast.Name))
+                if self._new_end(node, scope) or self._share(node, scope, by_parameter=True):
+                    self.sharing.add(getattr(scope, "name", ""))
+        return bool(self.sharing)
+
+    def _share(self, node: ast.AST, scope: ast.AST, *, by_parameter: bool = False) -> bool:
+        if not (isinstance(node, ast.BinOp) and isinstance(node.op, _SHARES)):
+            return False
+        sides = [(node.left, node.right)]
+        if isinstance(node.op, ast.Mult):
+            sides.append((node.right, node.left))
+        return any(
+            self.holds(whole, scope)
+            and (
+                not by_parameter
+                or any(
+                    isinstance(n, ast.Name) and n.id in self.params[id(scope)]
+                    for n in ast.walk(part)
+                )
+            )
+            for whole, part in sides
+        )
+
+    def _new_end(self, node: ast.AST, scope: ast.AST) -> bool:
+        """A point in time made from a share of the time left."""
+        return (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Add)
+            and (self._share(node.left, scope) or self._share(node.right, scope))
+        )
+
+    def _find_trainings(self) -> None:
+        """`trains`: functions whose call is a training, as they loop or call `fit`, or call one
+        that does. `reads`: those that find the deadline by themselves."""
+        everywhere = self.names[id(self.tree)]
+        calls: dict[str, set[str]] = {}
+        self.trains: set[str] = set()
+        self.reads: set[str] = set()
+        for name, f in self.functions.items():
+            own = self.own[id(f)]
+            calls[name] = {_called(n) for n in own if isinstance(n, ast.Call)}
+            if "fit" in calls[name] or any(isinstance(n, ast.For | ast.While) for n in own):
+                self.trains.add(name)
+            outer = everywhere - self.params[id(f)]
+            if any(
+                (isinstance(n, ast.Constant) and n.value == _DEADLINE)
+                or (isinstance(n, ast.Name) and n.id in outer)
+                for n in own
+            ):
+                self.reads.add(name)
+        for _ in range(MAX_FOLLOWED):
+            size = len(self.trains) + len(self.reads)
+            self.reads |= {n for n, c in calls.items() if c & self.reads}
+            self.trains |= {n for n, c in calls.items() if c & self.trains}
+            if len(self.trains) + len(self.reads) == size:
+                break
+        self.trains -= self.sharing | {n for n in self.trains if _EVALUATES.match(n)}
 
     def holds(self, node: ast.expr | None, scope: ast.AST) -> bool:
         """Whether an expression is the deadline, or the time left to it."""
@@ -310,6 +382,8 @@ class _Deadline:
             return not shares and (self.holds(node.left, scope) or self.holds(node.right, scope))
         if isinstance(node, ast.Call):
             name = _called(node)
+            if name in _SHORTER:  # min(deadline, an end of its own)
+                return bool(node.args) and all(self.holds(a, scope) for a in node.args)
             return name in self.givers or (
                 name in _SAME_TIME and any(self.holds(a, scope) for a in node.args)
             )
@@ -319,35 +393,42 @@ class _Deadline:
             return self.holds(node.body, scope) or self.holds(node.orelse, scope)
         return False
 
-    def given(self, call: ast.Call, scope: ast.AST) -> list[tuple[int | str | None, ast.expr]]:
-        """The arguments of a call that hold it, by position or keyword."""
-        args: list[tuple[int | str | None, ast.expr]] = list(enumerate(call.args))
-        args += [(k.arg, k.value) for k in call.keywords]
-        return [(place, value) for place, value in args if self.holds(value, scope)]
+    def given(self, call: ast.Call, scope: ast.AST) -> list[int | str | None]:
+        """The places of a call's arguments that hold it: a position or a keyword."""
+        places: list[int | str | None] = [
+            i for i, value in enumerate(call.args) if self.holds(value, scope)
+        ]
+        return places + [k.arg for k in call.keywords if self.holds(k.value, scope)]
 
     def _follow(self) -> bool:
         """One more step through assignments, returns and calls; False when nothing is new."""
         before = sum(map(len, self.names.values())) + len(self.givers)
         for scope in self.scopes:
-            names = self.names[id(scope)]
+            names, apart = self.names[id(scope)], self.apart[id(scope)]
             for node in self.own[id(scope)]:
                 if isinstance(node, ast.Assign | ast.AnnAssign) and self.holds(node.value, scope):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                     names.update(t.id for t in targets if isinstance(t, ast.Name))
+                    names -= apart
                 elif isinstance(node, ast.Return) and self.holds(node.value, scope):
-                    self.givers.add(getattr(scope, "name", ""))
+                    if (name := getattr(scope, "name", "")) not in self.sharing:
+                        self.givers.add(name)
                 elif isinstance(node, ast.Call) and _called(node) in self.functions:
-                    callee = self.functions[_called(node)]
-                    params = [a.arg for a in (*callee.args.posonlyargs, *callee.args.args)]
-                    params = params[params[:1] == ["self"] :]
-                    known = {*params, *(a.arg for a in callee.args.kwonlyargs)}
-                    for place, _ in self.given(node, scope):
-                        name = place
-                        if isinstance(place, int):
-                            name = params[place] if place < len(params) else None
-                        if isinstance(name, str) and name in known:
-                            self.names[id(callee)].add(name)
+                    self._pass_on(node, scope)
         return sum(map(len, self.names.values())) + len(self.givers) > before
+
+    def _pass_on(self, call: ast.Call, scope: ast.AST) -> None:
+        places = self.given(call, scope)
+        if not places:
+            return
+        callee = id(self.functions[_called(call)])
+        positional = self.positional[callee]
+        for place in places:
+            name = place
+            if isinstance(place, int):
+                name = positional[place] if place < len(positional) else None
+            if isinstance(name, str) and name in self.params[callee] - self.apart[callee]:
+                self.names[callee].add(name)
 
     def trainings(self, node: ast.AST, scope: ast.AST) -> list[int]:
         """The lines of the trainings that run one after another under `node`, each with the
@@ -377,19 +458,21 @@ class _Deadline:
 
 
 def _in_turns(over: ast.expr) -> bool:
-    """`range(epochs)`, and not `range(len(models))`."""
-    return (
-        isinstance(over, ast.Call)
-        and _called(over) == "range"
-        and not any(isinstance(a, ast.Call) and _called(a) == "len" for a in over.args)
-    )
+    """`range(epochs)`, `tqdm(range(epochs))` or `loader`, and not `range(len(models))`."""
+    if isinstance(over, ast.Name | ast.Attribute):
+        return bool(_TURNS.search(over.id if isinstance(over, ast.Name) else over.attr))
+    if not isinstance(over, ast.Call):
+        return False
+    if _called(over) in ("range", "trange"):
+        return not any(isinstance(a, ast.Call) and _called(a) == "len" for a in over.args)
+    return bool(over.args) and _in_turns(over.args[0])
 
 
 def shared_deadline(files: dict[str, bytes]) -> str | None:
     """Where a script trains several models one after another and gives each the seed's whole
     deadline (A-88), as "path:line" of the first: that one can take all the time, and the last
     is measured untrained. A tripwire on the code, not a proof."""
-    if sum(map(len, files.values())) > MAX_BY_HAND_BYTES:  # no single experiment is this long
+    if sum(map(len, files.values())) > MAX_DEADLINE_BYTES:  # real ones are 2 to 16 KB
         return None
     for path in sorted(p for p in files if p.endswith(".py")):
         if _DEADLINE.encode() not in files[path]:
