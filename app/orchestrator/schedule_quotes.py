@@ -64,10 +64,12 @@ _NOT_RATE = re.compile(
 _RATE_END = re.compile(r"(?:warm-?\s?up|final|end|min|minimum|max|maximum)(?: of)?(?: the)? ?$")
 # A value among others, or another model's.
 _SEARCHED = re.compile(
-    r"search|\btried\b|\btry\b|\btuned?\b|\bgrid\b|\bsweep|\bswept\b|\bselect|\bchoos|\bchose"
-    r"|\bbaseline\b|\bet al\b|teacher"
+    r"search|\btried\b|\btry\b|\btuned?\b|\bgrid\b|\bsweep|\bswept\b|\bbaseline\b|\bet al\b|teacher"
+    r"|\b(?:select|choos|chose)[^.;]{0,60}\b(?:from|among|out of)\b"
 )
-_AND_ANOTHER = re.compile(r"[\s$]*(?:,|\band\b|\bor\b)?[\s$]*(?:and |or )?[\s$]*\.?\d")
+_NEXT = r"[\s$]*(?:,[\s$]*(?:(?:and|or)\b[\s$]*)?|(?:and|or)\b[\s$]*)\.?\d[\d.e-]*"
+_AND_ANOTHER = re.compile(_NEXT)
+_ONE_OF = re.compile(rf"(?:{_NEXT}){{2}}|[\s$]*,?[\s$]*or\b[\s$]*\.?\d")  # "0.1, 0.01 or 0.001"
 _LISTED = re.compile(r",|.[\s$]*,")  # from the number's last character
 _NOT_A_RATE = re.compile(rf"[\s$}}]*(?:{_UNITS}s?\b|%|\\%)")
 # A Greek letter or a "step size" is a learning rate only next to an optimizer.
@@ -138,7 +140,9 @@ def _gives_rate(line: str) -> bool:
         names = list(_RATE.finditer(before))
         if names and not other and len(before) - names[-1].end() <= _NEAR:
             name = names[-1]
-            if name[0].endswith("s") and _AND_ANOTHER.match(line, found.end()):
+            several = _AND_ANOTHER if name[0].endswith("s") else _ONE_OF
+            number = found[0].rstrip(".,")
+            if several.match(line, found.start() + len(number)):
                 start = found.end()  # "learning rates of 0.1 and 0.01"
                 continue
             if not _NOT_RATE.search(before, name.end()) and not _RATE_END.search(
