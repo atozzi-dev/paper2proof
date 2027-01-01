@@ -16,6 +16,7 @@ from app.execution.smoke import FakeSmokeExecutor
 from app.models.client import Role
 from app.models.fake import FakeModelClient
 from app.orchestrator.budget import load_budget_limits
+from app.orchestrator.steps import smoke_testing
 from app.orchestrator.steps.smoke_testing import SmokeTestingStep, _rows_of_the_only_split
 from app.storage.store import Store
 from tests.steps.conftest import RUN
@@ -82,7 +83,9 @@ async def _run(
     models = FakeModelClient(tmp_path / "m")
     smoke = FakeSmokeExecutor([PASS] * smokes)
     step = SmokeTestingStep(models, artifacts, FakeRunStorage(), lambda c, a, f: smoke)
-    result = await step.run(ctx)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(smoke_testing, "DEADLINE_HINTS", 0)  # the script has that mistake too (A-88)
+        result = await step.run(ctx)
     assert result.next is StepName.EXECUTING and result.output_ref is not None
     coder = [m for role, m in models.requests if role is Role.CODER][-1]
     errors = [str(m.content) for m in coder if m.role == "tool"]

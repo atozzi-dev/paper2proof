@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import re
 import warnings
@@ -89,6 +90,7 @@ from app.orchestrator.fsm import StepResult
 from app.orchestrator.script_checks import (
     hand_written_gradients,
     object_dtype_tests,
+    shared_deadline,
     splits_not_apart,
 )
 from app.orchestrator.setup_check import (
@@ -118,6 +120,8 @@ from app.verdict.calibration import SCHEDULE_PARTS
 from app.verdict.limitations import review_line, setup_line
 from app.verdict.scale import unit_mismatch
 
+logger = logging.getLogger(__name__)
+
 SMOKE_TIMEOUT_S = 150
 SEARCH_LIMIT = 5
 TURNS_PER_RUN = 5  # model turns allowed per smoke run in the budget
@@ -136,6 +140,7 @@ DETERMINISTIC = frozenset({"apply_patch", "write_file", "read_file"})
 # finished: the call is forced, and a finish that is refused leaves the Coder free to fix it.
 FINISH_NOW: ToolChoice = {"type": "function", "function": {"name": "finish"}}
 PASSES_BEFORE_FINISH = 3  # since the last finish
+DEADLINE_HINTS = 3  # scripts told that their trainings share one deadline (A-88)
 FINISH_BELOW = 0.2  # of the run's token or inference cap: also what the later steps need
 _MODEL_KINDS = (SpendKind.TOKENS_IN, SpendKind.TOKENS_OUT, SpendKind.INFERENCE_USD)
 # A-78: failing smoke runs (repeats refused unrun count too) a fix of the reviewer's hint may take
@@ -217,6 +222,9 @@ class _State:
         )
         self.failed_fixes = fixes if isinstance(fixes, int) and not isinstance(fixes, bool) else 0
         self.gradients_warned = False  # this attempt only: a hint, not a rule
+        # The same, for trainings that share one deadline (A-88): the workspaces told so far
+        self.deadline_told: list[str] = []
+        self.deadline_accepted = False  # sent again unchanged
         # The same, for two splits read as one (A-75): the workspace last told, and the datasets
         # whose script the Coder sent again unchanged. The finished script is checked once more.
         self.splits_told: str | None = None
@@ -905,6 +913,31 @@ class SmokeTestingStep:
                 "gradients, or this function does something else, call run_smoke again unchanged "
                 "(no smoke run was spent)"
             )
+        if state.deadline_told and state.deadline_told[-1] == sha:  # the Coder's choice
+            state.deadline_accepted = True
+        if not state.deadline_accepted and len(state.deadline_told) < DEADLINE_HINTS:
+            shared = None
+            if await _budget_left(ctx) >= FINISH_BELOW:  # the last turns are for finishing
+                try:
+                    shared = await ctx.run_cpu(shared_deadline, ws.files, timeout_s=10)
+                except Exception as exc:  # a hint, never a reason to fail the run
+                    logger.warning("shared_deadline_check_failed: %s", type(exc).__name__)
+                    state.deadline_accepted = True  # nor to hold a worker again
+            if shared is not None:  # 16 of 17 production scripts; one baseline never trained
+                again = bool(state.deadline_told)
+                state.deadline_told.append(sha)
+                raise ToolError(
+                    f"workspace/{shared} "
+                    + ("still looks like" if again else "is")
+                    + " the first of several trainings that run one after another with the same "
+                    "deadline: the first can take all the time, and the last model is then "
+                    "measured without training. Give each model its share of the time left, in "
+                    "proportion to its planned work, computed just before it trains: when the "
+                    "deadline is set, `end = time.time() + (deadline - time.time()) * work / "
+                    "work_left`, where work_left counts this model and those after it, and pass "
+                    "`end` instead. If the models share the time already, do not divide it "
+                    "again: call run_smoke again unchanged (no smoke run was spent)"
+                )
         unread = {k: v for k, v in splits.items() if k not in state.splits_accepted}
         mixed = await _mixed_splits(ctx, ws, unread)
         if mixed and state.splits_told == sha:  # sent again unchanged: the Coder's choice
