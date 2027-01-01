@@ -1,8 +1,10 @@
 """FastAPI application factory. Wiring of real services happens in app/main.py (A-14)."""
 
+import asyncio
 import logging
 import mimetypes
-from pathlib import PurePath
+import shutil
+from pathlib import Path, PurePath
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -26,6 +28,13 @@ log = logging.getLogger(__name__)
 # The UI's self-hosted fonts (process-wide, idempotent). Windows and slim images (no
 # /etc/mime.types) do not know .woff2, and under nosniff a font served as text/plain is fragile.
 mimetypes.add_type("font/woff2", ".woff2")
+DISK_WARNING = 0.85  # the used share of the database's disk that /readyz warns about (A-90)
+DISK_WAIT_S = 2.0
+
+
+def _disk_filling(database: str | None) -> bool:
+    usage = shutil.disk_usage(Path(database or ".").resolve().parent)
+    return usage.used >= DISK_WARNING * (usage.used + usage.free)  # as `df` counts it
 
 
 def create_app(state: AppState) -> FastAPI:
@@ -66,7 +75,19 @@ def create_app(state: AppState) -> FastAPI:
         except Exception:
             db_ok = False
         checks = {"db": db_ok, "models": state.models_ready, "replication": state.replication_ready}
-        body = {"checks": checks, "commit": state.settings.p2p_build_commit}  # deploy checks it
+        # a warning is not a failed check: the service still works (smoke-cron opens an issue)
+        try:  # the thread pool is shared with the uploads: never wait long for it
+            full = await asyncio.wait_for(
+                asyncio.to_thread(_disk_filling, state.store.engine.url.database), DISK_WAIT_S
+            )
+        except (OSError, TimeoutError) as exc:
+            log.warning("the disk could not be checked: %s", type(exc).__name__)
+            full = False
+        body = {
+            "checks": checks,
+            "warnings": ["disk"] if full else [],
+            "commit": state.settings.p2p_build_commit,  # deploy checks it
+        }
         return JSONResponse(body, status_code=200 if all(checks.values()) else 503)
 
     app.include_router(auth.router)

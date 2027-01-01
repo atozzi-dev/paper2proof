@@ -4,7 +4,10 @@ Nothing here talks to GitHub. actionlint (make lint) checks syntax and expressio
 check the project rules actionlint cannot know about.
 """
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +16,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
+BASH = shutil.which("bash")
 EXPECTED = ["ci.yml", "deploy.yml", "smoke-cron.yml"]
 
 SHA_PINNED = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
@@ -23,6 +27,7 @@ PERMISSION_LEVELS = {"read", "write", "none"}
 WRITE_ALLOWLIST = {
     ("deploy.yml", "deploy"): {"id-token"},
     ("smoke-cron.yml", "report"): {"issues"},
+    ("smoke-cron.yml", "disk"): {"issues"},
 }
 # Third-party scanners never share a job with the Nebius OIDC token.
 SCANNER_ACTIONS = ("aquasecurity/", "anchore/")
@@ -418,3 +423,35 @@ def test_smoke_cron_runs_every_day_with_no_step_skipped() -> None:
     steps = _steps(_job("smoke-cron.yml", "smoke"))
     assert [s for s in steps if "if" in s] == []
     assert not [s for s in steps if s.get("id") == "window"]
+
+
+@pytest.mark.skipif(not (BASH and shutil.which("jq")), reason="needs bash and jq")
+@pytest.mark.parametrize(
+    ("ready", "open_issue", "expected"),
+    [
+        ('{"checks":{},"warnings":["disk"]}', "", "issue create"),
+        ('{"checks":{},"warnings":["disk"]}', "7", "issue comment 7"),
+        ('{"checks":{},"warnings":[]}', "", None),
+        ('{"checks":{}}', "", None),  # a release from before A-90
+    ],
+)
+def test_a_disk_warning_opens_one_issue(
+    tmp_path: Path, ready: str, open_issue: str, expected: str | None
+) -> None:
+    job = _job("smoke-cron.yml", "disk")
+    assert job["needs"] == "smoke" and "disk" in _job("smoke-cron.yml", "report")["needs"]
+    assert "!cancelled()" in job["if"]  # also when the smoke failed
+    run = str(_steps(job)[0]["run"])
+    fakes = (
+        f"curl() {{ printf '%s' '{ready}'; }}\n"
+        'gh() { echo "$*" >> calls; [ "$2" != list ] || printf %s "$OPEN"; }\n'
+    )
+    script = tmp_path / "step.sh"
+    script.write_bytes((fakes + run).encode())
+    env = {**os.environ, "P2P_API_URL": "https://x.test", "OPEN": open_issue}
+    subprocess.run(  # noqa: S603 (our own workflow step, with fake commands)
+        [str(BASH), "step.sh"], cwd=tmp_path, env=env, check=True, timeout=60
+    )
+    calls = (tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else ""
+    written = [c for c in calls.splitlines() if not c.startswith("issue list")]
+    assert [c.startswith(expected or "-") for c in written] == ([True] if expected else [])
