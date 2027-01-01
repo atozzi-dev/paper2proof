@@ -852,6 +852,7 @@ class ExecutingStep:
                 )
             reason, wall = await self._exit_info(ctx, shard_leaf(attempt, None))
             await self._refuse_disk_full(ctx, outcome, reason)
+            await self._refuse_out_of_memory(ctx, outcome, reason)
             if (
                 deadline is not None
                 and outcome.state in (JobState.FAILED, JobState.CANCELLED)
@@ -904,6 +905,23 @@ class ExecutingStep:
                 "the sandbox ran out of disk before the experiment finished: the installed "
                 "packages, the official repository and the data do not fit in a Token "
                 "Factory Sandbox, or the experiment wrote too much",
+            )
+
+    async def _refuse_out_of_memory(
+        self, ctx: RunContext, outcome: JobOutcome, reason: str | None
+    ) -> None:
+        """A-81: killed with everything it wrote, and a retry would end the same way. Of a run
+        split by seed, the other seeds still count."""
+        jobs = ctx.jobs
+        if (
+            outcome.state is JobState.FAILED
+            and reason is None
+            and isinstance(jobs, ReportsFailures)
+            and await jobs.failure_reason(outcome.handle) == "out_of_memory"
+        ):
+            raise P2PError(
+                ErrorCode.RUNTIME_ERROR,
+                "the experiment needed more memory than a Token Factory Sandbox has",
             )
 
     async def _run_shards(

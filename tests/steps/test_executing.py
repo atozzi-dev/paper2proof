@@ -1516,6 +1516,27 @@ async def test_a_manifest_whose_job_may_exist_keeps_its_digest(
     assert kept is not None and kept.image_digest == "sha256:" + "9" * 64
 
 
+class OutOfMemoryBackend(ScriptedBackend):
+    async def failure_reason(self, handle: JobHandle) -> str | None:
+        return "out_of_memory"
+
+
+@pytest.mark.parametrize("preemptible", [True, False])
+async def test_an_experiment_killed_for_its_memory_stops_the_run_plainly(
+    store: Store, tmp_path: Path, preemptible: bool
+) -> None:
+    """A-81: nothing it wrote is left, and a retry would end the same way."""
+    ctx, artifacts, storage = await _setup(store, tmp_path)
+    backend = OutOfMemoryBackend({1: [JobState.FAILED]})
+    with pytest.raises(P2PError) as err:
+        await _step(artifacts, storage, FakeClock(), preemptible=preemptible).run(
+            _with(ctx, backend)
+        )
+    assert err.value.code is ErrorCode.RUNTIME_ERROR
+    assert "more memory" in str(err.value)
+    assert len(backend.specs) == 1
+
+
 class DiskFullBackend(ScriptedBackend):
     """Sandboxes after the inputs filled an instance's disk before the runner ended (A-51)."""
 

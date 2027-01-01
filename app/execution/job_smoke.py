@@ -44,6 +44,12 @@ from app.orchestrator.context import RunContext
 from app.orchestrator.steps.jobs import run_job, stop_jobs, utcnow
 
 SMOKE_PLATFORM, SMOKE_PRESET = "cpu-d3", "4vcpu-16gb"
+OUT_OF_MEMORY_EXIT = 137  # as a shell reports a process killed by SIGKILL
+OUT_OF_MEMORY = (
+    "the sandbox ran out of memory: the platform killed it and the script's output is lost. Keep "
+    "less in memory at once (smaller batches, smaller arrays, one model at a time, no list that "
+    "grows with every step), under --smoke too"
+)
 SMOKE_SETUP_S = 300  # image pull, start and extraction before the script runs (S12: 218 s)
 SMOKE_QUEUE_CAP_S = 600  # waiting for CPU capacity: the Coder loop waits on every smoke run
 MAX_RESULT_BYTES = 256 * 1024
@@ -195,13 +201,19 @@ class JobSmokeExecutor:
                 f"the smoke job did not finish within {timeout_s + SMOKE_SETUP_S} s"
             )
         if outcome.state is not JobState.SUCCEEDED:
-            jobs = ctx.jobs
-            if (
-                outcome.state is JobState.FAILED
-                and isinstance(jobs, ReportsFailures)
-                and await jobs.failure_reason(outcome.handle) == "disk_full"
-            ):
+            jobs, reason = ctx.jobs, None
+            if outcome.state is JobState.FAILED and isinstance(jobs, ReportsFailures):
+                reason = await jobs.failure_reason(outcome.handle)
+            if reason == "disk_full":
                 raise SmokeDiskFull("the sandbox ran out of disk")
+            if reason == "out_of_memory":  # the script's doing: a failed run like any other
+                return SmokeResult(
+                    exit_code=OUT_OF_MEMORY_EXIT,
+                    stdout="",
+                    stderr=OUT_OF_MEMORY,
+                    duration_s=time.monotonic() - started,
+                    metrics=None,
+                )
             raise SmokeUnavailable(f"the smoke job ended {outcome.state.value}")
         try:
             raw = await self._storage.get_bytes(
