@@ -396,10 +396,12 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
   `smoke_result.json` `unstated_schedule`: which of `training length` and `learning rate` no
   condition gives with a number (L-BFGS needs no learning rate). If any is missing, ANALYZING
   looks at the comparison models: the baselines of the measured RELATIVE claims whose value the
-  paper gives (verdict-engine.md, Baseline calibration). One counts only with
-  `min_seeds` values, and not when it is more than `implausible_ratio` times better than the
-  paper's (another unit, or another experiment). The claims keep full scale only if there
-  is at least one that counts and all of those reach the paper's value; otherwise every claim of the run is
+  paper gives (verdict-engine.md, Baseline calibration). Each is read
+  in the unit `finish` declared for it, against a paper value that is in percent when it is above
+  1 or the claim's text says so. It shows nothing with fewer than `min_seeds` values, when the
+  two units do not fit, or when it is more than `implausible_ratio` times better than the
+  paper's. The claims keep full scale only if there is at least one such baseline and every one
+  reaches the paper's value; otherwise every claim of the run is
   judged at `REDUCED`, so never NOT_REPRODUCED. Lowering the scale never makes a verdict more
   favourable: a claim that is INCONCLUSIVE at full scale (a method several times off the paper's
   value) stays so, with that reason. `analysis.schedule` says which: `null` (the paper

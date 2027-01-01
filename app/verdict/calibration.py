@@ -2,6 +2,8 @@
 docs/specs/execution-contracts.md §6.1): only when its comparison models reach the values the
 paper gives for them. Pure: it can lower a scale, never raise one."""
 
+import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -14,13 +16,19 @@ from app.domain.models import (
     VerdictConfig,
     VerdictKind,
 )
-from app.verdict.engine import baseline_reaches_paper, decide
+from app.verdict.engine import (
+    MAX_METRIC_ABS,
+    calibration_band,
+    decide,
+    implausible_gap,
+    paper_baseline,
+)
 from app.verdict.results import Analysis, ClaimAnalysis, Schedule
-from app.verdict.scale import MetricUnit, align_to_claim
 
 TRAINING_LENGTH, LEARNING_RATE = "training length", "learning rate"
 SCHEDULE_PARTS = (TRAINING_LENGTH, LEARNING_RATE)
-_UNITS: dict[str, MetricUnit] = {"fraction": "fraction", "percent": "percent", "raw": "raw"}
+# The paper writes its values in percent, or may: then a raw value is not comparable.
+_PERCENT = re.compile(r"%|\bper ?cent|\bpct\b|\bpercentage", re.IGNORECASE)
 
 
 def read_unstated(smoke: Any) -> list[str]:
@@ -43,13 +51,19 @@ def judge_schedule(
     """For a run planned at full scale. `units`: what finish declared for each claim's values."""
     if not unstated:
         return analysis
+    # Every baseline the paper gives a value for: one that failed is not covered by another.
     shown = [
-        reached
+        _reached(claim, analysis.claims[claim.id], units.get(claim.id, ""), cfg)
         for claim in claims
-        if claim.claim_type is ClaimType.RELATIVE and claim.id in analysis.claims
-        if (reached := _reached(claim, analysis.claims[claim.id], units, cfg)) is not None
+        if claim.claim_type is ClaimType.RELATIVE
+        and claim.id in analysis.claims
+        and paper_baseline(claim) is not None
     ]
-    schedule: Schedule = "unknown" if not shown else "reached" if all(shown) else "below"
+    schedule: Schedule = "unknown"
+    if shown and all(shown):
+        schedule = "reached"
+    elif False in shown:
+        schedule = "below"
     if schedule == "reached":
         return analysis.model_copy(update={"schedule": schedule})
     reduced = {ref: _reduced(claim) for ref, claim in analysis.claims.items()}
@@ -70,11 +84,42 @@ def decide_as_judged(
     return decide(claim, measurements, cfg)
 
 
-def _reached(
-    claim: Claim, analysed: ClaimAnalysis, units: Mapping[str, str], cfg: VerdictConfig
-) -> bool | None:
-    unit = _UNITS.get(units.get(claim.id, ""))
-    return baseline_reaches_paper(claim, align_to_claim(claim, analysed.measurements, unit)[0], cfg)
+def _reached(claim: Claim, analysed: ClaimAnalysis, unit: str, cfg: VerdictConfig) -> bool | None:
+    """Whether a baseline reaches the paper's value for it; None when that cannot be told: too few
+    seeds, a unit that does not fit, or a value so much better that it is another experiment."""
+    paper, ours = paper_baseline(claim), analysed.measurements.baseline_per_seed or []
+    k = cfg.implausible_ratio
+    if cfg.calibration_factor is None or k is None or paper is None or len(ours) < cfg.min_seeds:
+        return None
+    if not all(math.isfinite(x) and abs(x) <= MAX_METRIC_ABS for x in (paper, *ours)):
+        return None
+    mean = math.fsum(ours) / len(ours)
+    if unit == "raw" and claim.metric in cfg.fraction_metrics:
+        unit = "fraction" if abs(mean) <= 1 else "percent"
+    if unit not in ("raw", "fraction", "percent"):
+        return None
+    marked = _PERCENT.search(claim.text) is not None
+    value = mean
+    in_percent: float | None = None  # `in_percent`: when the paper's value may be in percent too
+    if unit == "raw":
+        if marked:  # the paper gives a rate, the script something else
+            return None
+    else:
+        percent = mean * 100 if unit == "fraction" else mean
+        if marked or max(abs(paper), abs(claim.reported_value or 0.0)) > 1:
+            value = percent
+        else:
+            value, in_percent = percent / 100, percent
+    band = calibration_band(paper, claim, cfg)
+    if abs(value - paper) <= band:
+        return True
+    sign = 1.0 if claim.higher_is_better else -1.0
+    if sign * value < sign * paper:
+        return False
+    # Better than the paper's: in the other reading too, when the paper's unit is not written.
+    if in_percent is not None and sign * in_percent < sign * paper - band:
+        return None
+    return True if value * paper > 0 and not implausible_gap(value, paper, k) else None
 
 
 def _reduced(claim: ClaimAnalysis) -> ClaimAnalysis:

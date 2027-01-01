@@ -264,6 +264,7 @@ class VerdictStep:
             review=review if measured is not None else (),
             schedule=analysis.schedule,
             unstated=unstated,
+            lowered=analysis.lowered and measured is None,
         )
         text = None  # unmeasured: nothing to explain beyond the code's own reason
         if measured is not None:

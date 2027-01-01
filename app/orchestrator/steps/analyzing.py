@@ -139,7 +139,7 @@ class AnalyzingStep:
         unstated = read_unstated(smoke)
         if not unstated:
             return analysis
-        measures = smoke.get("measures")
+        measures = smoke.get("measures") if isinstance(smoke, dict) else None
         units = {
             str(m.get("claim_id")): str(m.get("unit"))
             for m in (measures if isinstance(measures, list) else [])

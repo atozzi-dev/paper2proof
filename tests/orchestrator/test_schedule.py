@@ -36,6 +36,21 @@ def _item(name: str, paper: str, id_: str = "s1") -> SetupItem:
         ([("evaluation interval", "every 5 epochs"), ("final learning rate", "0")], [LENGTH, RATE]),
         ([("CIFAR-10 epochs", "until convergence")], [LENGTH, RATE]),
         ([("learning rate schedule", "divided by 10 at 30 and 60 epochs")], [LENGTH, RATE]),
+        ([("learning rate", "0.1, divided by 10 every 30 epochs")], [LENGTH]),
+        ([("learning rate", "0.1, decayed at 30 and 60 epochs")], [LENGTH]),
+        ([("optimizer", "Adam lr 1e-3, warmup 5 epochs")], [LENGTH]),
+        ([("training", "stopped after 10 epochs without improvement")], [LENGTH, RATE]),
+        ([("early stopping", "10 epochs without improvement")], [LENGTH, RATE]),
+        ([("gradient accumulation steps", "4"), ("SNN timesteps", "4")], [LENGTH, RATE]),
+        ([("number of timesteps", "1000"), ("denoising steps", "50")], [LENGTH, RATE]),
+        ([("message passing steps", "3"), ("prediction steps", "96")], [LENGTH, RATE]),
+        ([("optimizer", "SGD, cosine to a minimum lr 1e-6")], [LENGTH, RATE]),
+        ([("optimizer", "Adam followed by L-BFGS"), ("epochs", "100")], [RATE]),
+        ([("optimizer and learning rate", "SGD momentum 0.9")], [LENGTH, RATE]),
+        ([("optimizer and learning rate", "Adam, 1e-3"), ("epochs", "up to 200")], []),
+        ([("learning rate", "initial 0.1"), ("training steps", "1.6 million")], []),
+        ([("optimizer", "Adam with 1e-3 learning rate for 90 epochs")], []),
+        ([("total timesteps", "1000000"), ("learning rate", "0.0003")], []),
         ([("training schedule", "64k iterations"), ("lr", "3e-4")], []),
         ([("total steps", "100000"), ("learning rate and weight decay", "0.1, 5e-4")], []),
         ([("max iterations", "1000"), ("dropout and learning rate", "0.5, 0.01")], []),
@@ -72,7 +87,13 @@ def test_training_by_gradients_is_seen(code: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "code", ["RandomForestClassifier(n_estimators=100).fit(x, y)", "model.eval()\nmodel(x)", ""]
+    "code",
+    [
+        "RandomForestClassifier(n_estimators=100).fit(x, y)",
+        "model.eval()\nmodel(x)",
+        "# keep backward compatible\nhmm = 'forward-backward'",
+        "",
+    ],
 )
 def test_what_is_not_trained_by_gradients_has_no_schedule(code: str) -> None:
     assert unstated_schedule([], {"workspace/a.py": code}) == []

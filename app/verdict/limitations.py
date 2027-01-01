@@ -60,12 +60,14 @@ def limitations(
     review: Sequence[tuple[str, str | None]] = (),
     schedule: Schedule | None = None,
     unstated: Sequence[str] = (),
+    lowered: bool = False,
 ) -> str:
     """`gpu` is what the job reported (results.json: "cpu" without a GPU); `platform` and
     `preset` are where EXECUTING submitted it (None for runs recorded before they were kept).
     `measurements` are the claim's decided values, one per used seed (None: not measured).
     `unstated` names the parts of the training schedule the paper does not give (A-85), and
-    `schedule` what the comparison models show about the one the script uses."""
+    `schedule` what the comparison models show about the one the script uses. `lowered`: the run
+    was judged below the scale it was planned at, though this claim has no seed to show it."""
     lines: list[str] = []
     differ = [record for record in setup if not record.matches_paper]
     stopped = len(set(cut) & set(used_seeds))  # A-65: seeds cut by their deadline
@@ -89,6 +91,11 @@ def limitations(
             lines.append(shortened)
     elif scale.full and stopped:  # analyze_results judged these claims at reduced scale
         lines.append(f"Run at reduced scale: the paper's setup was planned, but {shortened}")
+    elif scale.full and lowered:
+        lines.append(
+            "Run at reduced scale: the paper's setup was planned, but seeds of this run ran into "
+            "the time limit per seed."
+        )
     elif scale.full and setup:  # EXECUTING made it full because every record matches
         lines.append(f"Run at full scale: {matched_text(setup)}.")
     elif scale.full:  # a run from before the setup was listed

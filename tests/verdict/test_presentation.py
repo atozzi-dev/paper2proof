@@ -152,6 +152,21 @@ def test_a_schedule_we_chose_is_named(schedule: str, line: str) -> None:
     assert ("Run at full scale" in text) is (schedule == "reached")
 
 
+def test_an_unmeasured_claim_of_a_lowered_run_is_not_shown_at_full_scale() -> None:
+    text = limitations(
+        scale=ScaleSpec(full=True),
+        planned_seeds=[0, 1, 2],
+        used_seeds=[],
+        gpu="cpu",
+        exit_reason="completed",
+        deviations=[],
+        unmeasured_reason="no data",
+        lowered=True,
+    )
+    assert "Run at full scale" not in text
+    assert "- Run at reduced scale: the paper's setup was planned, but seeds of this run" in text
+
+
 def test_a_reduced_run_names_the_seeds_cut_too() -> None:
     text = limitations(
         scale=ScaleSpec(full=False, epochs=5), planned_seeds=[0, 1, 2], used_seeds=[0, 1],
