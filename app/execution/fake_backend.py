@@ -31,6 +31,8 @@ class FakeJobBackend:
         # platform -> how many more new jobs it refuses for lack of capacity
         self.no_capacity: dict[str, int] = {}
         self.quota_exceeded: list[str] = []  # non-GPU quotas used up: every new job is refused
+        self.cache_files = 0  # what the next trim_cache deletes
+        self.cache_limits: list[int] = []
 
     async def ensure_run_bucket(self, run_id: str) -> str:
         name = bucket_name(run_id)
@@ -78,6 +80,10 @@ class FakeJobBackend:
 
     async def list_jobs(self, prefix: str) -> list[tuple[JobHandle, JobState, datetime]]:
         return [(h, s, t) for name, (h, s, t, _) in self.jobs.items() if name.startswith(prefix)]
+
+    async def trim_cache(self, max_bytes: int) -> int:
+        self.cache_limits.append(max_bytes)
+        return self.cache_files
 
     async def list_run_buckets(self) -> list[tuple[str, datetime]]:
         return [(name, self.bucket_created[name]) for name in sorted(self.buckets)]

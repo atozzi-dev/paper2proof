@@ -26,11 +26,20 @@ import secrets
 import shutil
 import stat
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.execution.backend import CACHE_BUCKET, CACHE_MOUNT, JobHandle, JobKind, JobSpec, JobState
+from app.execution.backend import (
+    CACHE_BUCKET,
+    CACHE_MOUNT,
+    JobHandle,
+    JobKind,
+    JobSpec,
+    JobState,
+    JobStatusUnavailable,
+)
 from app.execution.config import DIGEST_REF
 from app.execution.local_trusted import (
     DockerRunner,
@@ -50,6 +59,8 @@ _BUILTIN_NETWORKS = frozenset({"host", "bridge", "none", "default"})
 _TRASH = re.compile(
     r"^\.trash-(p2p-(?:prov|fetch|exec|smoke)-([0-9a-z]{26})-[0-9]{1,4})-[0-9a-f]{8}$"
 )
+# An overlay and its digest, or what a killed job left of them (images/provisioner/provision.py).
+_OVERLAY = re.compile(r"^((?:\.tmp-r_[0-9a-z]{26}-)?[0-9a-f]{64})\.(?:tar\.zst|sha256)$")
 _INJECT_PATH = re.compile(r"^/etc/p2p/(?!\.\.?$)[a-z0-9._-]{1,64}$")
 _STATES = {
     "created": JobState.PENDING,
@@ -89,6 +100,35 @@ def _plain_dir(path: Path) -> Path:
     if info is None or not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"{path} is not a directory: refused")
     return path
+
+
+def _trim_overlays(root: Path, max_bytes: int) -> int:
+    folder = root
+    for part in ("cache", "overlays"):  # the provision jobs write here: never through a link
+        folder = folder / part
+        found = _lstat(folder, str(folder))
+        if found is None or not stat.S_ISDIR(found.st_mode):
+            return 0
+    files: dict[str, list[Path]] = {}
+    sizes: Counter[str] = Counter()
+    used: dict[str, float] = {}
+    for path in folder.iterdir():
+        match = _OVERLAY.fullmatch(path.name)
+        if match is None or not stat.S_ISREG((info := path.lstat()).st_mode):
+            continue
+        key = match.group(1)
+        files.setdefault(key, []).append(path)
+        sizes[key] += info.st_size
+        used[key] = max(used.get(key, 0.0), info.st_atime, info.st_mtime)
+    total, deleted = sizes.total(), 0
+    for key in sorted(files, key=lambda k: (used[k], k)):
+        if total <= max_bytes:
+            break
+        for path in files[key]:
+            path.unlink(missing_ok=True)
+        total -= sizes[key]
+        deleted += 1
+    return deleted
 
 
 def _when(value: object) -> datetime | None:
@@ -180,24 +220,40 @@ class DevDockerBackend:
 
     async def delete_run_bucket(self, run_id: str) -> None:
         """The run's directory, and its jobs' containers and directories: nothing of a run
-        stays on this host's disk (thread: up to tens of GiB of files)."""
-        await asyncio.to_thread(shutil.rmtree, self._bucket(bucket_name(run_id)), True)
-        jobs = self._root / "jobs"
-        if not jobs.is_dir():
-            return
+        stays on this host's disk (thread: up to tens of GiB of files). The run's directory goes
+        last: the reaper finds a run by it, so what could not be removed is tried again."""
         slug = run_slug(run_id)
-        for job in sorted(jobs.iterdir()):
-            trash = _TRASH.fullmatch(job.name)  # moved aside by a resubmit: no container
-            if trash is not None and trash.group(2) == slug:
-                await asyncio.to_thread(shutil.rmtree, job, True)
-                continue
-            match = _JOB_NAME.fullmatch(job.name)
+        left: set[str] = set()
+        for name in await self._containers():
+            match = _JOB_NAME.fullmatch(name)
             if match is None or match.group(2) != slug:
                 continue
-            info = await self._inspect(job.name)
-            if info is not None and self._ours(info):
-                await self._cli("rm", "-f", job.name)
-            await asyncio.to_thread(shutil.rmtree, job, True)
+            info = await self._inspect(name)
+            if info is None or (self._ours(info) and (await self._cli("rm", "-f", name))[0] != 0):
+                left.add(name)
+        jobs = self._root / "jobs"
+        for job in sorted(jobs.iterdir()) if jobs.is_dir() else []:
+            # .trash-: moved aside by a resubmit, no container
+            match = _JOB_NAME.fullmatch(job.name) or _TRASH.fullmatch(job.name)
+            if match is not None and match.group(2) == slug and job.name not in left:
+                await self._remove(job, left)
+        if not left:
+            await self._remove(self._bucket(bucket_name(run_id)), left)
+        if left:
+            raise RuntimeError(f"{run_id}: not removed: {', '.join(sorted(left))}")
+
+    async def _remove(self, folder: Path, left: set[str]) -> None:
+        def gone() -> bool:
+            shutil.rmtree(folder, ignore_errors=True)
+            return not os.path.lexists(folder)  # a job can lock a directory of its own (0700)
+
+        if not await asyncio.to_thread(gone):
+            left.add(folder.name)
+
+    async def trim_cache(self, max_bytes: int) -> int:
+        """Delete the package overlays unused for longest until the rest fits in `max_bytes`;
+        returns how many. Never while a provision job runs. A deleted one is only rebuilt."""
+        return await asyncio.to_thread(_trim_overlays, self._root, max_bytes)
 
     async def list_run_buckets(self) -> list[tuple[str, datetime]]:
         folder = self._root / "buckets"
@@ -326,8 +382,19 @@ class DevDockerBackend:
         argv.append(image)
         code, out, err = await self._cli(*argv)
         if code != 0:
+            await self._remove_unstarted(spec.name)
             raise RuntimeError(f"docker run failed for {spec.name}: {err.strip()[-500:]}")
         return JobHandle(name=spec.name, nebius_id=out.strip())
+
+    async def _remove_unstarted(self, name: str) -> bool:
+        """Remove our container if docker created it and never started it: nothing kills such a
+        one, and it would read as a live job for ever. Never one that ran."""
+        info = await self._inspect(name)
+        state = info.get("State") if info is not None else None
+        if info is None or not isinstance(state, dict) or state.get("Status") != "created":
+            return False
+        # without -f: docker refuses if it has started in the meantime
+        return self._ours(info) and (await self._cli("rm", name))[0] == 0
 
     async def status(self, handle: JobHandle) -> JobState:
         info = await self._inspect(handle.name)
@@ -354,7 +421,8 @@ class DevDockerBackend:
         return (datetime.now(UTC) - started).total_seconds() > int(watchdog)
 
     async def cancel(self, handle: JobHandle) -> None:
-        await self._cli("kill", handle.name)
+        if not await self._remove_unstarted(handle.name):
+            await self._cli("kill", handle.name)
 
     async def ensure_gateway_up(self) -> None:
         return None  # no gateway locally: the provisioner uses docker's default network
@@ -362,14 +430,24 @@ class DevDockerBackend:
     async def gateway_idle_check(self, idle_minutes: int = 30) -> bool:
         return False
 
-    async def list_jobs(self, prefix: str) -> list[tuple[JobHandle, JobState, datetime]]:
+    async def _containers(self) -> list[str]:
+        """The names of the job containers, stopped ones too. Raises when docker does not
+        answer: "no job" would let the reaper delete what a job still uses."""
         code, out, _ = await self._cli(
             "ps", "-a", "--filter", f"label={LABEL}=1", "--format", "{{.Names}}"
         )
-        names = [n for n in out.split() if n.startswith(prefix)] if code == 0 else []
+        if code != 0:
+            raise JobStatusUnavailable("docker did not list its containers")
+        return sorted(out.split())
+
+    async def list_jobs(self, prefix: str) -> list[tuple[JobHandle, JobState, datetime]]:
         listed = []
-        for name in sorted(names):
+        for name in await self._containers():
+            if not name.startswith(prefix):
+                continue
             info = await self._inspect(name)
+            if info is None and name in await self._containers():  # not just removed
+                raise JobStatusUnavailable(f"docker said nothing about {name}")
             if info is None or not self._ours(info):
                 continue
             handle = JobHandle(name=name, nebius_id=str(info.get("Id", "")))

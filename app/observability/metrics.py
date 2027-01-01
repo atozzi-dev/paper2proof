@@ -26,6 +26,8 @@ REAPER_ACTIONS = (
     "bucket_kept_no_bundle",
     "bucket_delete_failed",
     "bucket_deleted",
+    "bucket_deleted_no_bundle",
+    "cache_trimmed",
     "gateway_stopped",
 )
 

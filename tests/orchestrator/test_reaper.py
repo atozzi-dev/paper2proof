@@ -15,7 +15,13 @@ from app.execution.fake_backend import FakeJobBackend
 from app.execution.naming import bucket_name, job_name
 from app.models.pricing import load_cloud_prices
 from app.orchestrator.budget import Budget, SpendKind, load_budget_limits
-from app.orchestrator.reaper import JOB_GRACE, PLATFORM_TIMEOUT, Reaper, reaper_rates
+from app.orchestrator.reaper import (
+    CACHE_MAX_BYTES,
+    JOB_GRACE,
+    PLATFORM_TIMEOUT,
+    Reaper,
+    reaper_rates,
+)
 from app.storage.artifacts import LocalArtifactStore
 from app.storage.store import Store
 from tests.observability.fakes import Telemetry
@@ -431,12 +437,80 @@ async def test_deletes_an_old_bucket_of_a_terminal_run_with_a_bundle(world: Worl
     assert world.backend.buckets == set()
 
 
-async def test_never_deletes_a_bucket_without_a_bundle(world: World) -> None:
+async def test_a_failed_run_keeps_its_bucket_for_a_week(world: World) -> None:
     await world.run(RUN, RunStatus.FAILED)
-    add_bucket(world.backend, RUN, NOW - timedelta(days=3))
+    add_bucket(world.backend, RUN, NOW - timedelta(days=7) + timedelta(minutes=1))
     actions = await world.reaper.tick()
     assert actions["bucket_kept_no_bundle"] == 1
     assert world.backend.buckets == {bucket_name(RUN)}
+
+
+@pytest.mark.parametrize(
+    "status", [s for s in RunStatus if s.is_terminal and s is not RunStatus.COMPLETED]
+)
+async def test_after_a_week_a_run_that_never_had_a_bundle_leaves_nothing(
+    world: World, status: RunStatus
+) -> None:
+    """Production, 2027-01-01: 55 failed runs of October still held 7 GB (A-87)."""
+    await world.run(RUN, status)
+    add_bucket(world.backend, RUN, NOW - timedelta(days=7))
+    actions = await world.reaper.tick()
+    assert actions["bucket_deleted_no_bundle"] == 1 and actions["bucket_deleted"] == 0
+    assert world.backend.buckets == set()
+
+
+async def test_a_completed_run_whose_bundle_is_missing_keeps_its_bucket(world: World) -> None:
+    """Its bundle was stored once: something is wrong, and these files are what is left."""
+    await world.run(RUN, RunStatus.COMPLETED)
+    add_bucket(world.backend, RUN, NOW - timedelta(days=60))
+    actions = await world.reaper.tick()
+    assert actions["bucket_kept_no_bundle"] == 1
+    assert world.backend.buckets == {bucket_name(RUN)}
+
+
+async def test_an_old_bucket_of_an_active_or_unknown_run_is_kept(world: World) -> None:
+    await world.run(RUN, RunStatus.RUNNING, StepName.ANALYZING)
+    add_bucket(world.backend, RUN, NOW - timedelta(days=60))
+    add_bucket(world.backend, RUN2, NOW - timedelta(days=60))  # no run row at all
+    await world.reaper.tick()
+    assert world.backend.buckets == {bucket_name(RUN), bucket_name(RUN2)}
+
+
+async def test_one_unreadable_bundle_does_not_stop_the_other_buckets(world: World) -> None:
+    for run_id in (RUN, RUN2):
+        await world.run(run_id, RunStatus.COMPLETED)
+        await world.bundles.put(run_id, b"bundle")
+        add_bucket(world.backend, run_id, NOW - timedelta(days=2))
+    real_exists = world.bundles.exists
+
+    async def unreadable_first(run_id: str) -> bool:
+        if run_id == RUN:
+            raise RuntimeError("SlowDown")
+        return await real_exists(run_id)
+
+    world.bundles.exists = unreadable_first  # type: ignore[method-assign]
+    actions = await world.reaper.tick()
+    assert actions["error"] == 1 and actions["bucket_deleted"] == 1
+    assert world.backend.buckets == {bucket_name(RUN)}
+
+
+# --- package cache ------------------------------------------------------------------------------
+
+
+async def test_the_package_cache_is_kept_under_its_limit(world: World) -> None:
+    world.backend.cache_files = 3
+    actions = await world.reaper.tick()
+    assert world.backend.cache_limits == [CACHE_MAX_BYTES]
+    assert actions["cache_trimmed"] == 1
+    world.backend.cache_files = 0
+    assert (await world.reaper.tick())["cache_trimmed"] == 0
+
+
+async def test_the_cache_is_left_alone_while_packages_are_installed(world: World) -> None:
+    await world.run(RUN, RunStatus.RUNNING, StepName.PROVISIONING)
+    add_job(world.backend, JobKind.PROVISION, RUN, JobState.RUNNING, NOW - timedelta(minutes=1))
+    await world.reaper.tick()
+    assert world.backend.cache_limits == []
 
 
 async def test_keeps_young_buckets_and_buckets_of_active_or_unknown_runs(world: World) -> None:

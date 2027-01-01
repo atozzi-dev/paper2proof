@@ -1,7 +1,8 @@
 """Reaper (docs/specs/execution-contracts.md §11): the safety belt behind the orchestrator.
 
 Every 5 minutes it cancels jobs nobody watches any more, settles the ledger for them, deletes old
-run buckets once their bundle is stored, and stops the idle egress gateway. Each part, and each
+run buckets (once their bundle is stored, or a week after a run that never had one), keeps the
+package cache under its limit, and stops the idle egress gateway. Each part, and each
 item inside a part, runs on its own: one failing never stops the others, and nothing raises out
 of `tick()`. One reaper per deployment: the gateway idle state lives in the backend's process.
 """
@@ -14,8 +15,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 
 from app.bundle.store import BundleStore
-from app.domain.models import StepName
-from app.execution.backend import JobBackend, JobHandle, JobKind, JobState
+from app.domain.models import RunStatus, StepName
+from app.execution.backend import JobBackend, JobHandle, JobKind, JobState, TrimsCache
 from app.execution.job_smoke import SMOKE_PLATFORM, SMOKE_PRESET
 from app.execution.naming import bucket_name
 from app.execution.nebius_backend import platform_timeout
@@ -42,6 +43,8 @@ FALLBACK_WATCHDOG = timedelta(minutes=45)  # a job with no `jobs` row (architect
 # the platform kills every job by then (§8): over 1 h for an hour on the GPU (A-47)
 PLATFORM_TIMEOUT = platform_timeout(MAX_BUDGET_S + EXEC_MARGIN_S)
 BUCKET_MAX_AGE = timedelta(hours=24)
+NO_BUNDLE_MAX_AGE = timedelta(days=7)  # a run that failed: time to look at its files (A-87)
+CACHE_MAX_BYTES = 3_000_000_000  # package overlays on this host's disk; a miss only rebuilds one
 GATEWAY_IDLE_MINUTES = 30
 GATEWAY_STEPS = frozenset({StepName.PROVISIONING, StepName.SMOKE_TESTING, StepName.EXECUTING})
 METRIC = "p2p_reaper_actions_total"
@@ -111,6 +114,7 @@ class Reaper:
             (self._reap_jobs, "jobs"),
             (self._settle_ledger, "ledger"),
             (self._reap_buckets, "buckets"),
+            (self._trim_cache, "cache"),
             (self._stop_idle_gateway, "gateway"),
         ):
             try:
@@ -271,26 +275,46 @@ class Reaper:
             for handle, state, _ in await self._jobs.list_jobs("p2p-")
             if not state.is_terminal and (m := _OUR_JOB.fullmatch(handle.name))
         }
-        now = self._clock()
         for name, created in await self._jobs.list_run_buckets():
-            match = _RUN_BUCKET.fullmatch(name)
-            if match is None or now - _aware(created) < BUCKET_MAX_AGE:
-                continue
-            slug = match.group(1)
-            run_id = f"r_{slug}"
-            run = await self._store.get_run(run_id)
-            if run is None or not run.status.is_terminal or slug in live:
-                continue
-            if not await self._bundles.exists(run_id):
+            work = self._reap_bucket(name, created, live, actions)
+            await self._isolated(actions, "buckets", name, work)
+
+    async def _reap_bucket(
+        self, name: str, created: datetime, live: set[str], actions: Counter[str]
+    ) -> None:
+        match = _RUN_BUCKET.fullmatch(name)
+        age = self._clock() - _aware(created)
+        if match is None or age < BUCKET_MAX_AGE or match.group(1) in live:
+            return
+        run_id = f"r_{match.group(1)}"
+        run = await self._store.get_run(run_id)
+        if run is None or not run.status.is_terminal:
+            return
+        action = "bucket_deleted"
+        if not await self._bundles.exists(run_id):
+            # A completed run had one: its files are then all that is left of it.
+            if run.status is RunStatus.COMPLETED or age < NO_BUNDLE_MAX_AGE:
                 self._count(actions, "bucket_kept_no_bundle", bucket=name)
-                continue
-            try:
-                await self._jobs.delete_run_bucket(run_id)
-            except Exception:  # still emptying, planted keys...: retried on the next tick
-                log.exception("reaper: bucket %s not deleted", name)
-                self._count(actions, "bucket_delete_failed", bucket=name)
-                continue
-            self._count(actions, "bucket_deleted", bucket=name)
+                return
+            action = "bucket_deleted_no_bundle"
+        try:
+            await self._jobs.delete_run_bucket(run_id)
+        except Exception:  # still emptying, planted keys...: retried on the next tick
+            log.exception("reaper: bucket %s not deleted", name)
+            self._count(actions, "bucket_delete_failed", bucket=name)
+            return
+        self._count(actions, action, bucket=name)
+
+    # --- package cache -------------------------------------------------------------------------
+
+    async def _trim_cache(self, actions: Counter[str]) -> None:
+        if not isinstance(self._jobs, TrimsCache):
+            return
+        for _, state, _ in await self._jobs.list_jobs("p2p-prov-"):
+            if not state.is_terminal:  # it may be copying the overlay we would delete
+                return
+        if deleted := await self._jobs.trim_cache(CACHE_MAX_BYTES):
+            self._count(actions, "cache_trimmed", overlays=deleted)
 
     # --- gateway -------------------------------------------------------------------------------
 
