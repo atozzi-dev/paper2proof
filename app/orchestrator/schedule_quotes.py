@@ -30,7 +30,8 @@ _TRAINS = re.compile(r"(?<!pre)(?<!pre[- ])\btrain(?:ed|ing|s)?\b")
 _NOT_LENGTH = re.compile(
     r"warm|pre-?\s?train|fine-?\s?tun|patience|early|stopp|decay|milestone|drop|divid|reduc|halv"
     r"|multipl|interval|evaluat|validat|inference|sampling|solver|rollout|unroll|\binner\b"
-    r"|\blocal\b|\b(?:every|each|at|after|last|first|next|from)(?: the)?[\s$(=:]*$"
+    r"|\blocal\b"
+    r"|\b(?:every|each|at|after|last|first|next|from|step[ -]?size)(?: the| of)?[\s$(=:]*$"
 )
 _LENGTH_OF_ELSE = re.compile(
     r"\s*(?:per|every|each)\b"
