@@ -1,15 +1,19 @@
 """The review of the experiment script (A-74): two readings and a second look, on scripted
 answers. It returns hints; it never decides anything (invariant 2)."""
 
+import asyncio
 import json
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from app.domain.errors import P2PError
 from app.domain.models import ErrorCode
 from app.models.client import Completion, Message, Role
+from app.orchestrator import experiment_review
 from app.orchestrator.budget import BudgetExceeded
 from app.orchestrator.experiment_review import (
     MAX_FINDINGS,
@@ -252,3 +256,28 @@ def test_a_flood_of_defects_costs_no_time_on_the_event_loop() -> None:
     start = time.perf_counter()
     assert len(parse_defects(many, files, {"c1"}) or []) == MAX_FINDINGS
     assert time.perf_counter() - start < 0.5
+
+
+async def test_a_deep_reading_that_takes_too_long_leaves_the_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A-84: it may think for 32,000 tokens; its slowness must not cost the quick reading."""
+    monkeypatch.setattr(experiment_review, "DEEP_TIMEOUT_S", 0.05)
+
+    class Slow(Models):
+        async def complete(self, role: Role, messages: list[Message], **kw: Any) -> Completion:
+            if role is Role.REVIEWER_DEEP:
+                await asyncio.sleep(30)
+            return await super().complete(role, messages, **kw)
+
+    review = await _review(Slow(_defects(_defect()), None, _checks("invalidates")))
+    assert review.answered and len(review.findings) == 1
+
+
+def test_a_deep_reading_has_room_to_answer() -> None:
+    """A-84: 5 of 8 in production were cut off at 16,000 tokens, before any answer."""
+    roles = yaml.safe_load(
+        (Path(__file__).parents[2] / "config" / "models.yaml").read_text("utf-8")
+    )["roles"]
+    assert roles["reviewer_deep"]["max_output"] >= 32_000
+    assert experiment_review.DEEP_TIMEOUT_S < experiment_review.REVIEW_TIMEOUT_S - 20

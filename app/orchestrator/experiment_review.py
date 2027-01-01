@@ -25,6 +25,7 @@ from app.orchestrator.setup_check import clean
 log = logging.getLogger(__name__)
 
 REVIEW_TIMEOUT_S = 120  # all the calls; S16: 42 s at most, and every retry is booked in full
+DEEP_TIMEOUT_S = 90  # of them, for the deep reading: late, it must not cost the quick one (A-84)
 MAX_FINDINGS = 10  # of one reading
 PROBLEM_CHARS = 600
 LINE_CHARS = 300
@@ -251,12 +252,18 @@ async def _review(
     run_id: str,
     step: str,
 ) -> Review:
-    answers = await asyncio.gather(
-        *(
-            _ask(models, role, "reviewer_experiment", request, run_id, step)
-            for role in (Role.REVIEWER, Role.REVIEWER_DEEP)
-        )
-    )
+
+    async def read(role: Role) -> str | None:
+        return await _ask(models, role, "reviewer_experiment", request, run_id, step)
+
+    async def deep() -> str | None:
+        try:
+            async with asyncio.timeout(DEEP_TIMEOUT_S):
+                return await read(Role.REVIEWER_DEEP)
+        except TimeoutError:
+            return None
+
+    answers = await asyncio.gather(read(Role.REVIEWER), deep())
     readings = [r for a in answers if (r := parse_defects(a, files, measured)) is not None]
     found = [*left, *(finding for reading in readings for finding in reading)]
     if not readings or not found:

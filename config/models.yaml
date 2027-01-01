@@ -26,9 +26,10 @@ roles:
   utility: { match: "nemotron-3_5-lightning", max_output: 4000, temperature: 0.0, reasoning: "off" }
   # Reads the experiment script before the run and gives hints (A-74, spike S16): not the Coder's
   # model. Two readings, because medium and high effort find different defects; the thinking
-  # counts as output, and 3 of 16 answers at high effort were cut off at 16000.
+  # counts as output: 5 of 8 deep readings in production were cut off at 16000 tokens, before
+  # any answer; at 32000, 4 of 6 of the same requests answered, in 33 to 49 s (A-84).
   reviewer:      { match: "gpt-oss-120b", max_output: 10000, temperature: 0.0, reasoning_effort: "medium" }
-  reviewer_deep: { match: "gpt-oss-120b", max_output: 16000, temperature: 0.0, reasoning_effort: "high" }
+  reviewer_deep: { match: "gpt-oss-120b", max_output: 32000, temperature: 0.0, reasoning_effort: "high" }
 
 # A fallback is a different model. Super VL is the only large NVIDIA model left, so the roles
 # on it have none: retrying the same model is not a fallback. The Judge only writes the
