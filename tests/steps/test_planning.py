@@ -786,7 +786,11 @@ async def test_a_claim_on_mnist_plans_its_hugging_face_copy(store: Store, tmp_pa
         return await _keep(datasets, run_cpu)
 
     plan, _, _ = await _plan(store, tmp_path, "two_seeds", dataset="MNIST", dataset_check=keep)
-    assert plan.datasets == [DatasetReq(kind="hf", id="ylecun/mnist")]
+    # A-82: with its test split, or the script tests on held-out training rows
+    assert plan.datasets == [
+        DatasetReq(kind="hf", id="ylecun/mnist", split="train"),
+        DatasetReq(kind="hf", id="ylecun/mnist", split="test"),
+    ]
     assert checked == [plan.datasets]  # added before the dataset check, which judges it too
     assert any("MNIST" in n and "ylecun/mnist" in n for n in plan.notes)
 
@@ -794,23 +798,29 @@ async def test_a_claim_on_mnist_plans_its_hugging_face_copy(store: Store, tmp_pa
 @pytest.mark.parametrize(
     ("dataset", "expected"),
     [
-        ("Fashion-MNIST", ["zalando-datasets/fashion_mnist"]),
-        ("CIFAR-100", ["uoft-cs/cifar100"]),
+        ("Fashion-MNIST", [("zalando-datasets/fashion_mnist", s) for s in ("train", "test")]),
+        ("CIFAR-100", [("uoft-cs/cifar100", s) for s in ("train", "test")]),
+        # the labels of SST-2's test split are all -1
+        ("SST-2", [("stanfordnlp/sst2", s) for s in ("train", "validation")]),
+        ("Adult", [("AiresPucrs/adult-census-income", None)]),  # one split only
         ("digits (scikit-learn load_digits, MNIST-like)", []),
         ("synthetic data generated in code", []),
     ],
 )
 async def test_known_datasets_are_planned_once_and_only_when_a_claim_names_them(
-    store: Store, tmp_path: Path, dataset: str, expected: list[str]
+    store: Store, tmp_path: Path, dataset: str, expected: list[tuple[str, str | None]]
 ) -> None:
     plan, _, _ = await _plan(store, tmp_path, "two_seeds", dataset=dataset, dataset_check=_keep)
-    assert [d.id for d in plan.datasets] == expected
+    assert [(d.id, d.split) for d in plan.datasets] == expected
 
 
 async def test_the_retried_plan_gets_the_known_dataset_too(store: Store, tmp_path: Path) -> None:
     models = FakeModelClient(LLM_FIXTURES, case="still_made_up")  # CIFAR-10 claims, wine data
     plan, _, _ = await _plan(store, tmp_path, "still_made_up", dataset_check=_on_hf, models=models)
-    assert [d.id for d in plan.datasets] == ["uoft-cs/cifar10"]
+    assert [(d.id, d.split) for d in plan.datasets] == [
+        ("uoft-cs/cifar10", "train"),
+        ("uoft-cs/cifar10", "test"),
+    ]
     assert len(models.calls) == 2
 
 
@@ -896,7 +906,7 @@ def test_two_claims_on_one_known_dataset_add_it_once() -> None:
     plan = _plan_with(claims=("c1", "c2"))
     named = {"c1": MNIST, "c2": MNIST}
     corrected, notes = correct_plan(plan, selected=RELATIVE, gpu_cap=30, max_seeds=3, named=named)
-    assert [d.id for d in corrected.datasets] == ["ylecun/mnist"] and len(notes) == 1
+    assert [d.split for d in corrected.datasets] == ["train", "test"] and len(notes) == 1
 
 
 def test_only_the_claims_the_plan_tests_add_known_datasets() -> None:
@@ -922,6 +932,22 @@ def test_known_datasets_respect_the_caps(planned: list[DatasetReq]) -> None:
     )
     assert corrected.datasets == planned
     assert len(notes) == 1 and "MNIST" in notes[0] and "not added" in notes[0]
+
+
+def test_a_known_dataset_goes_without_its_test_split_when_both_do_not_fit() -> None:
+    gib = 2**30  # 20 GiB in all: 9 + 8 leave room for one split of 2 GB
+    planned = [
+        DatasetReq(kind="hf", id=f"org/h{i}", max_bytes=size * gib) for i, size in enumerate((9, 8))
+    ]
+    corrected, notes = correct_plan(
+        _plan_with(*planned), selected=RELATIVE, gpu_cap=30, max_seeds=3, named={"c1": MNIST}
+    )
+    added = DatasetReq(kind="hf", id="ylecun/mnist", split="train")
+    assert corrected.datasets == [*planned, added]
+    assert notes == [
+        "dataset ylecun/mnist (split train) added: a claim is on MNIST; its split test is over "
+        "the cap"
+    ]
 
 
 async def test_an_authors_package_that_is_not_popular_is_never_added_automatically(

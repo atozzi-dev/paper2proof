@@ -79,6 +79,19 @@ def test_the_text_counts_only_when_the_dataset_field_names_none() -> None:
     assert _ids("digits", "on the scikit-learn digits, a tiny MNIST") == []
 
 
+def test_every_known_dataset_states_its_labelled_test_split() -> None:
+    """Read on Hugging Face on 2027-01-01. Adult is one file: the UCI training portion."""
+    assert {k.name: k.test_split for k in KNOWN} == {
+        "Fashion-MNIST": "test",
+        "MNIST": "test",
+        "CIFAR-100": "test",
+        "CIFAR-10": "test",
+        "IMDB": "test",
+        "SST-2": "validation",
+        "Adult": None,
+    }
+
+
 def test_every_hugging_face_id_is_one_the_provisioner_accepts() -> None:
     assert all(HF_DATASET_ID.fullmatch(k.hf_id) for k in KNOWN)
     assert all(k.hf_id.lower() in k.ids and all(i == i.lower() for i in k.ids) for k in KNOWN)
