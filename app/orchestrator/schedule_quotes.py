@@ -59,17 +59,22 @@ _RATE_FIRST = re.compile(
 _NOT_RATE = re.compile(
     r"decay|schedul|warm|drop|divid|reduc|halv|multipl|factor|anneal|milestone|final|minim|momentum"
     r"|dropout|weight|batch|\bevery\b|epoch|iteration|\bsteps?\b|\btable|\bsec|\bfig|append|\["
-    r"|between|range|grid|accura|reach"
+    r"|between|range|grid|accura|reach|\bcut\b"
 )
 _RATE_END = re.compile(r"(?:warm-?\s?up|final|end|min|minimum|max|maximum)(?: of)?(?: the)? ?$")
-_SEARCHED = re.compile(r"search|\btried\b|\btry\b|\btuned?\b|\bgrid\b|\bsweep|\bswept\b")
+# A value among others, or another model's.
+_SEARCHED = re.compile(
+    r"search|\btried\b|\btry\b|\btuned?\b|\bgrid\b|\bsweep|\bswept\b|\bselect|\bchoos|\bchose"
+    r"|\bbaseline\b|\bet al\b|teacher"
+)
+_AND_ANOTHER = re.compile(r"[\s$]*(?:,|\band\b|\bor\b)?[\s$]*(?:and |or )?[\s$]*\.?\d")
 _LISTED = re.compile(r",|.[\s$]*,")  # from the number's last character
 _NOT_A_RATE = re.compile(rf"[\s$}}]*(?:{_UNITS}s?\b|%|\\%)")
 # A Greek letter or a "step size" is a learning rate only next to an optimizer.
 _SAYS_RATE = re.compile(r"learning[ -]rate|\blr\b")
 _OPTIMIZER = re.compile(r"\bsgd\b|\badam|\brmsprop\b|\badagrad\b|optimi[sz]|gradient descent")
 _OTHER_LETTER = re.compile(
-    r"smoothing|mixup|significan|attack|adversar|\bddim\b|langevin|diffusion"
+    r"smoothing|mixup|significan|attack|adversar|\bddim\b|langevin|diffusion|focal|relu"
 )
 
 
@@ -133,6 +138,9 @@ def _gives_rate(line: str) -> bool:
         names = list(_RATE.finditer(before))
         if names and not other and len(before) - names[-1].end() <= _NEAR:
             name = names[-1]
+            if name[0].endswith("s") and _AND_ANOTHER.match(line, found.end()):
+                start = found.end()  # "learning rates of 0.1 and 0.01"
+                continue
             if not _NOT_RATE.search(before, name.end()) and not _RATE_END.search(
                 before[: name.start()]
             ):
