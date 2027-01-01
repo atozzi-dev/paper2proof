@@ -64,18 +64,18 @@ def _numbers(verdict: Verdict, claim: Claim) -> str:
         return "No usable measurements were collected."
     interval = ""
     if verdict.ci_low is not None and verdict.ci_high is not None:
-        interval = f" (95% CI {verdict.ci_low:.4g} to {verdict.ci_high:.4g})"
+        interval = f" (95% CI {verdict.ci_low + 0.0:.4g} to {verdict.ci_high + 0.0:.4g})"
     if claim.claim_type is ClaimType.RELATIVE:
         claimed = (
             f"{claim.claimed_delta:g}" if claim.claimed_delta is not None else "an improvement"
         )
         return (
             f"Mean difference in {claim.metric} against {claim.baseline_name}: "
-            f"{verdict.mean:.4g}{interval} over {verdict.n_seeds} seeds; "
+            f"{verdict.mean + 0.0:.4g}{interval} over {verdict.n_seeds} seeds; "
             f"the paper claims {'a tie' if is_tie(claim) else claimed}."
         )
     return (
-        f"Mean {claim.metric}: {verdict.mean:.4g}{interval} over {verdict.n_seeds} seeds; "
+        f"Mean {claim.metric}: {verdict.mean + 0.0:.4g}{interval} over {verdict.n_seeds} seeds; "
         f"the paper reports {claim.reported_value:g}."
     )
 

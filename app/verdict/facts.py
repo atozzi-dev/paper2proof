@@ -249,7 +249,7 @@ def _gap(mean: float, reported: float) -> str:
         return (
             f"The experiment measured exactly 0 at every seed, where the paper has {reported:g}: "
             "more likely a script that measured nothing (an empty test set, for example) than a "
-            "perfect result, so the verdict code does not count it for the claim."
+            "real result, so the verdict code does not count it for or against the claim."
         )
     if abs(mean) > abs(reported):
         subject = f"The measured mean is {_fmt(mean / reported)[0]} times the paper's value"

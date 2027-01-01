@@ -305,7 +305,7 @@ def test_a_wide_interval_far_off_the_paper_names_the_gap_not_the_variance() -> N
     ("claim", "values"),
     [
         (absolute(0.5), [-2.0, -2.1, -1.9]),  # opposite signs: no ratio to speak of
-        (absolute(0.9), [0.0, 0.0, 0.0]),  # a zero mean
+        (absolute(0.9), [0.0, 0.1, -0.1]),  # a zero mean, and not every seed at zero
         (absolute(0.0), [-1.0, -1.1, -0.9]),  # a zero paper value
         (absolute(2.0, metric="score"), [1.0, 1.0, 1.0]),  # exactly k times: inside the band
     ],
@@ -320,14 +320,17 @@ def test_no_gap_rule_without_a_same_sign_ratio_beyond_k(claim: Claim, values: li
         absolute(74.0, metric="test_errors", hib=False),
         absolute(1.6, metric="error_rate", hib=False),
         absolute(-0.5, metric="log_lik"),
+        absolute(94.1),
+        absolute(0.9),
     ],
 )
-def test_exactly_zero_at_every_seed_where_the_paper_is_worse_is_no_reproduction(
-    claim: Claim,
-) -> None:
-    """A-89: a script that measures nothing reports zero errors, better than any paper."""
+def test_exactly_zero_at_every_seed_is_no_evidence_either_way(claim: Claim) -> None:
+    """A-89: a script that measures nothing reports zero errors, better than any paper, or an
+    accuracy of zero, worse than any."""
     zeros = m(Scale.FULL, [0.0, 0.0, -0.0])
-    assert decide(claim, zeros, NO_GAP_RULE).kind is VerdictKind.REPRODUCED
+    before = VerdictKind.NOT_REPRODUCED if claim.higher_is_better else VerdictKind.REPRODUCED
+    if claim.metric != "log_lik":
+        assert decide(claim, zeros, NO_GAP_RULE).kind is before
     verdict = decide(claim, zeros, CFG)
     assert (verdict.kind, verdict.reason) == (VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP)
     assert verdict.mean == 0 and verdict.tolerance["v"] == claim.reported_value
@@ -346,6 +349,15 @@ def test_exactly_zero_at_every_seed_where_the_paper_is_worse_is_no_reproduction(
 )
 def test_a_zero_that_can_be_real_is_still_a_reproduction(claim: Claim, values: list[float]) -> None:
     assert decide(claim, m(Scale.FULL, values), CFG).kind is VerdictKind.REPRODUCED
+
+
+def test_a_relative_claim_whose_method_measures_exactly_zero_at_every_seed() -> None:
+    claim = relative_with_value(74.0, -72.0, metric="test_errors")
+    meas = m(Scale.FULL, [0.0, 0.0, 0.0], [80.0, 81.0, 82.0])
+    assert decide(claim, meas, NO_GAP_RULE).kind is VerdictKind.REPRODUCED
+    verdict = decide(claim, meas, CFG)
+    assert (verdict.kind, verdict.reason) == (VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP)
+    assert verdict.tolerance["method_mean"] == 0
 
 
 def test_the_gap_rule_leaves_other_outcomes_alone() -> None:

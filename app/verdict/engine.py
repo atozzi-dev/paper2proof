@@ -5,6 +5,7 @@ It is deliberately asymmetric: "inconclusive" is easy to reach, "not reproduced"
 """
 
 import math
+from collections.abc import Sequence
 
 from scipy.stats import t as student_t
 
@@ -88,6 +89,19 @@ def _other_unit(ours: float, paper: float, claim: Claim, cfg: VerdictConfig) -> 
     return abs(100 * ours - paper) <= calibration_band(paper, claim, cfg) or abs(
         ours - 100 * paper
     ) <= calibration_band(100 * paper, claim, cfg)
+
+
+def measured_nothing(values: Sequence[float], reported: float, w: float) -> bool:
+    """Exactly 0 at every seed, where the paper's value is not 0 within the tolerance: more
+    likely a script that counted nothing (an empty test set) than a perfect model (no errors)
+    or a useless one (no accuracy), so it says nothing for or against the paper (A-89)."""
+    return not any(values) and abs(reported) > w
+
+
+def _tolerance(claim: Claim, cfg: VerdictConfig) -> float:
+    """The tolerance on the method's own value, for a claim judged on a difference."""
+    level = abs(claim.reported_value or 0.0)
+    return max(cfg.tol_rel * level, cfg.tol_abs.get(claim.metric, cfg.default_tol_abs))
 
 
 def is_tie(claim: Claim) -> bool:
@@ -176,9 +190,7 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
         tolerance = {"w": w, "v": reported}
         if measurements.scale is Scale.REDUCED:
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.REDUCED_SCALE_ABSOLUTE
-        elif cfg.implausible_ratio is not None and v < -w and not any(values):
-            # No errors at all, at every seed, where the paper has some: more likely a script
-            # that counted nothing (an empty test set) than a perfect model (A-89).
+        elif cfg.implausible_ratio is not None and measured_nothing(values, v, w):
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP
         elif mean >= v - w:
             kind, reason = VerdictKind.REPRODUCED, None
@@ -217,7 +229,10 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
             (full or band is not None)
             and reported is not None
             and cfg.implausible_ratio is not None
-            and far_off(own, reported, cfg.implausible_ratio)
+            and (
+                far_off(own, reported, cfg.implausible_ratio)
+                or measured_nothing(measurements.per_seed, reported, _tolerance(claim, cfg))
+            )
         ):
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP
             tolerance["method_mean"] = own

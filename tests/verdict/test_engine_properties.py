@@ -109,8 +109,39 @@ def test_p3_better_is_never_worse(data: st.DataObject, eps: float) -> None:
     if decide(claim, meas, CFG).kind is not VerdictKind.REPRODUCED:
         return
     better = Measurements(scale=Scale.FULL, per_seed=[v + eps for v in per_seed])
-    assume(any(better.per_seed))  # exactly zero at every seed has its own rule (A-89)
+    assume(any(better.per_seed) or not _measured_nothing(claim, better))  # its own rule (A-89)
     assert decide(claim, better, CFG).kind is VerdictKind.REPRODUCED
+
+
+def _measured_nothing(claim: Claim, meas: Measurements) -> bool:
+    """A-89's premise, from the inputs: 0 at every seed, and a paper value that is not 0 within
+    the tolerance."""
+    v = claim.reported_value
+    if v is None or any(meas.per_seed):
+        return False
+    w = max(CFG.tol_rel * abs(v), CFG.tol_abs.get(claim.metric, CFG.default_tol_abs))
+    if claim.claim_type is ClaimType.ABSOLUTE:
+        w = max(w, 2 * (claim.reported_std or 0.0))
+    return abs(v) > w
+
+
+@st.composite
+def zero_cases(draw: st.DrawFn) -> tuple[Claim, Measurements]:
+    claim = draw(claims(draw(st.sampled_from(list(ClaimType)))))
+    k = draw(st.integers(min_value=3, max_value=8))
+    base = draw(st.lists(value, min_size=k, max_size=k))
+    relative = claim.claim_type is ClaimType.RELATIVE
+    return claim, Measurements(
+        scale=Scale.FULL, per_seed=[0.0] * k, baseline_per_seed=base if relative else None
+    )
+
+
+@EXAMPLES
+@given(zero_cases())
+def test_p15_exactly_zero_at_every_seed_is_no_evidence(case: tuple[Claim, Measurements]) -> None:
+    claim, meas = case
+    assume(_measured_nothing(claim, meas))
+    assert decide(claim, meas, CFG).kind is VerdictKind.INCONCLUSIVE
 
 
 def _negate(x: float | None) -> float | None:
@@ -196,7 +227,7 @@ def test_p7_a_value_k_times_off_is_never_an_accusation(case: tuple[Claim, Measur
 
 
 @EXAMPLES
-@given(st.one_of(cases(), far_off_cases()))
+@given(st.one_of(cases(), far_off_cases(), zero_cases()))
 def test_p8_the_gap_rule_only_replaces_an_accusation_or_high_variance(
     case: tuple[Claim, Measurements],
 ) -> None:
@@ -205,9 +236,11 @@ def test_p8_the_gap_rule_only_replaces_an_accusation_or_high_variance(
     before, after = decide(claim, meas, NO_GAP_RULE), decide(claim, meas, GAP_ONLY)
     if after == before:
         return
-    zeros = claim.claim_type is ClaimType.ABSOLUTE and not any(meas.per_seed)  # A-89
+    zeros = _measured_nothing(claim, meas)  # A-89
     assert meas.scale is Scale.FULL and (zeros or _far_off(claim, meas))
-    if claim.claim_type is ClaimType.ABSOLUTE and not zeros:
+    if claim.claim_type is ClaimType.ABSOLUTE and zeros:
+        assert before.kind in (VerdictKind.REPRODUCED, VerdictKind.NOT_REPRODUCED)
+    elif claim.claim_type is ClaimType.ABSOLUTE:
         assert before.kind is VerdictKind.NOT_REPRODUCED or before.reason is (
             ReasonCode.HIGH_VARIANCE
         )
