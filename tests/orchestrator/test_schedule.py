@@ -6,7 +6,7 @@ import time
 import pytest
 
 from app.domain.models import PlanSchedule, SetupItem, SetupKind
-from app.orchestrator.schedule_quotes import checked_schedule
+from app.orchestrator.schedule_quotes import _gives_rate, checked_schedule
 from app.orchestrator.setup_check import Declared, held_out_rows, unstated_schedule
 
 TORCH = {"workspace/train.py": "loss = f(x)\nloss.backward()\nopt.step()\n"}
@@ -248,6 +248,14 @@ def _stated(text: str) -> tuple[bool, bool]:
         "We use SGD and mixup with \\alpha = 0.2",
         "The attack uses a step size of 2/255",
         "StepLR with a step size of 30 epochs",
+        "We select the learning rate from 0.1, 0.01 and 0.001 on the validation set",
+        "Learning rates of 0.1, 0.01 and 0.001 were compared",
+        "We ran it with learning rates 0.1 and 0.01",
+        "The learning rate was 0.1, 0.01 or 0.001",
+        "The learning rate is chosen among 0.1 and 0.01",
+        "For the baseline of Smith et al. the learning rate was 0.1",
+        "The learning rate is cut to 0.01",
+        "Adam and a focal loss with \\alpha = 0.25",
     ],
 )
 def test_a_sentence_about_something_else_is_no_schedule(text: str) -> None:
@@ -283,6 +291,10 @@ def test_a_sentence_on_the_whole_training_gives_its_length(text: str) -> None:
         "We optimise with Adam (lr = 0.0003, batch size 64)",
         "trained with Adam at a step size of 0.001",
         "SGD with $\\eta = 0.1$ on all the datasets",
+        "The learning rate is 0.1, divided by 10 twice",
+        "We chose a learning rate of 0.1",
+        "We selected a learning rate of 0.001 for Adam",
+        "A learning rate of 0.1, 0.9 momentum and a batch size of 128",
     ],
 )
 def test_a_sentence_with_the_value_gives_the_learning_rate(text: str) -> None:
@@ -314,3 +326,11 @@ def test_a_hostile_quote_is_read_quickly(filler: str) -> None:
 def test_a_quote_may_write_the_paper_s_latex_as_plain_text(paper: str, quote: str) -> None:
     kept = checked_schedule(_quoted(quote, None), paper)
     assert kept is not None and kept.training_length is not None
+
+
+@pytest.mark.parametrize("filler", ["$", "$ ", ", ", "and "])
+def test_a_padded_list_of_learning_rates_is_read_quickly(filler: str) -> None:
+    line = "We ran it with learning rates 0.1 " + filler * (1900 // len(filler))
+    start = time.perf_counter()
+    _gives_rate(line)
+    assert time.perf_counter() - start < 2  # about 40 s before
