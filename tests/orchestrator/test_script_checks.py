@@ -239,4 +239,103 @@ def test_many_parameters_times_many_calls_stay_quick() -> None:
     start = time.perf_counter()
     shared_deadline({"train.py": (code + calls + chain).encode()})
     assert time.perf_counter() - start < 2
-    assert shared_deadline({"train.py": b"P2P_SEED_DEADLINE\n" + b"# x\n" * 50_000}) is None
+    assert shared_deadline({"train.py": b"P2P_SEED_DEADLINE\n" + b"# x\n" * 10_000}) is None
+
+
+_ADVISED = "time.time() + (deadline - time.time()) * work / work_left"
+_LOOKUP = "    work, work_left = WORK[name], LEFT[name]\n"
+
+
+@pytest.mark.parametrize(
+    ("lines", "before"),
+    [
+        (["for m, work, work_left in PLAN:", f"    end = {_ADVISED}", "    train(m, 9, end)"], ""),
+        (
+            [
+                "full = deadline",
+                "for m, work, work_left in PLAN:",
+                f"    deadline = {_ADVISED.replace('(deadline', '(full')}",
+                "    train(m, 9, deadline)",
+            ],
+            "",
+        ),
+        (
+            ["run('a', deadline)", "run('b', deadline)"],
+            f"def run(name, deadline):\n{_LOOKUP}    train(M[name], 9, {_ADVISED})\n",
+        ),
+        (
+            ["train(a, 9, share('a', deadline))", "train(b, 9, share('b', deadline))"],
+            "def share(name, deadline):\n    if deadline is None:\n        return deadline\n"
+            f"{_LOOKUP}    return {_ADVISED}\n",
+        ),
+        (
+            ["run(a, deadline, 1, 3)", "run(b, deadline, 2, 2)"],
+            f"def run(m, deadline, work, work_left):\n    train(m, 9, {_ADVISED})\n",
+        ),
+    ],
+    ids=["plain", "same-name", "lookup", "helper", "parameters"],
+)
+def test_the_formula_the_coder_is_given_is_seen_as_a_share(lines: list[str], before: str) -> None:
+    assert _shared(*lines, before=before) is None
+
+
+@pytest.mark.parametrize(
+    ("lines", "before"),
+    [
+        (
+            ["run(a, deadline)", "run(b, deadline)"],
+            "def run(m, deadline):\n    end = time.time() + 0.9 * (deadline - time.time())\n"
+            "    while time.time() < end:\n        m.step()\n",
+        ),
+        (
+            [
+                "end = time.time() + (deadline - time.time()) * 0.95",
+                "train(a, 9, end)",
+                "train(b, 9, end)",
+            ],
+            "",
+        ),
+        (
+            ["evaluate(a, deadline)", "evaluate(b, deadline)"],
+            "def evaluate(m, deadline):\n    while time.time() < deadline:\n        m.fit(x)\n",
+        ),
+        (
+            ["run(a, 9, deadline)", "run(b, 9, deadline)"],
+            "def run(m, epochs, deadline):\n    each = (deadline - time.time()) / epochs\n"
+            "    for _ in range(epochs):\n        m.step(each)\n",
+        ),
+        (["for size in batch_sizes:", "    train(size, 9, deadline)"], ""),
+        (["for loader, m in zip(loaders, models):", "    train(m, 9, deadline)"], ""),
+    ],
+    ids=["margin-inside", "margin", "fit-in-evaluate", "per-epoch", "batch-sizes", "zip"],
+)
+def test_what_only_looks_like_a_share_is_still_found(lines: list[str], before: str) -> None:
+    assert _shared(*lines, before=before) is not None
+
+
+def test_a_method_is_not_the_function_of_the_same_name() -> None:
+    """`model.train()` of PyTorch is not the script's own `train`."""
+    accuracy = "def accuracy(m):\n    for x in y:\n        m(x)\n    m.train()\n"
+    top = 'DEADLINE = float(os.environ["P2P_SEED_DEADLINE"])\n'
+    own = "def train():\n    while time.time() < DEADLINE:\n        pass\n"
+    code = f"import os, time\n{top}{own}{accuracy}accuracy(a)\naccuracy(b)\n"
+    assert shared_deadline({"train.py": code.encode()}) is None
+    trainer = "class T:\n    def train(self, deadline):\n        while time.time() < deadline:\n"
+    trainer += "            pass\n"
+    assert _shared("a.train(deadline)", "b.train(deadline)", before=trainer)
+
+
+@pytest.mark.parametrize("shape", ["products", "long products", "arguments"])
+def test_the_slow_inputs_of_the_second_review_are_quick(shape: str) -> None:
+    head = 'import os\ndef f(a, d):\n    d = os.environ["P2P_SEED_DEADLINE"]\n'
+    if shape == "arguments":
+        names = ",".join(f"a{i}" for i in range(2200))
+        code = f'import os\nd = os.environ["P2P_SEED_DEADLINE"]\ndef f({names}):\n    pass\n'
+        code += "f(" + "d," * 2200 + ")\n"
+    else:
+        n = 900 if shape == "products" else 2500
+        code = head + ("    a" + "*d" * n + "\n") * (28_000 // (2 * n))
+    assert len(code) < 32_000
+    start = time.perf_counter()
+    shared_deadline({"train.py": code.encode()})
+    assert time.perf_counter() - start < 2

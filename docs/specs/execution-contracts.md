@@ -417,7 +417,7 @@ the seed's whole deadline: the first could take all the time, and in one run the
 never trained (9,000 errors out of 10,000). `script_checks.shared_deadline` follows the deadline
 through assignments, returns and calls, and looks for two calls in a row, or one in a loop over
 models, of functions that train: they loop, call `fit`, or call one that does, and are given the
-deadline or find it by themselves. A share (any product or quotient), a function that shares the
+deadline or find it by themselves. A share (a product or quotient; `0.9 * left` is only a margin), a function that shares the
 time out itself, an evaluation, a loop over epochs or batches and the two sides of an `if` do not
 count. `run_smoke` then answers with the way to share the time in proportion to each model's
 work, at no smoke run; the same script sent again runs, and a run is told at most 3 times, never
