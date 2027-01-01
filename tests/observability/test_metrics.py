@@ -85,7 +85,7 @@ def test_priming_creates_every_bounded_series_at_zero(monkeypatch: pytest.Monkey
 
 def test_every_reaper_action_is_primed() -> None:
     source = (ROOT / "app" / "orchestrator" / "reaper.py").read_text(encoding="utf-8")
-    used = set(re.findall(r'"((?:job|bucket|ledger|gateway)_[a-z_]+|error)"', source))
+    used = set(re.findall(r'"((?:job|bucket|cache|ledger|gateway)_[a-z_]+|error)"', source))
     assert used and used <= set(metrics.REAPER_ACTIONS)
 
 

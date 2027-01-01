@@ -26,6 +26,7 @@ import secrets
 import shutil
 import stat
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,6 +51,8 @@ _BUILTIN_NETWORKS = frozenset({"host", "bridge", "none", "default"})
 _TRASH = re.compile(
     r"^\.trash-(p2p-(?:prov|fetch|exec|smoke)-([0-9a-z]{26})-[0-9]{1,4})-[0-9a-f]{8}$"
 )
+# An overlay and its digest, or what a killed job left of them (images/provisioner/provision.py).
+_OVERLAY = re.compile(r"^((?:\.tmp-r_[0-9a-z]{26}-)?[0-9a-f]{64})\.(?:tar\.zst|sha256)$")
 _INJECT_PATH = re.compile(r"^/etc/p2p/(?!\.\.?$)[a-z0-9._-]{1,64}$")
 _STATES = {
     "created": JobState.PENDING,
@@ -89,6 +92,35 @@ def _plain_dir(path: Path) -> Path:
     if info is None or not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"{path} is not a directory: refused")
     return path
+
+
+def _trim_overlays(root: Path, max_bytes: int) -> int:
+    folder = root
+    for part in ("cache", "overlays"):  # the provision jobs write here: never through a link
+        folder = folder / part
+        found = _lstat(folder, str(folder))
+        if found is None or not stat.S_ISDIR(found.st_mode):
+            return 0
+    files: dict[str, list[Path]] = {}
+    sizes: Counter[str] = Counter()
+    used: dict[str, float] = {}
+    for path in folder.iterdir():
+        match = _OVERLAY.fullmatch(path.name)
+        if match is None or not stat.S_ISREG((info := path.lstat()).st_mode):
+            continue
+        key = match.group(1)
+        files.setdefault(key, []).append(path)
+        sizes[key] += info.st_size
+        used[key] = max(used.get(key, 0.0), info.st_atime, info.st_mtime)
+    total, deleted = sizes.total(), 0
+    for key in sorted(files, key=lambda k: (used[k], k)):
+        if total <= max_bytes:
+            break
+        for path in files[key]:
+            path.unlink(missing_ok=True)
+        total -= sizes[key]
+        deleted += 1
+    return deleted
 
 
 def _when(value: object) -> datetime | None:
@@ -198,6 +230,11 @@ class DevDockerBackend:
             if info is not None and self._ours(info):
                 await self._cli("rm", "-f", job.name)
             await asyncio.to_thread(shutil.rmtree, job, True)
+
+    async def trim_cache(self, max_bytes: int) -> int:
+        """Delete the package overlays unused for longest until the rest fits in `max_bytes`;
+        returns how many. Never while a provision job runs. A deleted one is only rebuilt."""
+        return await asyncio.to_thread(_trim_overlays, self._root, max_bytes)
 
     async def list_run_buckets(self) -> list[tuple[str, datetime]]:
         folder = self._root / "buckets"

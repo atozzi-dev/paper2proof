@@ -347,6 +347,13 @@ async def test_both_copies_of_the_run_bucket_are_created_and_deleted(tmp_path: P
     assert local.buckets == remote.buckets == set()
 
 
+async def test_only_the_cache_on_this_host_is_trimmed(tmp_path: Path) -> None:
+    backend, local, remote, _ = _hybrid(tmp_path)
+    local.cache_files = 2
+    assert await backend.trim_cache(10) == 2
+    assert local.cache_limits == [10] and remote.cache_limits == []
+
+
 async def test_the_reaper_sees_local_and_remote_jobs_and_there_is_no_gateway(
     tmp_path: Path,
 ) -> None:

@@ -28,6 +28,7 @@ from app.execution.backend import (
     JobState,
     JobStatusUnavailable,
     ReportsFailures,
+    TrimsCache,
 )
 from app.execution.naming import bucket_name
 from app.execution.run_storage import MAX_READ_BYTES, RunStorage
@@ -403,6 +404,10 @@ class HybridJobBackend:
             *await self._remote.list_jobs(prefix),
             *sandboxed,
         ]
+
+    async def trim_cache(self, max_bytes: int) -> int:
+        """Only this host's copy, the one the provision jobs write, is on a disk of ours."""
+        return await self._local.trim_cache(max_bytes) if isinstance(self._local, TrimsCache) else 0
 
     async def list_run_buckets(self) -> list[tuple[str, datetime]]:
         """Both copies, by name, with the older creation time (the reaper's age check)."""

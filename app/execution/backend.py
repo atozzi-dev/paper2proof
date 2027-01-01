@@ -185,6 +185,13 @@ class JobBackend(Protocol):
 
 
 @runtime_checkable
+class TrimsCache(Protocol):
+    """A backend whose package cache is on a disk of ours, so somebody has to limit it (A-87)."""
+
+    async def trim_cache(self, max_bytes: int) -> int: ...  # how many overlays it deleted
+
+
+@runtime_checkable
 class ReportsFailures(Protocol):
     """A backend that can say why a FAILED job failed, when the platform said so (A-51): a
     reason from a fixed vocabulary ("disk_full"), never the platform's own text."""

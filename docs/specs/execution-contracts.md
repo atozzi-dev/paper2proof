@@ -699,7 +699,10 @@ Base URL: `https://api.tokenfactory.nebius.com/sandboxes`, headers `Authorizatio
   has nobody watching it and is cancelled at once (it still mounts the run bucket read-write).
 - Delete `p2p-run-*` buckets older than 24 h whose run is terminal and whose bundle exists
   (`bundles/<run_id>/proof-bundle.tar.gz`), and only when none of the run's jobs is still running.
-  No bundle, no deletion: the bucket is kept and the action is counted.
+  Without a bundle the bucket of a failed, cancelled or over-budget run is deleted after 7 days;
+  the one of a completed run is kept (its bundle is missing, which should not happen).
+- Keep the package cache of this host (hybrid deploy) under 3 GB: the overlays unused for longest
+  go first, and never while a provision job runs. A deleted overlay is rebuilt when needed.
 - Ledger gaps: a `jobs` row that was never settled (the control plane died while watching it) and
   whose run is terminal is charged once its job is terminal, from its first submission to now
   (capped at the 1 h platform timeout) at the kind's on-demand rate, then marked settled. At

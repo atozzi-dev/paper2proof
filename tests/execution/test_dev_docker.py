@@ -641,3 +641,72 @@ async def test_a_canary_hash_under_another_arxiv_id_gets_no_job(tmp_path: Path) 
     with pytest.raises(LocalTrustedRefused, match="canary"):
         await _backend(tmp_path, docker, arxiv_id="2106.09685").submit(_spec())
     assert not [c for c in docker.calls if c[1] == "run"]
+
+
+# --- package cache (A-87) ----------------------------------------------------------------------
+
+
+def _overlay(root: Path, key: str, size: int, used: int, *, sidecar: bool = True) -> None:
+    folder = root / "cache" / "overlays"
+    folder.mkdir(parents=True, exist_ok=True)
+    archive = folder / f"{key}.tar.zst"
+    archive.write_bytes(b"x" * size)
+    os.utime(archive, (used, 1))  # read at `used`, written long before
+    if sidecar:
+        (folder / f"{key}.sha256").write_text("0" * 10)
+        os.utime(folder / f"{key}.sha256", (1, 1))
+
+
+def _cached(root: Path) -> set[str]:
+    return {p.name for p in (root / "cache" / "overlays").iterdir()}
+
+
+async def test_the_overlays_unused_for_longest_go_first(tmp_path: Path) -> None:
+    old, mid, new = "a" * 64, "b" * 64, "c" * 64
+    _overlay(tmp_path, new, 100, 3000)
+    _overlay(tmp_path, old, 100, 1000)
+    _overlay(tmp_path, mid, 100, 2000)
+    backend = _backend(tmp_path, Docker())
+    assert await backend.trim_cache(330) == 0  # 3 archives and 3 digests: 330 bytes
+    assert await backend.trim_cache(329) == 1
+    assert _cached(tmp_path) == {f"{k}.{e}" for k in (mid, new) for e in ("tar.zst", "sha256")}
+    assert await backend.trim_cache(0) == 2
+    assert _cached(tmp_path) == set()
+
+
+async def test_what_a_killed_job_left_half_written_counts_too(tmp_path: Path) -> None:
+    half, key = f".tmp-{RUN}-{'d' * 64}", "e" * 64
+    _overlay(tmp_path, half, 100, 1000, sidecar=False)
+    _overlay(tmp_path, key, 100, 2000)
+    assert await _backend(tmp_path, Docker()).trim_cache(150) == 1
+    assert _cached(tmp_path) == {f"{key}.tar.zst", f"{key}.sha256"}
+
+
+async def test_only_the_cache_s_own_files_are_ever_deleted(tmp_path: Path) -> None:
+    _overlay(tmp_path, "notes", 100, 1000, sidecar=False)
+    (tmp_path / "cache" / "overlays" / f"{'f' * 64}.tar.zst").mkdir()
+    (tmp_path / "cache" / "hf").mkdir()
+    assert await _backend(tmp_path, Docker()).trim_cache(0) == 0
+    assert _cached(tmp_path) == {"notes.tar.zst", f"{'f' * 64}.tar.zst"}
+    assert (tmp_path / "cache" / "hf").is_dir()
+
+
+async def test_no_cache_yet_is_nothing_to_trim(tmp_path: Path) -> None:
+    assert await _backend(tmp_path, Docker()).trim_cache(0) == 0
+
+
+@pytest.mark.parametrize("linked", ["cache", "cache/overlays"])
+async def test_a_linked_cache_is_never_trimmed(tmp_path: Path, linked: str) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    _overlay(elsewhere, "a" * 64, 10, 1000)
+    link, target = tmp_path / linked, elsewhere / linked
+    link.parent.mkdir(exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))  # type: ignore[attr-defined]
+    else:
+        link.symlink_to(target)
+    with pytest.raises(ValueError, match="link"):
+        await _backend(tmp_path, Docker()).trim_cache(0)
+    assert len(_cached(elsewhere)) == 2
