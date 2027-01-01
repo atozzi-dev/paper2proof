@@ -55,7 +55,7 @@ from app.orchestrator.budget import PerRunLimits, SpendKind
 from app.orchestrator.context import RunContext
 from app.orchestrator.cost_estimate import EXEC_PLATFORM, EXEC_PRESET, estimate_plan_cost
 from app.orchestrator.fsm import StepResult
-from app.orchestrator.setup_check import correct_setup, reduced_by
+from app.orchestrator.setup_check import checked_schedule, correct_setup, reduced_by
 from app.orchestrator.steps.common import (
     PAPER_EXCERPT_CHARS,
     ingested_paper,
@@ -538,7 +538,10 @@ class PlanningStep:
             plan = await self._fetchable(
                 ctx, self._dataset_check, plan, history, selected, named, minutes
             )
-        return await self._packaged(ctx, plan, inputs.discovery)
+        plan = await self._packaged(ctx, plan, inputs.discovery)
+        text = inputs.paper[1] if inputs.paper is not None else None  # what the Planner read
+        schedule = await ctx.run_cpu(checked_schedule, plan.schedule, text)
+        return plan.model_copy(update={"schedule": schedule})
 
     async def _packaged(self, ctx: RunContext, plan: Plan, discovery: Discovery) -> Plan:
         """The plan's packages through the policy, with the authors' package and notes."""

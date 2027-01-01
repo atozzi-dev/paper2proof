@@ -1,6 +1,6 @@
 ---
 role: reader
-version: "2"
+version: "3"
 output_schema: app.orchestrator.steps.extracting_claims.ReaderOutput
 ---
 You extract the quantitative, testable claims of a machine-learning paper.
@@ -33,6 +33,9 @@ Comparisons with baselines matter most: return them as RELATIVE claims.
   method that beats the baseline has a NEGATIVE claimed_delta. Examples: accuracy 85.2% against
   83.5% gives claimed_delta 1.7; logloss 0.2695 against 0.2730 gives claimed_delta -0.0035;
   "reduces the error by 0.5 points" gives claimed_delta -0.5.
+- A percentage OF the baseline's value is not a difference: "reduces the error by 20%, to 8.0%"
+  means a baseline of 10.0% and a claimed_delta of -2.0, never -20. When the paper gives no
+  value to compute it from, claimed_delta is null.
 - A difference you compute from two numbers the paper states is not an invented number. Compute
   it from the values exactly as written, and make the text state both values and the
   difference with the paper's unit, for example:

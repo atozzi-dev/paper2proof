@@ -21,7 +21,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
-from app.domain.models import SetupItem, SetupKind, SetupRecord
+from app.domain.models import PlanSchedule, SetupItem, SetupKind, SetupRecord
 from app.orchestrator.script_checks import constants, held_out_line, names_read, parsed
 from app.verdict.calibration import LEARNING_RATE, TRAINING_LENGTH
 
@@ -51,6 +51,13 @@ _GRADIENTS = re.compile(
     r"|\bGradientTape\b|\bvalue_and_grad\b"
 )
 _NUMBER_NEXT = r"[~≈]?\.?\d"
+MIN_QUOTE = 10  # letters and digits: a sentence, not a number found anywhere
+MAX_QUOTE = 300
+_HAS_NUMBER = re.compile(
+    r"\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|twenty|fifty|hundred|thousand"
+    r"|million)\b",
+    re.IGNORECASE,
+)
 _PRETRAIN = re.compile(r"pre-?train")
 _RATE_WORDS = r"(?:learning[ -]rate|\blr\b)"
 _RATE_STATED = re.compile(rf"{_RATE_WORDS}s? ?(?:of|=|:|is)? ?{_NUMBER_NEXT}")
@@ -434,19 +441,50 @@ def held_out_doubt(value: str) -> str:
     return f"{clean(value)[:20]} declared; validation rows are taken out of them"
 
 
-def unstated_schedule(items: Sequence[SetupItem], sources: Mapping[str, str]) -> list[str]:
-    """Which of the training length and the learning rate no condition gives with a number, for a
-    script that trains by gradients (A-85): we chose them. Empty when the paper gives both, or
-    when nothing in the workspace's own code is trained that way."""
+def checked_schedule(schedule: PlanSchedule | None, paper: str | None) -> PlanSchedule | None:
+    """The Planner's quotes of the training schedule that the paper's text really has (letters
+    and digits compared) and that give a number (A-86). None without quotes or without a text:
+    the conditions are then read by their words, as before."""
+    if schedule is None or not paper:
+        return None
+    text = _letters(paper)
+
+    def found(quote: str | None) -> str | None:
+        letters = _letters(quote or "")
+        known = len(letters) >= MIN_QUOTE and letters in text and _HAS_NUMBER.search(quote or "")
+        return clean(quote or "")[:MAX_QUOTE].strip() if known else None
+
+    return PlanSchedule(
+        training_length=found(schedule.training_length),
+        learning_rate=found(schedule.learning_rate),
+    )
+
+
+def _letters(text: str) -> str:
+    return "".join(c for c in text.casefold() if c.isalnum())
+
+
+def unstated_schedule(
+    items: Sequence[SetupItem], sources: Mapping[str, str], quoted: PlanSchedule | None = None
+) -> list[str]:
+    """Which of the training length and the learning rate the paper does not give with a number,
+    for a script that trains by gradients (A-85): we chose them. The Planner's checked quotes say
+    it (A-86); without them, the conditions' words do. Empty when the paper gives both, or when
+    nothing in the workspace's own code is trained that way."""
     if not any(_GRADIENTS.search(code) for code in sources.values()):
         return []
     stated = [(clean(i.name).casefold(), clean(i.paper).casefold()) for i in items]
     missing = []
-    if not any(_gives_length(name, paper) for name, paper in stated):
+    if quoted is not None:
+        length, rate = quoted.training_length is not None, quoted.learning_rate is not None
+    else:
+        length = any(_gives_length(name, paper) for name, paper in stated)
+        rate = any(_gives_rate(name, paper) for name, paper in stated)
+    if not length:
         missing.append(TRAINING_LENGTH)
     texts = " ; ".join(f"{name} {paper}" for name, paper in stated)
     line_search = _LBFGS.search(texts) is not None and _OTHER_OPTIMIZER.search(texts) is None
-    if not line_search and not any(_gives_rate(name, paper) for name, paper in stated):
+    if not line_search and not rate:
         missing.append(LEARNING_RATE)
     return missing
 

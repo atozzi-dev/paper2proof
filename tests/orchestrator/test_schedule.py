@@ -3,8 +3,13 @@ and validation rows taken out of the declared training rows."""
 
 import pytest
 
-from app.domain.models import SetupItem, SetupKind
-from app.orchestrator.setup_check import Declared, held_out_rows, unstated_schedule
+from app.domain.models import PlanSchedule, SetupItem, SetupKind
+from app.orchestrator.setup_check import (
+    Declared,
+    checked_schedule,
+    held_out_rows,
+    unstated_schedule,
+)
 
 TORCH = {"workspace/train.py": "loss = f(x)\nloss.backward()\nopt.step()\n"}
 LENGTH, RATE = "training length", "learning rate"
@@ -148,3 +153,54 @@ def test_a_number_below_the_whole_split_already_counts_the_validation_rows() -> 
     assert held_out_rows(CASES, _declared("54000"), 60000, files) == {}
     assert held_out_rows(CASES, _declared(), None, files) == {}
     assert held_out_rows([_item("batch size", "60000")], _declared(), 60000, files) == {}
+
+
+# --- the Planner quotes the paper's schedule (A-86) -------------------------------------------
+
+PAPER = (
+    "## Experiments\nWe train every network for 90 epochs.  The learning rate starts at $10^{-1}$\n"
+    "and is divided by 10. Warmup lasts 5 epochs. We train until convergence on CIFAR."
+)
+
+
+def _quoted(length: str | None, rate: str | None) -> PlanSchedule:
+    return PlanSchedule(training_length=length, learning_rate=rate)
+
+
+def test_a_quote_counts_only_when_the_paper_has_it_with_a_number() -> None:
+    """The Planner says what the quote means, code checks that the paper says it."""
+    length, rate = (
+        "We train every network for 90 epochs",
+        "the learning rate starts at $10^{-1}$ and",
+    )
+    assert checked_schedule(_quoted(length, rate), PAPER) == _quoted(length, rate)
+    assert checked_schedule(_quoted("trained for 200 epochs", rate), PAPER) == _quoted(None, rate)
+    assert checked_schedule(_quoted("We train until convergence", " "), PAPER) == _quoted(
+        None, None
+    )
+    assert checked_schedule(_quoted("90", "1"), PAPER) == _quoted(None, None)  # no sentence
+
+
+def test_without_quotes_or_a_paper_the_conditions_are_read_as_before() -> None:
+    assert checked_schedule(None, PAPER) is None
+    assert checked_schedule(_quoted("We train every network for 90 epochs", None), None) is None
+
+
+@pytest.mark.parametrize("paper", ["5 epochs linear warmup", "0.1, 0.01 or 0.001 by grid search"])
+def test_the_quotes_decide_over_the_wording_of_the_conditions(paper: str) -> None:
+    """The A-85 review's wordings: the lists read them as stated."""
+    items = [_item("training", paper), _item("learning rate", paper, "s2")]
+    assert unstated_schedule(items, TORCH, _quoted(None, None)) == [LENGTH, RATE]
+    quoted = _quoted("for 90 epochs", "starts at 0.1")
+    assert unstated_schedule([], TORCH, quoted) == []
+    assert unstated_schedule([], TORCH, _quoted("for 90 epochs", None)) == [RATE]
+    lbfgs = [_item("optimizer", "LBFGS")]
+    assert unstated_schedule(lbfgs, TORCH, _quoted("200 steps", None)) == []
+    assert unstated_schedule([], {"workspace/a.py": "print(1)"}, _quoted(None, None)) == []
+
+
+def test_a_long_quote_is_cut_after_it_is_checked() -> None:
+    text = "We train for 90 epochs " + "and more words " * 60
+    kept = checked_schedule(_quoted(text, None), text)
+    assert kept is not None and kept.training_length is not None
+    assert len(kept.training_length) == 300

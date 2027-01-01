@@ -27,12 +27,14 @@ from app.domain.models import (
     Plan,
     PlanArtifact,
     PlanMode,
+    PlanSchedule,
     RunStatus,
     Scale,
     SetupItem,
     SetupKind,
     StepName,
 )
+from app.domain.paper import IngestedPaper, Section
 from app.execution.package_policy import PYPI
 from app.models.client import Message, Role
 from app.models.fake import FakeModelClient
@@ -573,8 +575,6 @@ async def test_planned_claims_take_the_type_the_paper_gives(store: Store, tmp_pa
 
 async def test_the_planner_reads_the_paper_s_own_schedule(store: Store, tmp_path: Path) -> None:
     """Scale is the paper's schedule against the budget: the Planner needs the schedule."""
-    from app.domain.paper import IngestedPaper, Section
-
     paper = IngestedPaper(
         arxiv_id="0000.00001",
         sha256="0" * 64,
@@ -1262,3 +1262,26 @@ async def test_with_auto_an_invite_s_spent_gpu_runs_are_named_as_such(
     assert _artifact(tmp_path).gpu_skipped == (
         "a GPU would help this experiment, but this invite has no GPU runs left today"
     )
+
+
+async def test_a_quoted_schedule_is_kept_only_if_the_paper_has_it(
+    store: Store, tmp_path: Path
+) -> None:
+    """A-86: the Planner quotes, code looks the sentence up in the text the Planner read."""
+    text = "All networks are trained\nfor 200 epochs with SGD."
+    paper = IngestedPaper(
+        arxiv_id="2401.00001",
+        sha256="0" * 64,
+        title="T",
+        sections=[Section(title="Training", text=text)],
+        tables=[],
+        source_kind="latex",
+    )
+    LocalArtifactStore(tmp_path).put_json("i", paper.model_dump(mode="json"))
+    plan, _, _ = await _plan(store, tmp_path, "schedule_quoted")
+    assert plan.schedule == PlanSchedule(training_length="trained for 200 epochs")
+
+
+async def test_without_the_paper_s_text_no_quote_is_kept(store: Store, tmp_path: Path) -> None:
+    plan, _, _ = await _plan(store, tmp_path, "schedule_quoted")
+    assert plan.schedule is None

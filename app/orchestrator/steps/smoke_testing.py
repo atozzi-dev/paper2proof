@@ -34,6 +34,7 @@ from app.domain.models import (
     ExecTarget,
     PackageReq,
     Plan,
+    PlanSchedule,
     SetupItem,
     SetupRecord,
     StepName,
@@ -812,6 +813,7 @@ class SmokeTestingStep:
                             why,
                             planned_splits(plan.datasets),
                             _rows_of_the_training_split(plan, schemas),
+                            plan.schedule,
                         )
                     else:  # pragma: no cover - parse_args only returns the types above
                         raise ToolError(f"unsupported tool {call.name}")
@@ -1317,6 +1319,7 @@ class SmokeTestingStep:
         forced: str | None = None,
         splits: Mapping[str, Sequence[str]] | None = None,
         train_rows: int | None = None,
+        quoted: PlanSchedule | None = None,
     ) -> StepResult:
         if not args.measures:  # the Coder says nothing can be tested faithfully here
             _check_measures(claims, args, {}, state.difference_warned)  # each claim, once
@@ -1413,7 +1416,7 @@ class SmokeTestingStep:
         mixed = await _mixed_splits(ctx, ws, splits or {})  # what will run, accepted or not
         try:
             unstated = await ctx.run_cpu(
-                unstated_schedule, list(setup), _python_sources(ws), timeout_s=10
+                unstated_schedule, list(setup), _python_sources(ws), quoted, timeout_s=10
             )
         except TimeoutError:  # not known: as if the paper stated nothing
             unstated = list(SCHEDULE_PARTS)

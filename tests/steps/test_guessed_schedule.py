@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from app.domain.events import VerdictReadyPayload
-from app.domain.models import DatasetReq, VerdictKind
+from app.domain.models import DatasetReq, PlanSchedule, VerdictKind
 from app.orchestrator.steps.smoke_testing import _rows_of_the_training_split
 from app.storage.store import Store
 from tests.steps import test_execute_to_verdict as verdicts
@@ -94,3 +94,11 @@ async def test_a_chosen_schedule_never_ends_in_not_reproduced(
     assert verdict.kind is kind
     ready = next(p for p in events if isinstance(p, VerdictReadyPayload))
     assert ("Run at reduced scale" in ready.explanation_md) is (kind is VerdictKind.INCONCLUSIVE)
+
+
+async def test_the_planner_s_quotes_say_what_the_paper_gives(store: Store, tmp_path: Path) -> None:
+    """A-86: the same script and conditions, with the paper's sentence on the learning rate."""
+    turns = [_write(SCRIPT), SMOKE, _finish("60000"), _finish("60000")]
+    quoted = PlanSchedule(learning_rate="a learning rate of 10 that decays")
+    stored, _, _ = await _run(store, tmp_path, turns, 70000, 1, schedule=quoted)
+    assert stored["unstated_schedule"] == ["training length"]
