@@ -701,3 +701,61 @@ def test_a_claimed_tie_may_measure_the_same_value() -> None:
     tie = relative(0.0).model_copy(update={"reported_value": 0.91})
     verdict = decide(tie, m(Scale.FULL, [0.91] * 3, [0.91] * 3), CFG)
     assert verdict.reason is not ReasonCode.IDENTICAL_VALUES
+
+
+# --- the paper says the method is worse (spec: A claimed loss, cases 33-37, A-79) -------------
+
+# NAU, production 2026-12-31: "NMU reaches a 98% success rate vs 100%, 2 points lower".
+LOSS = relative(-2.0).model_copy(update={"metric": "success_rate", "reported_value": 98.0})
+LOSS_BASE = [99.0, 99.5, 100.0]
+
+
+@pytest.mark.parametrize("scale", list(Scale))
+@pytest.mark.parametrize(
+    ("by", "reason"),
+    [
+        (-2.0, None),  # 33: as the paper says
+        (1.0, ReasonCode.BETTER_THAN_CLAIMED),  # 34: the opposite, as measured in production
+        (-0.5, ReasonCode.HIGH_VARIANCE),  # 35: worse, by less than half of the claimed loss
+    ],
+)
+def test_33_to_35_a_claimed_loss(scale: Scale, by: float, reason: ReasonCode | None) -> None:
+    verdict = decide(LOSS, shifted(by, LOSS_BASE, scale), REPO_CFG)
+    shown = (
+        VerdictKind.REPRODUCED if scale is Scale.FULL else VerdictKind.REPRODUCED_AT_REDUCED_SCALE
+    )
+    assert (verdict.kind, verdict.reason) == (VerdictKind.INCONCLUSIVE if reason else shown, reason)
+    assert verdict.mean == pytest.approx(by)  # in the claim's own direction
+    assert verdict.tolerance == {"rho": 0.5, "delta": -2.0}
+
+
+def test_36_a_claimed_loss_on_a_lower_is_better_metric() -> None:
+    """Distillation: the student makes 74 test errors, its teacher 67."""
+    claim = relative(7.0).model_copy(
+        update={"metric": "errors", "higher_is_better": False, "reported_value": 74.0}
+    )
+    base = [66.0, 67.0, 68.0]
+    more = decide(claim, m(Scale.FULL, [73.0, 75.0, 74.0], base), REPO_CFG)
+    assert more.kind is VerdictKind.REPRODUCED
+    assert more.ci_low is not None and more.ci_high is not None
+    assert 0 < more.ci_low < 7 < more.ci_high
+    fewer = decide(claim, m(Scale.FULL, [60.0, 62.0, 61.0], base), REPO_CFG)
+    assert fewer.reason is ReasonCode.BETTER_THAN_CLAIMED
+
+
+def test_37_a_claimed_loss_keeps_the_other_guards() -> None:
+    same = decide(LOSS, m(Scale.FULL, LOSS_BASE, LOSS_BASE), REPO_CFG)
+    assert same.reason is ReasonCode.IDENTICAL_VALUES
+    broken = decide(LOSS, m(Scale.FULL, [10.0, 11.0, 12.0], LOSS_BASE), REPO_CFG)
+    assert broken.reason is ReasonCode.IMPLAUSIBLE_GAP
+
+
+def test_a_delta_extracted_with_the_wrong_sign_accuses_nobody() -> None:
+    """Production: "reduce the test RMSE by 1.164" came out as +1.164 on a lower-is-better metric.
+    The method did reduce it: no evidence against the paper."""
+    claim = relative(1.164).model_copy(update={"metric": "rmse", "higher_is_better": False})
+    verdict = decide(claim, m(Scale.FULL, [1.8, 1.9, 1.85], [3.0, 3.1, 3.0]), REPO_CFG)
+    assert (verdict.kind, verdict.reason) == (
+        VerdictKind.INCONCLUSIVE,
+        ReasonCode.BETTER_THAN_CLAIMED,
+    )

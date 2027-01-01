@@ -36,6 +36,7 @@ class ReasonCode(StrEnum):
     IMPLAUSIBLE_GAP = "IMPLAUSIBLE_GAP"  # ABSOLUTE, more than implausible_ratio times off
     BASELINE_MISMATCH = "BASELINE_MISMATCH"  # RELATIVE: our baseline did not reach the paper's
     TIE_EXCEEDED = "TIE_EXCEEDED"            # a claimed tie: the method was clearly better
+    BETTER_THAN_CLAIMED = "BETTER_THAN_CLAIMED"  # a claimed loss: the method was clearly better
     IDENTICAL_VALUES = "IDENTICAL_VALUES"    # RELATIVE: method and baseline equal at every seed
     NOT_MEASURED = "NOT_MEASURED"  # set by VERDICT, never by decide()
 
@@ -87,7 +88,7 @@ repository file states every field, so the hashed bytes pin the whole rule.
 
 ## Algorithm
 
-Normalize direction first: if `higher_is_better` is false, negate `reported_value`, `claimed_delta`, every measurement and every baseline measurement. After that, "higher is better" everywhere.
+Normalize direction first: if `higher_is_better` is false, negate `reported_value`, `claimed_delta`, every measurement and every baseline measurement. After that, "higher is better" everywhere. A RELATIVE claim that says the method is worse is negated once more, so that positive is always what the paper says (A claimed loss, below).
 
 ```
 if claim.claim_type == ABSOLUTE and claim.reported_value is None: return INCONCLUSIVE(UNDERSPECIFIED_CLAIM)
@@ -165,6 +166,8 @@ errors (a count) measured as an 89% error rate has a ratio of 1.2 and stays NOT_
 ### RELATIVE
 
 A claim whose `claimed_delta` is exactly 0 is a tie and has its own rule (A claimed tie, below).
+One whose `claimed_delta` does not favour the method is judged in the paper's direction (A claimed
+loss, below).
 
 ```
 delta = claimed_delta or 0.0
@@ -175,6 +178,7 @@ if scale == FULL and reported_value is not None and implausible_method(own, repo
     return INCONCLUSIVE(IMPLAUSIBLE_GAP)   # numbers still returned; tolerance["method_mean"] = own
 if positive:  return REPRODUCED if scale == FULL else REPRODUCED_AT_REDUCED_SCALE
 if ci_high <= 0:
+    if is_loss(claim):          return INCONCLUSIVE(BETTER_THAN_CLAIMED)   # any scale
     if scale != FULL:           return INCONCLUSIVE(REDUCED_SCALE_CONTRADICTS)
     if baseline_below_paper():  return INCONCLUSIVE(BASELINE_MISMATCH)   # see Baseline calibration
     return NOT_REPRODUCED
@@ -283,6 +287,34 @@ if kind is not INCONCLUSIVE and baseline_below_paper():  return INCONCLUSIVE(BAS
   is its method's value, stated and not derived, so the anchor is a strong one.
 - `tolerance` is `{"tie": w, "delta": 0.0}`, plus the keys of the gap and of the calibration.
 
+#### A claimed loss (RELATIVE, the paper says the method is worse, A-79)
+
+"NMU reaches a 98% success rate vs 100%, 2 points lower" is not "NMU is better". Read that way, a
+run that measured exactly the paper's numbers was NOT_REPRODUCED, and one that measured the
+opposite was reproduced (production, 2026-12-31).
+
+```
+is_loss(claim) = claim_type == RELATIVE and claimed_delta not in (None, 0)
+                 and (claimed_delta > 0) != higher_is_better
+```
+
+Such a claim is judged in the direction the paper states: the differences and the delta are
+negated once more, so `positive` means the whole interval is on the paper's side of zero and the
+mean reaches `rho` of the claimed difference. The numbers are still reported in the original
+direction, with the same `tolerance` (`rho`, `delta`).
+
+- **The opposite is never an accusation**: INCONCLUSIVE(BETTER_THAN_CLAIMED), at any scale. A
+  method better than its own paper says is nothing to hold against the paper, as for a tie. And
+  the sign is often the extraction's mistake, not the paper's words: of the 6 different claims of
+  this kind seen in production, 3 said the method was faster, or reduced the error, and had the
+  metric's direction or the sign of the delta wrong.
+- The method gap and IDENTICAL_VALUES apply as for any difference. The baseline calibration has
+  nothing to stop here, since it only replaces an accusation.
+
+Known limit: a method that our script implements badly is worse than its baseline too, so a
+claimed loss can be reproduced for the wrong reason. Only the method gap (full scale, a factor
+of two) catches that; it is the mirror of a broken baseline that makes a claimed gain easy.
+
 Use `scipy.stats.t.ppf`. If `s == 0`, then `half = 0` (deterministic runs are allowed).
 
 `mean`, `std`, `ci_low` and `ci_high` are reported back in the **original direction** (un-negate before returning).
@@ -372,6 +404,11 @@ Table-driven examples, all with `cfg` defaults unless stated:
 | 30 | as #25 | FULL or REDUCED, both arms at 0.60 | INCONCLUSIVE/BASELINE_MISMATCH |
 | 31 | as #25, v=99.5 (percent, band 0.5) | FULL as #25 (fractions) | INCONCLUSIVE/IMPLAUSIBLE_GAP |
 | 32 | RELATIVE delta=0, v=None | any | INCONCLUSIVE/UNDERSPECIFIED_CLAIM |
+| 33 | RELATIVE delta=-2, v=98, higher is better | FULL / REDUCED method == base - 2 | REPRODUCED / REPRODUCED_AT_REDUCED_SCALE |
+| 34 | as #33 | FULL or REDUCED method == base + 1 | INCONCLUSIVE/BETTER_THAN_CLAIMED |
+| 35 | as #33 | FULL or REDUCED method == base - 0.5 (less than rho * delta) | INCONCLUSIVE/HIGH_VARIANCE |
+| 36 | RELATIVE delta=7, v=74, lower is better | FULL about 7 more / 6 fewer errors than the baseline | REPRODUCED / INCONCLUSIVE/BETTER_THAN_CLAIMED |
+| 37 | as #33 | FULL method == base / method at 11 | INCONCLUSIVE/IDENTICAL_VALUES / INCONCLUSIVE/IMPLAUSIBLE_GAP |
 
 Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`):
 
@@ -404,3 +441,7 @@ Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`)
   NOT_REPRODUCED and is now INCONCLUSIVE/BASELINE_MISMATCH with the same numbers.
 - **P13 (a tie never accuses inside its band):** for any tie, `NOT_REPRODUCED` implies full scale
   and a whole CI worse than the band; a REPRODUCED implies a whole CI inside it.
+- **P14 (a claimed loss never accuses):** for any claimed loss, `kind != NOT_REPRODUCED`, and it is
+  reproduced only when the method is measured worse than its baseline.
+- **P15 (the paper's own numbers reproduce it):** a method and a baseline measured at the paper's
+  values (small spread across seeds) give REPRODUCED, or REPRODUCED_AT_REDUCED_SCALE, for a gain and for a loss.

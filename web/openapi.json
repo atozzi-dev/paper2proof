@@ -833,6 +833,7 @@
           "IMPLAUSIBLE_GAP",
           "BASELINE_MISMATCH",
           "TIE_EXCEEDED",
+          "BETTER_THAN_CLAIMED",
           "IDENTICAL_VALUES",
           "NOT_MEASURED"
         ],

@@ -343,3 +343,44 @@ def test_p13_a_tie_never_accuses_inside_its_band(
         assert high < -w if claim.higher_is_better else low > w
     if verdict.kind in (VerdictKind.REPRODUCED, VerdictKind.REPRODUCED_AT_REDUCED_SCALE):
         assert -w <= low <= high <= w
+
+
+@EXAMPLES
+@given(cases(), value.filter(lambda x: x != 0))
+def test_p14_a_claimed_loss_is_never_an_accusation(
+    case: tuple[Claim, Measurements], delta: float
+) -> None:
+    """And it is reproduced only by a method measured worse than its baseline (A-79)."""
+    claim, meas = case
+    assume(claim.claim_type is ClaimType.RELATIVE)
+    loss = -abs(delta) if claim.higher_is_better else abs(delta)
+    base = meas.baseline_per_seed
+    assert base is not None
+    verdict = decide(claim.model_copy(update={"claimed_delta": loss}), meas, CFG)
+    assert verdict.kind is not VerdictKind.NOT_REPRODUCED
+    if verdict.kind is not VerdictKind.INCONCLUSIVE:
+        sign = 1.0 if claim.higher_is_better else -1.0
+        assert sign * (math.fsum(meas.per_seed) - math.fsum(base)) < 0
+
+
+@EXAMPLES
+@given(
+    claims(ClaimType.RELATIVE),
+    st.sampled_from([0.5, 2.0, 60.0]),
+    st.sampled_from([-0.2, -0.05, 0.05, 0.2]),
+    st.sampled_from(list(Scale)),
+)
+def test_p15_the_papers_own_numbers_reproduce_it(
+    claim: Claim, reported: float, part: float, scale: Scale
+) -> None:
+    """Measuring exactly what the paper says is never held against it, whichever side it
+    favours (A-79: a claimed loss of 2 points, measured as such, was NOT_REPRODUCED)."""
+    delta = part * reported
+    claim = claim.model_copy(update={"reported_value": reported, "claimed_delta": delta})
+    noise = [0.999, 1.0, 1.001]
+    base = [(reported - delta) * x for x in noise]
+    meas = Measurements(scale=scale, per_seed=[b + delta for b in base], baseline_per_seed=base)
+    expected = (
+        VerdictKind.REPRODUCED if scale is Scale.FULL else VerdictKind.REPRODUCED_AT_REDUCED_SCALE
+    )
+    assert decide(claim, meas, CFG).kind is expected

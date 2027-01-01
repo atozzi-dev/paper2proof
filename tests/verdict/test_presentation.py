@@ -486,3 +486,14 @@ def test_templates_say_a_claimed_tie_is_a_tie() -> None:
     )
     assert "clearly better than the baseline, while the paper claims a tie" in better
     assert not contradicts(better, VerdictKind.INCONCLUSIVE)
+
+
+def test_the_template_explains_a_method_better_than_claimed() -> None:
+    claim = CLAIM.model_copy(
+        update={"claim_type": ClaimType.RELATIVE, "baseline_name": "NAC", "claimed_delta": -2.0}
+    )
+    text = template_explanation(
+        _verdict(VerdictKind.INCONCLUSIVE, ReasonCode.BETTER_THAN_CLAIMED), claim
+    )
+    assert "says the method is worse than the baseline, and we measured it better" in text
+    assert not contradicts(text, VerdictKind.INCONCLUSIVE)

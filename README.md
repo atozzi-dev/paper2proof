@@ -150,6 +150,8 @@ are in the code, and most have their own tests.
   below the paper's level cannot accuse it.
 - **Ties.** A claim that two methods are equal is checked as a tie: the whole interval of their
   difference within the metric's margin (0.005 for accuracy, F1 and AUC), at the paper's level.
+- **Losses.** When the paper itself says its method is worse than a baseline, the claim is judged
+  in that direction, and measuring the method better is never held against the paper.
 - **Fidelity check.** Full scale is derived by code, never a label a model writes. The Planner
   lists up to 8 conditions the paper states (training length, model size, data and split,
   optimizer, hyperparameter search), and at the end the Coder declares what its script uses

@@ -122,10 +122,10 @@ def test_a_claimed_difference_that_does_not_favour_the_method() -> None:
     claim = RMSE.model_copy(update={"claimed_delta": delta})
     verdict = _decided(claim, [3.0, 3.2, 3.1], [3.0, 3.1, 3.2])
     facts = judge_facts(claim, verdict)
-    assert f"was extracted as {delta:g}, which does not favour the method" in facts
+    assert f"claims a difference of {delta:g}: the method higher, so worse, by {delta:g}." in facts
     assert "On average the method and the baseline were equal" in facts
-    assert "the CI reaches zero, so it does not show that the method is better" in facts
-    assert "- The verdict code needs the whole CI to favour the method." in facts
+    assert "the CI reaches zero, so it does not show that the method is worse" in facts
+    assert "the whole CI to favour the baseline and a mean difference of 0.582 or higher" in facts
 
 
 def test_no_numbers_when_nothing_was_computed() -> None:
@@ -340,3 +340,26 @@ def test_identical_values_are_explained_as_a_broken_experiment() -> None:
     )
     assert "exactly the same value at every seed" in facts
     assert "exactly the same value at every seed" in template_explanation(verdict, RMSE)
+
+
+def test_a_claimed_loss_is_told_in_the_papers_direction() -> None:
+    """A-79: the paper says its method is 2 points worse."""
+    claim = RMSE.model_copy(
+        update={
+            "metric": "success_rate",
+            "higher_is_better": True,
+            "claimed_delta": -2.0,
+            "reported_value": None,
+        }
+    )
+    base = [99.0, 99.5, 100.0]
+    facts = judge_facts(claim, _decided(claim, [97.0, 97.5, 98.0], base))
+    assert "claims a difference of -2: the method lower, so worse, by 2." in facts
+    assert (
+        "needs the whole CI to favour the baseline and a mean difference of -1 or lower "
+        "(50% of the claimed one)" in facts
+    )
+    better = judge_facts(claim, _decided(claim, [100.0, 100.5, 101.0], base))
+    assert "measured better than the baseline, while the claim says it is worse" in better
+    unclear = judge_facts(claim, _decided(claim, [98.0, 99.9, 99.0], base))
+    assert "the CI reaches zero, so it does not show that the method is worse" in unclear

@@ -37,6 +37,8 @@ export const REASON_TEXT: Record<ReasonCode, string> = {
     'The method and its baseline gave exactly the same value at every seed: more likely a broken experiment than a real tie, so it says nothing about the claim.',
   TIE_EXCEEDED:
     'The method was clearly better than the baseline, while the paper claims a tie. Nothing to hold against the paper.',
+  BETTER_THAN_CLAIMED:
+    'The claim, as extracted, says the method is worse than the baseline, and we measured it better. Nothing to hold against the paper.',
 }
 
 /** Plain-words titles of the warning codes (docs/specs/api-and-events.md, `warning` event). */
