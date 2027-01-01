@@ -53,14 +53,20 @@ def is_dataset_id(source: str) -> bool:
     return "/" in source and HF_DATASET_ID.fullmatch(source) is not None
 
 
-def _split_of(ident: str, claim_id: str, found: Found) -> str | None:
-    """The split to fetch of a dataset the Planner named without planning it: the first of those
-    the search found, its training split when it has one. None: the provisioner's default."""
-    for candidate in found.by_claim.get(claim_id, ()):
+def _split_of(ident: str, claim: Claim, found: Found) -> str | None:
+    """The split to fetch of a dataset the Planner named without planning it: the one the claim
+    names ("Wine Quality Red"), else the training split or the only one. None: no telling."""
+    for candidate in found.by_claim.get(claim.id, ()):
         if candidate.id.lower() == ident.lower():
             splits = [*candidate.splits]
-            return DEFAULT_SPLIT if DEFAULT_SPLIT in splits else splits[0]
-    return None
+            words = re.findall(r"\w+", claim.dataset[:200].lower())
+            in_name = [s for s in splits if s.lower() in words]
+            if len(in_name) == 1:
+                return in_name[0]
+            if DEFAULT_SPLIT in splits:
+                return DEFAULT_SPLIT
+            return splits[0] if len(splits) == 1 else None
+    return DEFAULT_SPLIT
 
 
 def named_not_planned(
@@ -74,8 +80,11 @@ def named_not_planned(
         source, claim = said.get(claim_id, "").strip(), claims.get(claim_id)
         if claim is None or not is_dataset_id(source) or source.lower() in have or _in_code(claim):
             continue
+        split = _split_of(source, claim, found)
+        if split is None:
+            continue
         have.add(source.lower())
-        added.append(DatasetReq(kind="hf", id=source, split=_split_of(source, claim_id, found)))
+        added.append(DatasetReq(kind="hf", id=source, split=split))
     return added
 
 
@@ -87,17 +96,20 @@ def claims_without_data(
     planned: Collection[str],
     lost: Collection[str],
     named: Mapping[str, Sequence[KnownDataset]],
+    copies: Mapping[str, Collection[str]] | None = None,
 ) -> list[str]:
     """The claims whose data is not there. `planned` and `lost`: the ids of the datasets that can
-    and cannot be fetched. Only a clear case counts: a claim nothing was said about stays, unless
-    every dataset of the plan was lost and its data is not made in code."""
+    and cannot be fetched; `copies`: those the search found for a claim (lowercase). Only a clear
+    case counts: a claim nothing was said about stays, unless every dataset of the plan was lost
+    and its data is not made in code."""
     have, gone = {i.lower() for i in planned}, {i.lower() for i in lost}
     missing = []
     for claim_id in claim_ids:
         if any(known.ids & have for known in named.get(claim_id, ())):
             continue
         source = said.get(claim_id, "").strip().lower()
-        if source in have:
+        found = (copies or {}).get(claim_id, ())
+        if source in have or (source != UNAVAILABLE and have.intersection(found)):
             continue
         claim = claims.get(claim_id)
         if source:

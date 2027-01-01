@@ -17,7 +17,12 @@ from app.domain.events import WarningPayload
 from app.domain.models import Claim, ClaimType, DatasetReq, ErrorCode, Plan, StepName
 from app.models.client import Message, Role
 from app.models.fake import FakeModelClient
-from app.orchestrator.claim_data import PlanProposal, claims_without_data
+from app.orchestrator.claim_data import (
+    Found,
+    PlanProposal,
+    claims_without_data,
+    named_not_planned,
+)
 from app.orchestrator.steps.planning import PlanningStep
 from app.storage.artifacts import LocalArtifactStore
 from app.storage.store import Store
@@ -398,3 +403,131 @@ async def test_a_copy_with_other_rows_is_said_to_have_them(store: Store, tmp_pat
         store, tmp_path, models, MC_DROPOUT, {"c2"}, _Search({"Concrete Strength": [other]})
     )
     assert any("its rows are not as many as the paper states" in n for n in plan.notes)
+
+
+SELECTED_2 = {"c1", "c2"}
+OTHER = _hf("stanfordnlp/sst2")
+
+
+async def test_a_selected_claim_left_out_first_may_come_back(store: Store, tmp_path: Path) -> None:
+    models = _Planner(
+        _answer({"c1": "uci/boston"}, [_hf("uci/boston")]),
+        _answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, SELECTED_2, _Search({}))
+    assert plan.claim_ids == ["c2"]
+    assert not [n for n in plan.notes if "in place of" in n]  # it was selected
+
+
+async def test_a_planned_copy_counts_though_the_old_id_is_repeated(
+    store: Store, tmp_path: Path
+) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE]})
+    models = _Planner(
+        _answer({"c2": "uci/concrete"}, [_hf("uci/concrete")]),
+        _answer({"c2": "uci/concrete"}, [_hf(CONCRETE.id)]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, {"c2"}, search)
+    assert plan.claim_ids == ["c2"] and [d.id for d in plan.datasets] == [CONCRETE.id]
+
+
+async def test_the_data_of_a_claim_that_stays_is_never_crowded_out(
+    store: Store, tmp_path: Path
+) -> None:
+    many = {"c3": WINE.id, "c4": "stanfordnlp/sst2", "c5": "ylecun/mnist"}
+    claims = [*MC_DROPOUT[:2], *KIM[2:], _claim("c5", "MNIST")]
+    models = _Planner(
+        _answer({"c1": "uci/boston", "c2": CONCRETE.id}, [_hf("uci/boston"), _hf(CONCRETE.id)]),
+        _answer(many, [_hf(WINE.id, "red"), OTHER, _hf("ylecun/mnist")]),
+    )
+    plan, _ = await _run(store, tmp_path, models, claims, SELECTED_2, _Search({}))
+    assert "c2" in plan.claim_ids and plan.datasets[0].id == CONCRETE.id
+
+
+@pytest.mark.parametrize("said", [{"c2": f"{CONCRETE.id} (train split)"}, {}])
+async def test_a_claim_stays_with_the_first_plan_s_data_when_its_source_is_unclear(
+    store: Store, tmp_path: Path, said: dict[str, str]
+) -> None:
+    first = _answer({"c1": "unavailable", **said}, [_hf(CONCRETE.id)], claims=["c1", "c2"])
+    models = _Planner(first, _answer({"c4": "stanfordnlp/sst2"}, [SST2]))
+    plan, _ = await _run(
+        store, tmp_path, models, [*MC_DROPOUT[:2], KIM[3]], SELECTED_2, _Search({})
+    )
+    assert plan.claim_ids == ["c2", "c4"]
+    assert CONCRETE.id in {d.id for d in plan.datasets}
+
+
+@pytest.mark.parametrize("claims", [["c1", "c2"], ["zz"]])
+async def test_silence_does_not_take_back_what_the_first_plan_said(
+    store: Store, tmp_path: Path, claims: list[str]
+) -> None:
+    models = _Planner(
+        _answer({"c1": "unavailable", "c2": CONCRETE.id}, [_hf(CONCRETE.id)]),
+        _answer({}, [_hf(CONCRETE.id)], claims=claims),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, SELECTED_2, _Search({}))
+    assert plan.claim_ids == ["c2"]
+
+
+async def test_a_claim_that_stays_keeps_both_its_splits(store: Store, tmp_path: Path) -> None:
+    both = [_hf(CONCRETE.id), _hf(CONCRETE.id, "test")]
+    models = _Planner(
+        _answer({"c1": "unavailable", "c2": CONCRETE.id}, both),
+        _answer({"c2": CONCRETE.id}, [both[1]]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, SELECTED_2, _Search({}))
+    assert [d.split for d in plan.datasets] == ["train", "test"]
+
+
+@pytest.mark.parametrize(
+    ("dataset", "splits", "added"),
+    [
+        ("Wine Quality White", {"red": 1599, "white": 4898}, ["white"]),
+        ("Wine Quality", {"red": 1599, "white": 4898}, []),  # which one? the Planner is asked
+        ("Wine Quality", {"red": 1599, "train": 6497}, ["train"]),
+        ("Wine Quality", {"all": 6497}, ["all"]),
+    ],
+)
+def test_the_split_of_a_dataset_named_but_not_planned(
+    dataset: str, splits: dict[str, int | None], added: list[str]
+) -> None:
+    plan = PlanProposal.model_validate(_answer({"c1": WINE.id}, [])).plan()
+    found = Found({"c1": [WINE.model_copy(update={"splits": splits})]})
+    claims = {"c1": _claim("c1", dataset)}
+    assert [d.split for d in named_not_planned(plan, {"c1": WINE.id}, claims, found)] == added
+
+
+async def test_a_worse_second_source_does_not_take_a_claim_s_data_away(
+    store: Store, tmp_path: Path
+) -> None:
+    models = _Planner(
+        _answer({"c1": "uci/boston", "c2": CONCRETE.id}, [_hf("uci/boston"), _hf(CONCRETE.id)]),
+        _answer({"c2": "uci/concrete"}, [_hf("uci/concrete")]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, SELECTED_2, _Search({}))
+    assert plan.claim_ids == ["c2"] and [d.id for d in plan.datasets] == [CONCRETE.id]
+
+
+async def test_every_selected_claim_may_come_back_not_only_the_first(
+    store: Store, tmp_path: Path
+) -> None:
+    """One place was free and went to c2, which has no data, though c3 has it."""
+    claims = [*MC_DROPOUT[:2], KIM[2]]
+    models = _Planner(
+        _answer({"c1": "uci/boston"}, [_hf("uci/boston")]),
+        _answer({"c2": "uci/concrete", "c3": "stanfordnlp/sst2"}, [_hf("uci/concrete"), SST2]),
+    )
+    plan, _ = await _run(store, tmp_path, models, claims, FIRST, _Search({}))
+    assert plan.claim_ids == ["c3"]
+
+
+async def test_a_free_place_goes_to_the_claim_whose_data_was_found(
+    store: Store, tmp_path: Path
+) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    models = _Planner(
+        _answer({"c1": "uci/boston"}, [_hf("uci/boston")]),
+        _answer({"c2": "uci/concrete", "c8": WINE.id}, [_hf("uci/concrete"), _hf(WINE.id, "red")]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, {"c1"}, search)
+    assert plan.claim_ids == ["c8"]
