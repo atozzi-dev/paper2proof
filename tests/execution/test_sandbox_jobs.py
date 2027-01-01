@@ -1175,6 +1175,17 @@ async def test_a_sandbox_killed_for_its_memory_is_reported(
     assert await backend.failure_reason(handle) == "out_of_memory"
 
 
+async def test_a_job_that_finished_has_no_reason_whatever_the_flag_says(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    backend = _backend(tmp_path, local, storage)
+    handle = await backend.submit(_spec())
+    api.finish(handle.nebius_id, outputs={"results.json": b"{}"})
+    api.ops[handle.nebius_id]["metadata"]["result"]["state"]["oom_killed"] = True
+    assert await backend.status(handle) is JobState.SUCCEEDED
+    assert await backend.failure_reason(handle) is None
+
+
 @pytest.mark.parametrize(
     "error", ["RemoteCallError('RuntimeError', 'image pull failed')", "", "ENOSPCX"]
 )

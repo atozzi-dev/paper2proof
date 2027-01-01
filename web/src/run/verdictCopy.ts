@@ -55,6 +55,7 @@ const WARNING_TITLE: Readonly<Record<string, string>> = {
   STAND_IN_FLAGGED: 'Stand-in refused',
   FINISH_FORCED: 'Script finished early',
   REVIEW_FINDING: 'To check in the script',
+  OUT_OF_MEMORY: 'Out of memory',
   REVIEW_UNAVAILABLE: 'Script not reviewed',
   SETUP_DEVIATION: "Not the paper's setup",
   VISION_PAGE_SKIPPED: 'A page could not be read',

@@ -274,6 +274,24 @@ async def test_a_job_that_died_leaves_its_seeds_out(store: Store, tmp_path: Path
     assert stored["shards"][1]["results_key"] is None and stored["job_state"] == "FAILED"
 
 
+async def test_a_job_killed_for_its_memory_says_so_and_the_others_count(
+    store: Store, tmp_path: Path
+) -> None:
+    class Killed(Shards):
+        async def failure_reason(self, handle: JobHandle) -> str | None:
+            return "out_of_memory"  # A-81
+
+    ctx, artifacts, storage = await _parallel(store, tmp_path)
+    backend = Killed(storage, {1: OK, 2: [JobState.FAILED], 3: OK})
+    backend.silent = {2}
+    result = await _exec(artifacts, storage).run(_with(ctx, backend))
+    assert result.output_ref is not None
+    shards = artifacts.get_json(result.output_ref)["shards"]
+    assert [s["exit_reason"] for s in shards] == [None, "experiment_error", None]
+    codes = [getattr(e.payload, "code", None) for e in await store.events_after(ctx.run_id, 0)]
+    assert codes.count("OUT_OF_MEMORY") == 1
+
+
 async def test_stale_files_never_stand_for_a_job_s_results(store: Store, tmp_path: Path) -> None:
     ctx, artifacts, storage = await _parallel(store, tmp_path)
     storage.objects[(RUN, "results/1/shard-2/results.json")] = b"planted by a smoke job"

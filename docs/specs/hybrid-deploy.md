@@ -147,8 +147,8 @@ work unchanged. For one spec it:
    `SUCCESS` with exit code -1, no output and `oom_killed: true` (probed 2027-01-01, A-81),
    reported as `out_of_memory`. So the job command first caps the data of each process at 90%
    of the memory (`ulimit -d`): over it, a script gets a `MemoryError` with its line. Killed
-   anyway (several processes), a smoke run is a failed run whose error says so, and a single
-   exec job stops the run with `RUNTIME_ERROR`.
+   anyway (several processes), a smoke run is a failed run whose error says so, and an exec
+   job counts as an experiment error, never retried, with an `OUT_OF_MEMORY` warning.
 6. **Names are deterministic (invariant 9).** Sandboxes has no names, so the backend keeps an
    index on the host, one file per job name (`P2P_LOCAL_JOBS_DIR/sandbox-jobs/<name>.json`),
    written before the spawn (intent) and after it (operation id). `submit` is get-by-name

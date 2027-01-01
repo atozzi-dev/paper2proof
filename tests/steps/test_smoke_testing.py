@@ -1,5 +1,6 @@
 """SMOKE_TESTING: the Coder loop on scripted model turns and a fake smoke executor."""
 
+import contextlib
 import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1997,6 +1998,25 @@ async def test_a_full_sandbox_disk_costs_no_smoke_run_the_first_time(
     assert first.startswith("ERROR: the sandbox ran out of disk")
     assert "no smoke run was spent" in first and "write less" in first
     assert "smoke runs left: 13 of 14" in second  # only the passing run counted
+
+
+async def test_a_script_killed_for_its_memory_is_not_run_again_unchanged(
+    store: Store, tmp_path: Path
+) -> None:
+    """A-81: KAN sent the same script three times to sandboxes that died without a word."""
+    from app.execution.job_smoke import OUT_OF_MEMORY, OUT_OF_MEMORY_EXIT
+
+    killed = SmokeResult(
+        exit_code=OUT_OF_MEMORY_EXIT, stdout="", stderr=OUT_OF_MEMORY, duration_s=1, metrics=None
+    )
+    ctx, artifacts = await _setup(store, tmp_path)
+    smoke = FakeSmokeExecutor([killed, PASS])
+    step, models = _step("smoke_disk_full_twice", artifacts, smoke, FakeRunStorage())
+    with contextlib.suppress(P2PError, IndexError):  # the scripted answers end here
+        await step.run(ctx)
+    first, second = _tool_results(models)[1:3]
+    assert "ran out of memory" in first
+    assert "no smoke run was spent" in second and smoke.calls == 1
 
 
 async def test_a_full_sandbox_disk_twice_in_a_row_stops_the_step(
