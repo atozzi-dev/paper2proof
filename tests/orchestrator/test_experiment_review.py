@@ -279,5 +279,20 @@ def test_a_deep_reading_has_room_to_answer() -> None:
     roles = yaml.safe_load(
         (Path(__file__).parents[2] / "config" / "models.yaml").read_text("utf-8")
     )["roles"]
-    assert roles["reviewer_deep"]["max_output"] >= 32_000
-    assert experiment_review.DEEP_TIMEOUT_S < experiment_review.REVIEW_TIMEOUT_S - 20
+    assert roles["reviewer_deep"]["max_output"] == experiment_review.DEEP_TOKENS >= 32_000
+    # the second look comes after it, and needs time of its own
+    assert experiment_review.DEEP_TIMEOUT_S <= experiment_review.REVIEW_TIMEOUT_S - 60
+
+
+async def test_without_room_for_it_only_the_quick_reading_is_asked() -> None:
+    models = Models(_defects(), None)
+    review = await review_experiment(
+        models,  # type: ignore[arg-type]
+        "the request",
+        FILES,
+        {"c1"},
+        run_id="r_1",
+        step="SMOKE_TESTING",
+        deep=False,
+    )
+    assert review.answered and [role for role, _, _ in models.sent] == [Role.REVIEWER]

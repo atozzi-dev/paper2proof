@@ -24,7 +24,9 @@ from app.orchestrator.setup_check import clean
 
 log = logging.getLogger(__name__)
 
-REVIEW_TIMEOUT_S = 120  # all the calls; S16: 42 s at most, and every retry is booked in full
+REVIEW_TIMEOUT_S = 150  # all the calls; the deep reading took 63 s at most, and every retry
+# is booked in full
+DEEP_TOKENS = 32_000  # what the deep reading may take: its max_output in config/models.yaml
 DEEP_TIMEOUT_S = 90  # of them, for the deep reading: late, it must not cost the quick one (A-84)
 MAX_FINDINGS = 10  # of one reading
 PROBLEM_CHARS = 600
@@ -232,13 +234,15 @@ async def review_experiment(
     run_id: str,
     step: str,
     earlier: Sequence[Finding] = (),
+    deep: bool = True,
 ) -> Review:
-    """`earlier` is what the review of the script before its last changes confirmed (A-83): the
+    """`deep` False asks the quick reading alone: the run has no tokens for the other (A-84).
+    `earlier` is what the review of the script before its last changes confirmed (A-83): the
     Coder may have fixed none of it, and new readings often do not repeat it."""
     left = _still_there(earlier, files, measured)
     try:
         async with asyncio.timeout(REVIEW_TIMEOUT_S):
-            return await _review(models, request, files, measured, left, run_id, step)
+            return await _review(models, request, files, measured, left, run_id, step, deep)
     except TimeoutError:
         return Review(answered=False, findings=_merged(left))
 
@@ -251,6 +255,7 @@ async def _review(
     left: Sequence[Finding],
     run_id: str,
     step: str,
+    with_deep: bool,
 ) -> Review:
 
     async def read(role: Role) -> str | None:
@@ -263,7 +268,7 @@ async def _review(
         except TimeoutError:
             return None
 
-    answers = await asyncio.gather(read(Role.REVIEWER), deep())
+    answers = await asyncio.gather(read(Role.REVIEWER), *([deep()] if with_deep else []))
     readings = [r for a in answers if (r := parse_defects(a, files, measured)) is not None]
     found = [*left, *(finding for reading in readings for finding in reading)]
     if not readings or not found:

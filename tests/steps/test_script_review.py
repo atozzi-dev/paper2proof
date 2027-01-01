@@ -3,6 +3,7 @@ stays open is recorded and shown next to the result."""
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from app.execution.run_storage import FakeRunStorage
 from app.execution.smoke import FakeSmokeExecutor, SmokeResult
 from app.models.client import Role
 from app.models.fake import FakeModelClient
-from app.orchestrator.budget import BudgetExceeded, KillSwitchActive
+from app.orchestrator.budget import BudgetExceeded, KillSwitchActive, SpendKind
 from app.orchestrator.context import RunContext
 from app.orchestrator.steps.smoke_testing import SmokeTestingStep
 from app.storage.artifacts import LocalArtifactStore
@@ -295,3 +296,17 @@ async def test_a_kept_script_that_is_not_the_tested_one_never_runs(
     with pytest.raises(P2PError) as err:
         await step._hand_over(ctx, {"train.py": b"other"}, {"workspace_sha256": "0" * 64})
     assert err.value.code is ErrorCode.INTERNAL_ERROR
+
+
+@pytest.mark.parametrize(("spent", "asked"), [(0.3, True), (0.7, False)])
+async def test_the_deep_reading_leaves_the_later_steps_their_tokens(
+    store: Store, tmp_path: Path, spent: float, asked: bool
+) -> None:
+    """A-84: it may take 32,000 of the run's 150,000 output tokens; the Judge comes after it."""
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    cap = ctx.limits.per_run.tokens_out
+    today = datetime.now(UTC).date()
+    await store.add_ledger_entry(RUN, today, SpendKind.TOKENS_OUT.value, spent * cap)
+    models = _models(tmp_path / "m", [_write("1"), SMOKE, DONE], [CLEAN], [CLEAN], [])
+    await _run(ctx, artifacts, models, [PASS])
+    assert (Role.REVIEWER_DEEP in [role for role, _ in models.requests]) is asked
