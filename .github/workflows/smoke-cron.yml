@@ -28,6 +28,8 @@ jobs:
     permissions:
       actions: read # the endpoint URL artifact of the last successful deploy
       contents: read
+    outputs:
+      url: ${{ steps.smoke.outputs.url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,6 +37,7 @@ jobs:
 
       # One retry after 5 minutes: a deploy restarting the endpoint must not open an issue.
       - name: Smoke test
+        id: smoke
         timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}
@@ -56,6 +59,7 @@ jobs:
           [[ "$P2P_API_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] \
             || { echo "::error::no valid https endpoint URL (deploy or set P2P_API_URL)"; exit 1; }
           echo "smoke target: $P2P_API_URL"
+          echo "url=${P2P_API_URL%/}" >> "$GITHUB_OUTPUT"
           smoke() {
             if [ -f deploy/smoke.sh ]; then
               bash deploy/smoke.sh "$P2P_API_URL"
@@ -87,6 +91,36 @@ jobs:
           set -euo pipefail
           title="Daily smoke failed"
           body="The daily canary smoke failed on $(date -u +%F): $RUN_URL"
+          existing=$(gh issue list --state open --search "\"$title\" in:title" \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
+
+  # A-90: the service still works, but its disk is over 85% full (on 2026-12-28 it was at 94%
+  # and nobody knew). One open issue, with a comment for each day it stays so.
+  disk:
+    name: open or update the disk issue
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Read the service's warnings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          P2P_API_URL: ${{ needs.smoke.outputs.url }}
+        run: |
+          set -euo pipefail
+          ready=$(curl -fsS --proto =https --max-time 20 "$P2P_API_URL/readyz")
+          full=$(jq -r '(.warnings // []) | index("disk") != null' <<< "$ready")
+          [ "$full" = true ] || { echo "no disk warning"; exit 0; }
+          title="The server's disk is over 85% full"
+          body="/readyz warned about the disk on $(date -u +%F). A full disk stops the database and every run."
           existing=$(gh issue list --state open --search "\"$title\" in:title" \
             --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then

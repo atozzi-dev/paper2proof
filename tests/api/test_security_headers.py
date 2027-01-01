@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import httpx
 import pytest
 
@@ -43,6 +45,28 @@ async def test_readyz_reports_failing_checks(client: httpx.AsyncClient) -> None:
     assert response.status_code == 503  # model roles not resolved in tests
     assert response.json()["checks"]["db"] is True
     assert response.json()["checks"]["models"] is False
+
+
+@pytest.mark.parametrize(("used", "warnings"), [(84, []), (86, ["disk"])])
+async def test_readyz_warns_about_a_disk_that_fills_up(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, used: int, warnings: list[str]
+) -> None:
+    """A-90: 94% on 2026-12-28, and nobody was told. A warning, never a failed check."""
+    usage = SimpleNamespace(total=100, used=used, free=100 - used)
+    monkeypatch.setattr("app.api.main.shutil.disk_usage", lambda path: usage)
+    body = (await client.get("/readyz")).json()
+    assert body["warnings"] == warnings
+    assert "disk" not in body["checks"]
+
+
+async def test_readyz_answers_when_the_disk_cannot_be_read(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(path: object) -> None:
+        raise OSError("no such device")
+
+    monkeypatch.setattr("app.api.main.shutil.disk_usage", broken)
+    assert (await client.get("/readyz")).json()["warnings"] == []
 
 
 async def test_stats_are_public(client: httpx.AsyncClient) -> None:

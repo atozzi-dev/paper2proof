@@ -34,7 +34,9 @@ Required environment:
 
 `/readyz` returns 200 only when the database answers, the models are routed, and the process
 really runs under litestream. It also reports the `commit` baked into the image at build time
-(`--build-arg BUILD_COMMIT`, also the `org.opencontainers.image.revision` label).
+(`--build-arg BUILD_COMMIT`, also the `org.opencontainers.image.revision` label). `warnings` holds
+`disk` when the database's disk is at least 85% full (A-90): the answer stays 200, and the daily
+`smoke-cron`, which runs from `main`, opens an issue.
 
 `P2P_ENV=prod` refuses to start when a setting or secret above is missing, with
 `SMOKE_EXECUTOR=local`, or when model routing fails. With everything in place it runs the Nebius
