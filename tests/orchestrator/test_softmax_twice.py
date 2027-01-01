@@ -71,6 +71,17 @@ def test_other_ways_to_soften_twice_are_found(code: str) -> None:
         "class A:\n    def forward(self, x):\n        return F.softmax(self.net(x), 1)\n"
         "class B:\n    def forward(self, x):\n        return self.net(x)\n"
         "q = F.softmax(model.forward(x), 1)",  # which of the two is not known
+        # changed in a way the check does not follow (the review of 2027-01-01)
+        "p = F.softmax(z, 1)\np.log_()\nq = F.softmax(p, 1)",
+        "p = F.softmax(z, 1)\np[:] = net(x)\nq = F.softmax(p, 1)",
+        "p = F.softmax(z, 1)\ndef g():\n    global p\n    p = net(x)\nq = F.softmax(p, 1)",
+        "o = []\no.append(F.softmax(z, 1))\no.extend(more)\nq = F.softmax(torch.cat(o), 1)",
+        "def f(t):\n    return F.softmax(t, 1)\nf(F.softmax(z, 1))\nlist(map(f, logits))",
+        "class H(nn.Module):\n    def forward(self, t):\n        return F.softmax(t, 1)\n"
+        "h.forward(F.softmax(z, 1))\nh(net(x))",
+        "p = F.softmax(z, 1)\ndef f(*p):\n    return F.softmax(p, 1)",
+        "class N:\n    def predict(self, x):\n        return F.softmax(self.net(x), 1)\n"
+        "q = F.softmax(ridge.predict(x), 1)",
         "def broken(:",
         "print(1)",
     ],

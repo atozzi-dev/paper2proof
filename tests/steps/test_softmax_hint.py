@@ -25,6 +25,14 @@ async def test_a_double_softmax_is_told_once_at_no_cost(store: Store, tmp_path: 
     assert calls == 1
 
 
+async def test_the_last_turns_are_left_for_finishing(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(smoke_testing, "FINISH_BELOW", 2.0)  # more than any budget has left
+    results, _ = await _results(store, tmp_path, [_script("1", "soft"), SMOKE, DONE])
+    assert not any("softmax again" in r for r in results)
+
+
 async def test_sent_again_unchanged_it_runs(store: Store, tmp_path: Path) -> None:
     results, calls = await _results(store, tmp_path, [_script("1", "soft"), SMOKE, SMOKE, DONE])
     assert sum("softmax again" in r for r in results) == 1

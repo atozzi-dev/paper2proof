@@ -550,17 +550,20 @@ def _softened(call: ast.Call, names: frozenset[str]) -> ast.expr | None:
         return call.args[0] if _called(call.func) == "Softmax" and call.args else None
     if _called(call) not in names:
         return None
+    to = call.func.value if isinstance(call.func, ast.Attribute) else None
+    if isinstance(to, ast.Name) and to.id == "self":  # whatever the class calls by that name
+        return None
     first = call.args[0] if call.args else None
     if first is None or isinstance(first, ast.Constant | ast.UnaryOp):  # a dimension
         named = [k.value for k in call.keywords if k.arg in ("input", "x", "logits", "a")]
-        receiver = call.func.value if isinstance(call.func, ast.Attribute) else None
-        return named[0] if named else receiver
+        return named[0] if named else to
     return first
 
 
 class _Probabilities:
     """Which names of one file always hold the output of a softmax. A name set in a way this
-    does not follow (a loop, an unpacking, `+=`, two different values) does not count."""
+    does not follow (a loop, an unpacking, `+=`, `p[:] =`, `p.log_()`, two different values)
+    does not count, nor does what a method takes or returns: its object is not known."""
 
     def __init__(self, tree: ast.Module) -> None:
         self.scopes: list[_Scope] = [tree, *(n for n in ast.walk(tree) if isinstance(n, _FUNCTION))]
@@ -570,6 +573,8 @@ class _Probabilities:
         self._values: dict[tuple[int, str], list[ast.expr]] = {}
         self._added: dict[tuple[int, str], list[ast.expr]] = {}
         self._calls: dict[str, list[tuple[ast.Call, _Scope]]] = {}
+        self._unclear: set[str] = set()  # in any scope: changed in place, or from elsewhere
+        self._handed: set[str] = set()  # read and not called: `map(f, rows)`
         self._known: dict[tuple[int, str], bool] = {}
         self._returns: dict[str, bool] = {}
         for scope in self.scopes:
@@ -578,7 +583,16 @@ class _Probabilities:
         self._functions = _functions(tree)
         defined = [f.name for f in self.scopes if isinstance(f, _FUNCTION)]
         twice = {name for name in defined if defined.count(name) > 1} if len(defined) < 500 else ()
-        self._functions = {k: f for k, f in self._functions.items() if f.name not in twice}
+        self._functions = {
+            k: f
+            for k, f in self._functions.items()
+            if f.name not in twice and not k.startswith(".")
+        }
+        called = {id(c.func) for calls in self._calls.values() for c, _ in calls}
+        for scope in self.scopes:
+            for node in self._nodes[id(scope)]:
+                if isinstance(node, ast.Name) and id(node) not in called:
+                    self._handed.add(node.id)
         self._keys = {id(f): key for key, f in self._functions.items()}
 
     def _read(self, node: ast.AST, scope: _Scope) -> None:
@@ -590,6 +604,11 @@ class _Probabilities:
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             key = (id(scope), node.id)
             self._stores[key] = self._stores.get(key, 0) + 1
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            self._unclear.update(node.names)
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+            if isinstance(node.value, ast.Name):
+                self._unclear.add(node.value.id)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
@@ -599,9 +618,17 @@ class _Probabilities:
                 self._values.setdefault((id(scope), node.target.id), []).append(node.value)
         elif isinstance(node, ast.Call):
             self._calls.setdefault(_key(node), []).append((node, scope))
+            self._changed(node)
             to = node.func.value if isinstance(node.func, ast.Attribute) else None
             if _called(node) == "append" and isinstance(to, ast.Name) and len(node.args) == 1:
                 self._added.setdefault((id(scope), to.id), []).append(node.args[0])
+
+    def _changed(self, call: ast.Call) -> None:
+        """`p.log_()` and `rows.extend(other)` change what the name holds."""
+        name, to = _called(call), getattr(call.func, "value", None)
+        in_place = name.endswith("_") and not name.startswith("_") and name not in _KEEPS
+        if isinstance(to, ast.Name) and (in_place or name in ("extend", "insert")):
+            self._unclear.add(to.id)
 
     def second(self) -> int | None:
         """The line of the first softmax of probabilities."""
@@ -660,6 +687,8 @@ class _Probabilities:
         key = (id(scope), name)
         values, stores = self._values.get(key, []), self._stores.get(key, 0)
         parameters = _parameters(scope)
+        if name in self._unclear or name in _gathered(scope):
+            return False
         if name in parameters:
             return not stores and self._given(name, parameters, scope)
         if not stores:
@@ -676,10 +705,10 @@ class _Probabilities:
     def _given(self, name: str, parameters: list[str], scope: _Scope) -> bool:
         """Every call of the function passes probabilities for this parameter."""
         function = self._keys.get(id(scope))
-        if function is None:
+        if function is None or function in self._handed:
             return False
         calls = self._calls.get(function, [])
-        place = parameters.index(name) - function.startswith(".")  # `self`
+        place = parameters.index(name)
         return bool(calls) and all(
             (value := _argument(call, place, name)) is not None and self._holds(value, where)
             for call, where in calls
@@ -691,6 +720,13 @@ def _parameters(scope: _Scope) -> list[str]:
         return []
     a = scope.args
     return [p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)]
+
+
+def _gathered(scope: _Scope) -> list[str]:
+    """`*args` and `**kwargs`."""
+    if isinstance(scope, ast.Module):
+        return []
+    return [p.arg for p in (scope.args.vararg, scope.args.kwarg) if p is not None]
 
 
 def _argument(call: ast.Call, place: int, name: str) -> ast.expr | None:

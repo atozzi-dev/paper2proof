@@ -918,7 +918,7 @@ class SmokeTestingStep:
                 "(no smoke run was spent)"
             )
         twice = None
-        if not state.softmax_warned:
+        if not state.softmax_warned and await _budget_left(ctx) >= FINISH_BELOW:
             try:
                 twice = await ctx.run_cpu(softmax_twice, ws.files, timeout_s=10)
             except Exception as exc:  # a hint, never a reason to fail the run
@@ -927,10 +927,11 @@ class SmokeTestingStep:
         if twice is not None:  # A-91: Distillation's student had almost uniform targets
             state.softmax_warned = True
             raise ToolError(
-                f"workspace/{twice} passes the output of a softmax to a softmax again: the "
+                f"workspace/{twice} seems to pass the output of a softmax to a softmax again: the "
                 "probabilities come out almost uniform, and a model trained on them learns "
                 "little. Keep the logits and apply softmax(logits / T) once. If the method "
-                "itself does this, call run_smoke again unchanged (no smoke run was spent)"
+                "itself does this, or the script does not do it, call run_smoke again unchanged "
+                "(no smoke run was spent)"
             )
         if state.deadline_told and state.deadline_told[-1] == sha:  # the Coder's choice
             state.deadline_accepted = True
