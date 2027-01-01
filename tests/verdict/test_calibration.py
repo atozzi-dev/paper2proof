@@ -221,3 +221,9 @@ def test_with_the_calibration_off_nothing_shows_the_training_is_enough() -> None
 )
 def test_what_cannot_be_read_counts_as_not_stated(smoke: Any, unstated: list[str]) -> None:
     assert read_unstated(smoke) == unstated
+
+
+@pytest.mark.parametrize("huge", [1e200, -1e200])
+def test_a_baseline_out_of_any_range_shows_nothing(huge: float) -> None:
+    judged = _judged(_analysis(140, huge), [ALONE, _claim()])
+    assert judged.schedule == "unknown" and _scales(judged) == {Scale.REDUCED}
