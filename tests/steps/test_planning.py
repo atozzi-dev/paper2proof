@@ -460,7 +460,9 @@ async def test_a_dataset_missing_in_both_splits_is_warned_about_once(
         return DatasetReport(kept=[], dropped=problems, unchecked=[])
 
     models = FakeModelClient(LLM_FIXTURES, case="two_splits")
-    plan, _, events = await _plan(store, tmp_path, "two_splits", dataset_check=none, models=models)
+    plan, _, events = await _plan(  # a claim on other data would end the run here (A-92)
+        store, tmp_path, "two_splits", dataset_check=none, models=models, dataset="Wine"
+    )
     [warning] = [p for p in events if isinstance(p, WarningPayload)]
     assert "the experiment runs without it" in warning.message
     assert len([n for n in plan.notes if "cifar10" in n]) == 1
@@ -496,7 +498,9 @@ async def test_the_retry_never_leaves_the_test_split_alone(
         return DatasetReport(kept=left, dropped=problems, unchecked=[])
 
     models = FakeModelClient(LLM_FIXTURES, case=case)
-    plan, _, events = await _plan(store, tmp_path, case, dataset_check=once, models=models)
+    plan, _, events = await _plan(
+        store, tmp_path, case, dataset_check=once, models=models, dataset="Wine"
+    )
     assert [d.split for d in plan.datasets] == kept
     warned = [p for p in events if isinstance(p, WarningPayload)]
     assert bool(warned) == (not kept)

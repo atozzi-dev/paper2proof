@@ -69,6 +69,11 @@ _BUNDLED = re.compile(
 )
 
 
+def comes_with_code(field: str) -> bool:
+    """Whether a claim's `dataset` field says its data comes with scikit-learn or is generated."""
+    return _BUNDLED.search(field) is not None
+
+
 def _named(field: str) -> list[KnownDataset]:
     found = []
     for known in KNOWN:
@@ -82,7 +87,7 @@ def named_in(dataset: str, text: str) -> list[KnownDataset]:
     """The known datasets a claim names: its `dataset` field, or its text when the field names
     none. A field that says its data comes with scikit-learn or is synthetic names none."""
     for field in (dataset, text):
-        if _BUNDLED.search(field):
+        if comes_with_code(field):
             return []
         found = _named(field)
         if found:

@@ -4,16 +4,17 @@ budget and invariants, estimates the cost and decides auto-approval (architectur
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
 from app.discovery.hf_datasets import DatasetProblem, DatasetReport, RunCpu
-from app.discovery.known_datasets import KnownDataset, named_in
+from app.discovery.hf_search import Candidate, rows_of, same_rows
+from app.discovery.known_datasets import KnownDataset, comes_with_code, named_in
 from app.discovery.pypi_project import authors_package
 from app.domain.contracts import MAX_SEED  # numpy, torch and random all take it
 from app.domain.discovery import (
@@ -32,6 +33,7 @@ from app.domain.models import (
     Claim,
     ClaimType,
     DatasetReq,
+    ErrorCode,
     ExecTarget,
     PackageReq,
     Plan,
@@ -54,6 +56,14 @@ from app.models.pricing import CloudPrices
 from app.models.prompt_files import load_prompt
 from app.models.untrusted import UNTRUSTED_NOTICE, wrap_untrusted
 from app.orchestrator.budget import PerRunLimits, SpendKind
+from app.orchestrator.claim_data import (
+    MAX_SPARE,
+    UNAVAILABLE,
+    Found,
+    PlanProposal,
+    claims_without_data,
+    named_not_planned,
+)
 from app.orchestrator.context import RunContext
 from app.orchestrator.cost_estimate import EXEC_PLATFORM, EXEC_PRESET, estimate_plan_cost
 from app.orchestrator.fsm import StepResult
@@ -299,6 +309,14 @@ NAMED_CHARS = 4096  # of a claim's dataset and text fields, matched against the 
 POPULAR = load_policy_config(Path(__file__).resolve().parents[3] / "config").popular
 
 
+class DatasetSearch(Protocol):
+    async def __call__(
+        self, name: str, *, rows: int | None, run_cpu: RunCpu | None = None
+    ) -> list[Candidate] | None: ...
+
+
+SEARCH_TIMEOUT_S = 45.0  # for all the names of one plan: the search only helps
+MAX_SEARCHED = 8  # names of one search round
 REFUSED_SHOWN = 10
 
 
@@ -359,6 +377,7 @@ class PlanningStep:
         preemptible: bool,
         package_check: PackageCheck | None = None,
         dataset_check: DatasetCheck | None = None,
+        dataset_search: DatasetSearch | None = None,
         targets: PlanTargets = DESIGNED,
         http: httpx.AsyncClient | None = None,
         popular: frozenset[str] | None = None,
@@ -369,12 +388,15 @@ class PlanningStep:
         self._preemptible = preemptible
         self._package_check = package_check
         self._dataset_check = dataset_check
+        self._dataset_search = dataset_search
         self._targets = targets  # where an experiment may run (A-47): the estimate's prices too
         self._http = http  # PyPI (the authors' package); None: a short-lived client per lookup
         self._popular = POPULAR if popular is None else popular
 
     async def run(self, ctx: RunContext) -> StepResult:
-        claims = [c for c, selected in await ctx.store.get_claims(ctx.run_id) if selected]
+        stored = await ctx.store.get_claims(ctx.run_id)
+        claims = [c for c, selected in stored if selected]
+        run = await ctx.store.get_run(ctx.run_id)
         discovery_key = await output_of(ctx, StepName.DISCOVERING)
         discovery = Discovery.model_validate(
             await asyncio.to_thread(self._artifacts.get_json, discovery_key)
@@ -387,6 +409,8 @@ class PlanningStep:
         )
         inputs = _Inputs(
             claims=claims,
+            # the user's own claims are never swapped for others
+            spare=[] if run and run.claim_hint else [c for c, selected in stored if not selected],
             discovery=discovery,
             paper=None if paper is None else (paper.arxiv_id, excerpt or ""),
         )
@@ -497,6 +521,7 @@ class PlanningStep:
         prompt = load_prompt("planner_experiment_plan")
         budget = json.dumps({"experiment_minutes": minutes, "min_seeds": MIN_SEEDS})
         claims = inputs.claims
+        found = await self._search(ctx, {c.id: c for c in claims})
         user = prompt.render(
             hardware=hardware,
             budget=budget,
@@ -508,6 +533,7 @@ class PlanningStep:
             discovery=wrap_untrusted(
                 inputs.discovery.model_dump_json(indent=1), source="discovery", max_chars=10_000
             ),
+            found=_shown_found(found, claims),
             paper=wrap_untrusted(
                 inputs.paper[1],
                 source=f"arxiv:{inputs.paper[0]}",
@@ -521,23 +547,28 @@ class PlanningStep:
             Message(role="user", content=user),
         ]
         proposed = await self._models.structured(
-            Role.PLANNER, messages, Plan, run_id=ctx.run_id, step=ctx.step.value, prompt=prompt.name
+            Role.PLANNER,
+            messages,
+            PlanProposal,
+            run_id=ctx.run_id,
+            step=ctx.step.value,
+            prompt=prompt.name,
         )
         selected = {c.id: c.claim_type for c in claims}
         named = {  # curated names only; paper text, so bounded before the regexes
             c.id: named_in(c.dataset[:NAMED_CHARS], c.text[:NAMED_CHARS]) for c in claims
         }
         plan, _ = correct_plan(
-            proposed,
+            proposed.plan(),
             selected=selected,
             gpu_cap=minutes,
             max_seeds=limits.max_seeds,
             named=named,
         )
-        if self._dataset_check is not None and plan.datasets:
+        if self._dataset_check is not None and (plan.datasets or proposed.claim_data):
             history = [*messages, _said(proposed)]
             plan = await self._fetchable(
-                ctx, self._dataset_check, plan, history, selected, named, minutes
+                ctx, self._dataset_check, plan, proposed.claim_data, history, inputs, found, minutes
             )
         plan = await self._packaged(ctx, plan, inputs.discovery)
         text = inputs.paper[1] if inputs.paper is not None else None  # what the Planner read
@@ -608,49 +639,116 @@ class PlanningStep:
         )
         return None if name is None else PackageReq(name=name)
 
+    async def _search(self, ctx: RunContext, claims: Mapping[str, Claim]) -> Found:
+        """The datasets Hugging Face has under the names these claims give, for the claims whose
+        data is neither known nor made in code. Empty when it does not answer in time."""
+        if self._dataset_search is None:
+            return Found()
+        search = self._dataset_search
+        wanted = [c for c in claims.values() if not _has_known_data(c)][:MAX_SEARCHED]
+        try:
+            async with asyncio.timeout(SEARCH_TIMEOUT_S):
+                found = await asyncio.gather(
+                    *(
+                        search(
+                            c.dataset[:NAMED_CHARS],
+                            rows=_rows(c),
+                            run_cpu=ctx.run_cpu,
+                        )
+                        for c in wanted
+                    )
+                )
+        except TimeoutError:
+            log.warning("dataset_search_timed_out", extra={"run_id": ctx.run_id})
+            return Found()
+        answered = zip(wanted, found, strict=True)  # None: Hugging Face said nothing
+        return Found({c.id: candidates for c, candidates in answered if candidates is not None})
+
     async def _fetchable(
         self,
         ctx: RunContext,
         check: DatasetCheck,
         plan: Plan,
+        said: Mapping[str, str],
         history: list[Message],
-        selected: Mapping[str, ClaimType],
-        named: Mapping[str, Sequence[KnownDataset]],
+        inputs: "_Inputs",
+        found: Found,
         minutes: float,
     ) -> Plan:
         """Datasets that cannot be fetched (a made-up id, gated, no parquet for the split, over
-        the cap) get the Planner one more try with code-written reasons; whatever still fails
-        is dropped, noted and warned about. Never a loop: one retry at most."""
-        gpu_cap = minutes  # the target's experiment minutes
+        the cap) and claims without their data (A-92) get the Planner one more try, with reasons
+        code wrote and what Hugging Face has; whatever still fails is left out, noted and warned
+        about. Never a loop: one retry at most. NO_CLAIMS when no claim has its data."""
+        claims = {c.id: c for c in inputs.claims}
+        planned_first, said_first = plan.claim_ids, said
+        named = {i: _named_in(c) for i, c in claims.items()}
+        plan = _with_named(plan, said, claims, found)
         report = await check(plan.datasets, ctx.run_cpu)
+
+        def missing(plan: Plan, report: DatasetReport) -> list[str]:
+            return claims_without_data(
+                plan.claim_ids,
+                said,
+                claims=claims,
+                planned=[d.id for d in report.kept],
+                lost=[d.id for d in report.dropped],
+                named=named,
+            )
+
         notes: list[str] = []
-        if report.dropped:
+        without = missing(plan, report)
+        failed: P2PError | None = None
+        if report.dropped or without:
+            spare, spare_found = await self._spare(ctx, inputs.spare if without else [])
+            by_id = await self._searched_ids(ctx, [d.id for d in report.dropped])
             feedback = load_prompt("planner_dataset_feedback")
+            shown = feedback.render(
+                problems=_problems(report.dropped) or "- none",
+                claims="\n".join(f"- {c}" for c in without) or "- none",
+                found=_wrapped_found(by_id),
+                spare=_shown_spare(spare, spare_found),
+            )
             try:
                 retried = await self._models.structured(
                     Role.PLANNER,
-                    [
-                        *history,
-                        Message(
-                            role="user", content=feedback.render(problems=_problems(report.dropped))
-                        ),
-                    ],
-                    Plan,
+                    [*history, Message(role="user", content=shown)],
+                    PlanProposal,
                     run_id=ctx.run_id,
                     step=ctx.step.value,
                     prompt=feedback.name,
                 )
-            except P2PError:  # no usable second plan: keep the first, minus what cannot run
+            except P2PError as err:  # no usable second plan: the first, minus what cannot run
+                failed = err
                 plan = plan.model_copy(update={"datasets": report.kept})
             else:
                 before = report.dropped
+                # a claim with data stays, unless the Planner now says it has none (A-92)
+                stay = [c for c in planned_first if c not in without]
+                said = {**{c: said[c] for c in stay if c in said}, **retried.claim_data}
+                chosen = _second_claims(retried, said, planned_first, stay, [c.id for c in spare])
+                claims |= {c.id: c for c in spare}
+                named |= {c.id: _named_in(c) for c in spare}
+                found = Found({**found.by_claim, **spare_found.by_claim, **by_id})
+                second = retried.plan() if chosen else plan
                 plan, _ = correct_plan(
-                    retried,
-                    selected=selected,
-                    gpu_cap=gpu_cap,
+                    second.model_copy(
+                        update={
+                            "claim_ids": chosen or planned_first,
+                            "claim_types": {
+                                i: claims[i].claim_type for i in chosen or planned_first
+                            },
+                            "datasets": [
+                                *second.datasets,
+                                *_still_needed(report.kept, second, said, stay),
+                            ],
+                        }
+                    ),
+                    selected={i: c.claim_type for i, c in claims.items()},
+                    gpu_cap=minutes,
                     max_seeds=ctx.limits.per_run.max_seeds,
                     named=named,
                 )
+                plan = _with_named(plan, said, claims, found)
                 splits = {(d.id.lower(), _split(d)) for d in plan.datasets}
                 names = {d.id.lower() for d in plan.datasets}
                 left, lost = _without_training(
@@ -675,21 +773,214 @@ class PlanningStep:
             still = {d.id for d in plan.datasets}  # its other split can be fetched (A-75)
             for d in {(d.id, d.reason): d for d in report.dropped}.values():
                 notes.append(f"dataset {d.id} dropped: {d.reason}")
-                without = "that split" if d.id in still else "it"
+                split_only = "that split" if d.id in still else "it"
                 await ctx.emit(
                     EventType.WARNING,
                     {
                         "code": "DATASET_UNAVAILABLE",
                         "message": f"dataset {d.id} cannot be fetched ({d.reason}): the "
-                        f"experiment runs without {without}",
+                        f"experiment runs without {split_only}",
                     },
                 )
+            without = missing(plan, report)
+            plan = await self._with_data_only(
+                ctx, plan, without, planned_first, {**said_first, **said}, found, failed
+            )
         if report.unchecked:
             notes.append(
                 "datasets that could not be checked on Hugging Face (checked again at "
                 f"provisioning): {', '.join(report.unchecked)}"
             )
+        listed = {d.id.lower() for d in inputs.discovery.datasets}
+        notes += _copies(plan, found, claims, listed)
         return plan.model_copy(update={"notes": [*plan.notes, *notes]})
+
+    async def _with_data_only(
+        self,
+        ctx: RunContext,
+        plan: Plan,
+        without: Sequence[str],
+        planned_first: Sequence[str],
+        said: Mapping[str, str],
+        found: Found,
+        failed: P2PError | None,
+    ) -> Plan:
+        """The plan without the claims that have no data, each named with the reason and with the
+        claims tested in their place: a reader must see that the selected ones were not."""
+        left = [c for c in plan.claim_ids if c not in without]
+        if not left:
+            if failed is not None:  # the second try never came: nothing says there is no data
+                raise failed
+            raise P2PError(
+                ErrorCode.NO_CLAIMS,
+                "no claim of the paper can be tested: none of the planned ones has data that "
+                "can be fetched from Hugging Face or made in code",
+            )
+        gone = [c for c in dict.fromkeys([*planned_first, *without]) if c not in left]
+        notes = [f"{c} is not tested: {_why_gone(said.get(c, ''), c, found)}" for c in gone]
+        notes += [
+            f"{c} is tested in place of a selected claim without data"
+            for c in left
+            if c not in planned_first
+        ]
+        if notes:
+            await ctx.emit(
+                EventType.WARNING, {"code": "CLAIM_WITHOUT_DATA", "message": "; ".join(notes)}
+            )
+        return plan.model_copy(
+            update={
+                "claim_ids": left,
+                "claim_types": {c: plan.claim_types[c] for c in left},
+                "notes": [*plan.notes, *notes],
+            }
+        )
+
+    async def _spare(self, ctx: RunContext, claims: Sequence[Claim]) -> tuple[list[Claim], Found]:
+        """Claims that were not selected and whose data is there, in the paper's order."""
+        found = await self._search(ctx, {c.id: c for c in claims})
+        ready = [c for c in claims if _has_known_data(c) or found.by_claim.get(c.id)][:MAX_SPARE]
+        kept = {c.id for c in ready}
+        return ready, Found({i: f for i, f in found.by_claim.items() if i in kept})
+
+    async def _searched_ids(
+        self, ctx: RunContext, ids: Sequence[str]
+    ) -> dict[str, Sequence[Candidate]]:
+        """What Hugging Face has under the names of ids that cannot be fetched."""
+        if self._dataset_search is None:
+            return {}
+        names = {i: i.split("/")[-1] for i in dict.fromkeys(ids)}
+        search = self._dataset_search
+        try:
+            async with asyncio.timeout(SEARCH_TIMEOUT_S):
+                found = await asyncio.gather(
+                    *(search(n, rows=None, run_cpu=ctx.run_cpu) for n in names.values())
+                )
+        except TimeoutError:
+            log.warning("dataset_search_timed_out", extra={"run_id": ctx.run_id})
+            return {}
+        return {i: f for i, f in zip(names, found, strict=True) if f is not None}
+
+
+def _named_in(claim: Claim) -> list[KnownDataset]:
+    return named_in(claim.dataset[:NAMED_CHARS], claim.text[:NAMED_CHARS])
+
+
+def _has_known_data(claim: Claim) -> bool:
+    return bool(_named_in(claim)) or comes_with_code(claim.dataset[:NAMED_CHARS])
+
+
+def _rows(claim: Claim) -> int | None:
+    return rows_of(claim.setting or "") or rows_of(claim.text)
+
+
+def _with_named(
+    plan: Plan, said: Mapping[str, str], claims: Mapping[str, Claim], found: Found
+) -> Plan:
+    """The plan with the datasets its claims name and it does not list, within the caps."""
+    datasets = [*plan.datasets]
+    for dataset in named_not_planned(plan, said, claims, found):
+        folders = {dataset_folder(d.id).lower() for d in datasets}
+        if _fits(dataset, datasets) and dataset_folder(dataset.id).lower() not in folders:
+            datasets.append(dataset)
+    return plan.model_copy(update={"datasets": datasets})
+
+
+def _second_claims(
+    retried: PlanProposal,
+    said: Mapping[str, str],
+    planned_first: Sequence[str],
+    stay: Sequence[str],
+    spare: Sequence[str],
+) -> list[str]:
+    """The claims of the second plan: the first plan's, and no more of the others than it lost,
+    so that the model never swaps a claim it could test for one it prefers."""
+    wanted = [*dict.fromkeys(retried.claim_ids)]
+    kept = [
+        c
+        for c in planned_first
+        if (c in wanted or c in stay) and said.get(c, "").strip().lower() != UNAVAILABLE
+    ]
+    places = len(planned_first) - len(kept)
+    return [*kept, *[c for c in wanted if c in spare and c not in kept][:places]]
+
+
+def _still_needed(
+    kept: Sequence[DatasetReq], second: Plan, said: Mapping[str, str], stay: Sequence[str]
+) -> list[DatasetReq]:
+    """The first plan's datasets that a claim which stays is tested on and the second plan does
+    not list."""
+    listed = {d.id.lower() for d in second.datasets}
+    needed = {said.get(c, "").strip().lower() for c in stay} - listed
+    return [d for d in kept if d.id.lower() in needed]
+
+
+def _why_gone(source: str, claim_id: str, found: Found) -> str:
+    """Why a claim is not tested; what only the Planner says is told as its word."""
+    if source.strip().lower() != UNAVAILABLE:
+        return "its dataset cannot be fetched"
+    copies = found.by_claim.get(claim_id, ())
+    seen = f" ({copies[0].id} was found under that name)" if copies else ""
+    return f"the plan says its data is not available{seen}"
+
+
+FOUND_CHARS = 16_000
+
+
+def _wrapped_found(found: Mapping[str, Sequence[Candidate]]) -> str:
+    if not found:
+        return "(nothing was searched)"
+    shown = {name: [c.model_dump() for c in candidates] for name, candidates in found.items()}
+    return wrap_untrusted(
+        json.dumps(shown, ensure_ascii=False), source="huggingface-search", max_chars=FOUND_CHARS
+    )
+
+
+def _shown_found(found: Found, claims: Sequence[Claim]) -> str:
+    names = {c.id: f"{c.id}: {c.dataset[:100]}" for c in claims}
+    return _wrapped_found({names.get(i, i): f for i, f in found.by_claim.items()})
+
+
+def _shown_spare(spare: Sequence[Claim], found: Found) -> str:
+    if not spare:
+        return "(none)"
+    shown = [
+        {
+            **c.model_dump(mode="json"),
+            "found": [f.model_dump() for f in found.by_claim.get(c.id, ())],
+        }
+        for c in spare
+    ]
+    return wrap_untrusted(
+        json.dumps(shown, ensure_ascii=False), source="claims", max_chars=FOUND_CHARS
+    )
+
+
+_ROWS_NOTE = {
+    True: "it has as many rows as the paper states",
+    False: "its rows are not as many as the paper states",
+    None: "its rows are not checked",
+}
+
+
+def _copies(
+    plan: Plan, found: Found, claims: Mapping[str, Claim], listed: Collection[str]
+) -> list[str]:
+    """A note for each planned dataset that was found by its name alone: not one of `listed`,
+    the discovery's."""
+    notes = []
+    for ident in dict.fromkeys(d.id for d in plan.datasets if d.id.lower() not in listed):
+        for claim_id, candidates in found.by_claim.items():
+            match = next((c for c in candidates if c.id.lower() == ident.lower()), None)
+            if match is None:
+                continue
+            claim = claims.get(claim_id)
+            same = same_rows(match, _rows(claim)) if claim is not None else None
+            notes.append(
+                f"dataset {ident} is a copy found by name on Hugging Face, not linked by the "
+                f"paper; {_ROWS_NOTE[same]}"
+            )
+            break
+    return notes
 
 
 @dataclass(frozen=True)
@@ -697,11 +988,12 @@ class _Inputs:
     """What both plans (CPU, then GPU) are made from: read once."""
 
     claims: list[Claim]
+    spare: list[Claim]  # not selected: tested only in place of a claim without data (A-92)
     discovery: Discovery
     paper: tuple[str, str] | None  # (arXiv ID, excerpt); None: not ingested
 
 
-def _said(plan: Plan) -> Message:
+def _said(plan: PlanProposal) -> Message:
     """The Planner's first plan, as it proposed it, for the retry's conversation."""
     return Message(role="assistant", content=plan.model_dump_json())
 
