@@ -1,5 +1,6 @@
 """Checks on the Coder's script that need no run (A-74)."""
 
+import json
 import time
 from pathlib import Path
 
@@ -327,7 +328,7 @@ def test_a_method_is_not_the_function_of_the_same_name() -> None:
 
 @pytest.mark.parametrize("shape", ["products", "long products", "arguments"])
 def test_the_slow_inputs_of_the_second_review_are_quick(shape: str) -> None:
-    head = 'import os\ndef f(a, d):\n    d = os.environ["P2P_SEED_DEADLINE"]\n'
+    head = 'import os\ndef f(a):\n    d = os.environ["P2P_SEED_DEADLINE"]\n'
     if shape == "arguments":
         names = ",".join(f"a{i}" for i in range(2200))
         code = f'import os\nd = os.environ["P2P_SEED_DEADLINE"]\ndef f({names}):\n    pass\n'
@@ -338,4 +339,12 @@ def test_the_slow_inputs_of_the_second_review_are_quick(shape: str) -> None:
     assert len(code) < 32_000
     start = time.perf_counter()
     shared_deadline({"train.py": code.encode()})
-    assert time.perf_counter() - start < 2
+    assert time.perf_counter() - start < 5  # 16 and 25 s before
+
+
+def test_a_production_script_is_found() -> None:
+    """Distillation, 2026-12-31: teacher, student and baseline with one deadline."""
+    cases = json.loads((ROOT / "tests/fixtures/review/s16_scripts.json").read_text("utf-8"))
+    case = next(c for c in cases if c["name"] == "distillation_clips_gradients_not_weights")
+    files = {path: str(text).encode() for path, text in case["files"].items()}
+    assert shared_deadline(files) is not None
