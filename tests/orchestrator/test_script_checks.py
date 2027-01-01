@@ -1,8 +1,15 @@
 """Checks on the Coder's script that need no run (A-74)."""
 
+import time
 from pathlib import Path
 
-from app.orchestrator.script_checks import hand_written_gradients, object_dtype_tests
+import pytest
+
+from app.orchestrator.script_checks import (
+    hand_written_gradients,
+    object_dtype_tests,
+    shared_deadline,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -60,3 +67,92 @@ def test_what_is_no_hand_written_gradient_is_left_alone() -> None:
     assert hand_written_gradients(huge) is None  # too long to read within the CPU pool's time
     split = {"model.py": b"import torch\n", "train.py": b"def backward(x): ...\n"}
     assert hand_written_gradients(split) is None
+
+
+# --- one deadline for several trainings (A-88) ------------------------------------------------
+
+_TRAIN = """import os, time
+def train(model, epochs, deadline=None):
+    for epoch in range(epochs):
+        if deadline is not None and time.time() > deadline:
+            break
+"""
+_READ = """def main():
+    deadline = None
+    if "P2P_SEED_DEADLINE" in os.environ:
+        deadline = float(os.environ["P2P_SEED_DEADLINE"])
+"""
+
+
+def _shared(*lines: str, before: str = "", read: str = _READ) -> str | None:
+    body = "".join(f"    {line}\n" for line in lines)
+    return shared_deadline({"train.py": f"{_TRAIN}{before}{read}{body}".encode()})
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["train(teacher, 9, deadline=deadline)", "train(student, 9, deadline=deadline)"],
+        ["for name, model in models.items():", "    train(model, 9, deadline)"],
+        ["for i in range(len(models)):", "    train(models[i], 9, deadline)"],
+        ["done = [train(m, 9, deadline) for m in models]"],
+        ["limit = deadline - 5", "train(teacher, 9, limit)", "train(student, 9, limit)"],
+        ["if big:", "    train(a, 9, deadline)", "train(b, 9, deadline)"],
+    ],
+)
+def test_trainings_in_a_row_with_one_deadline_are_found(lines: list[str]) -> None:
+    """Distillation, 2027-01-01: the teacher and the student took the seed's whole time, and
+    the baseline, never trained, made 9,000 errors out of 10,000."""
+    found = _shared(*lines)
+    assert found is not None and found.startswith("train.py:")
+
+
+def test_the_other_ways_scripts_read_the_deadline_are_followed() -> None:
+    two = ["train(a, 9, deadline)", "train(b, 9, deadline)"]
+    helper = 'def limit():\n    v = os.environ.get("P2P_SEED_DEADLINE")\n'
+    helper += "    return float(v) if v else None\n"
+    assert _shared(*two, before=helper, read="def main():\n    deadline = limit()\n")
+    text = 'def main():\n    d = os.environ.get("P2P_SEED_DEADLINE")\n'
+    assert _shared(*two, read=text + "    deadline = float(d) if d else None\n")
+    # passed on through a function, and read by the training function itself
+    run = "def run(deadline):\n    for m in MODELS:\n        train(m, 9, deadline)\n"
+    assert _shared("run(deadline)", before=run)
+    own = 'def fit_one(m):\n    end = float(os.environ["P2P_SEED_DEADLINE"])\n'
+    own += "    while time.time() < end:\n        m.step()\n"
+    assert _shared("fit_one(a)", "fit_one(b)", before=own, read="def main():\n")
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["train(model, 9, deadline)"],
+        ["first = time.time() + (deadline - time.time()) / 2", "train(a, 9, first)",
+         "train(b, 9, deadline)"],
+        ["for i, m in enumerate(models):",
+         "    end = time.time() + (deadline - time.time()) / (len(models) - i)",
+         "    train(m, 9, end)"],
+        ["for i, m in enumerate(models):",
+         "    train(m, 9, time.time() + 0.5 * (deadline - time.time()))"],
+        ["for epoch in range(50):", "    train(a, 1, deadline)", "    train(b, 1, deadline)"],
+        ["if big:", "    train(a, 9, deadline)", "else:", "    train(b, 9, deadline)"],
+        ["a.fit(x)", "b.fit(x)"],
+        ["check(deadline)", "check(deadline)", "train(a, 9, deadline)"],
+    ],
+    ids=["one", "last-takes-the-rest", "shares", "inline", "in-turns", "either", "none", "check"],
+)  # fmt: skip
+def test_a_deadline_that_is_shared_out_or_used_once_is_left_alone(lines: list[str]) -> None:
+    assert _shared(*lines, before="def check(d):\n    return time.time() < d\n") is None
+
+
+def test_scripts_without_the_deadline_or_that_do_not_parse_say_nothing() -> None:
+    assert shared_deadline({"train.py": b"def f(:\n  P2P_SEED_DEADLINE"}) is None
+    assert shared_deadline({"train.py": b"print(1)", "notes.md": b"P2P_SEED_DEADLINE"}) is None
+
+
+def test_following_the_deadline_is_bounded() -> None:
+    chain = "".join(f"    d{i + 1} = d{i}\n" for i in range(3000))
+    calls = "".join(f"def f{i}(d):\n    for x in y:\n        f{i + 1}(d)\n" for i in range(1500))
+    code = f'import os\n{calls}def main():\n    d0 = os.environ["P2P_SEED_DEADLINE"]\n{chain}'
+    start = time.perf_counter()
+    shared_deadline({"train.py": (code + "    f0(d3000)\n").encode()})
+    assert time.perf_counter() - start < 5

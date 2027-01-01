@@ -244,3 +244,165 @@ def hand_written_gradients(files: dict[str, bytes]) -> str | None:
             if isinstance(node, ast.FunctionDef) and _BY_HAND.fullmatch(node.name):
                 found.append((path, node.lineno))
     return f"{min(found)[0]}:{min(found)[1]}" if found else None
+
+
+_DEADLINE = "P2P_SEED_DEADLINE"
+_SAME_TIME = frozenset({"float", "int", "str", "min", "max", "get", "getenv"})
+_SHARES = (ast.Mult, ast.Div, ast.FloorDiv)
+_FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
+_COMPREHENSION = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+MAX_FOLLOWED = 12  # assignments and calls the deadline is followed through
+
+
+def _called(call: ast.Call) -> str:
+    func = call.func
+    return func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+
+
+def _own(scope: ast.AST) -> list[ast.AST]:
+    """The nodes of a module or function without those of the functions and classes in it."""
+    nodes, todo = [], list(ast.iter_child_nodes(scope))
+    while todo:
+        node = todo.pop()
+        nodes.append(node)
+        if not isinstance(node, (*_FUNCTION, ast.ClassDef, ast.Lambda)):
+            todo.extend(ast.iter_child_nodes(node))
+    return nodes
+
+
+class _Deadline:
+    """Which names of one file hold the seed's deadline itself, not a share of it."""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.tree = tree
+        self.functions = {n.name: n for n in ast.walk(tree) if isinstance(n, _FUNCTION)}
+        self.scopes: list[ast.AST] = [tree, *self.functions.values()]
+        self.own = {id(scope): _own(scope) for scope in self.scopes}
+        self.names: dict[int, set[str]] = {id(scope): set() for scope in self.scopes}
+        self.givers: set[str] = set()  # functions that return it
+        # functions that loop or call fit: one call of theirs is a training
+        self.trains = {
+            name
+            for name, f in self.functions.items()
+            if any(
+                isinstance(n, ast.For | ast.While)
+                or (isinstance(n, ast.Call) and _called(n) == "fit")
+                for n in self.own[id(f)]
+            )
+        }
+        self.reads = {  # functions that take it from the environment themselves
+            name
+            for name, f in self.functions.items()
+            if any(isinstance(n, ast.Constant) and n.value == _DEADLINE for n in self.own[id(f)])
+        }
+        for _ in range(MAX_FOLLOWED):
+            if not self._follow():
+                break
+
+    def holds(self, node: ast.expr | None, scope: ast.AST) -> bool:
+        """Whether an expression is the deadline, or the time left to it."""
+        if isinstance(node, ast.Name):
+            return node.id in self.names[id(scope)] or node.id in self.names[id(self.tree)]
+        if isinstance(node, ast.Constant):
+            return node.value == _DEADLINE
+        if isinstance(node, ast.BinOp):
+            shares = isinstance(node.op, _SHARES)
+            return not shares and (self.holds(node.left, scope) or self.holds(node.right, scope))
+        if isinstance(node, ast.Call):
+            name = _called(node)
+            return name in self.givers or (
+                name in _SAME_TIME and any(self.holds(a, scope) for a in node.args)
+            )
+        if isinstance(node, ast.Subscript):  # os.environ["..."]
+            return isinstance(node.slice, ast.Constant) and node.slice.value == _DEADLINE
+        if isinstance(node, ast.IfExp):
+            return self.holds(node.body, scope) or self.holds(node.orelse, scope)
+        return False
+
+    def given(self, call: ast.Call, scope: ast.AST) -> list[tuple[int | str | None, ast.expr]]:
+        """The arguments of a call that hold it, by position or keyword."""
+        args: list[tuple[int | str | None, ast.expr]] = list(enumerate(call.args))
+        args += [(k.arg, k.value) for k in call.keywords]
+        return [(place, value) for place, value in args if self.holds(value, scope)]
+
+    def _follow(self) -> bool:
+        """One more step through assignments, returns and calls; False when nothing is new."""
+        before = sum(map(len, self.names.values())) + len(self.givers)
+        for scope in self.scopes:
+            names = self.names[id(scope)]
+            for node in self.own[id(scope)]:
+                if isinstance(node, ast.Assign | ast.AnnAssign) and self.holds(node.value, scope):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    names.update(t.id for t in targets if isinstance(t, ast.Name))
+                elif isinstance(node, ast.Return) and self.holds(node.value, scope):
+                    self.givers.add(getattr(scope, "name", ""))
+                elif isinstance(node, ast.Call) and _called(node) in self.functions:
+                    callee = self.functions[_called(node)]
+                    params = [a.arg for a in (*callee.args.posonlyargs, *callee.args.args)]
+                    params = params[params[:1] == ["self"] :]
+                    known = {*params, *(a.arg for a in callee.args.kwonlyargs)}
+                    for place, _ in self.given(node, scope):
+                        name = place
+                        if isinstance(place, int):
+                            name = params[place] if place < len(params) else None
+                        if isinstance(name, str) and name in known:
+                            self.names[id(callee)].add(name)
+        return sum(map(len, self.names.values())) + len(self.givers) > before
+
+    def trainings(self, node: ast.AST, scope: ast.AST) -> list[int]:
+        """The lines of the trainings that run one after another under `node`, each with the
+        whole deadline. Not those of a loop over epochs, which train the models in turns."""
+        if isinstance(node, (*_FUNCTION, ast.ClassDef, ast.Lambda, ast.While)):
+            return []
+        if isinstance(node, ast.If | ast.IfExp):
+            body = node.body if isinstance(node.body, list) else [node.body]
+            other = node.orelse if isinstance(node.orelse, list) else [node.orelse]
+            return max(self._all(body, scope), self._all(other, scope), key=len)
+        if isinstance(node, ast.For):
+            return [] if _in_turns(node.iter) else 2 * self._all(node.body, scope)
+        if isinstance(node, _COMPREHENSION):
+            value = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            return [] if _in_turns(node.generators[0].iter) else 2 * self._all(value, scope)
+        found = self._all(list(ast.iter_child_nodes(node)), scope)
+        if (
+            isinstance(node, ast.Call)
+            and _called(node) in self.trains
+            and (_called(node) in self.reads or self.given(node, scope))
+        ):
+            found.append(node.lineno)
+        return found
+
+    def _all(self, nodes: Sequence[ast.AST], scope: ast.AST) -> list[int]:
+        return [line for node in nodes for line in self.trainings(node, scope)][:MAX_FOLLOWED]
+
+
+def _in_turns(over: ast.expr) -> bool:
+    """`range(epochs)`, and not `range(len(models))`."""
+    return (
+        isinstance(over, ast.Call)
+        and _called(over) == "range"
+        and not any(isinstance(a, ast.Call) and _called(a) == "len" for a in over.args)
+    )
+
+
+def shared_deadline(files: dict[str, bytes]) -> str | None:
+    """Where a script trains several models one after another and gives each the seed's whole
+    deadline (A-88), as "path:line" of the first: that one can take all the time, and the last
+    is measured untrained. A tripwire on the code, not a proof."""
+    if sum(map(len, files.values())) > MAX_BY_HAND_BYTES:  # no single experiment is this long
+        return None
+    for path in sorted(p for p in files if p.endswith(".py")):
+        if _DEADLINE.encode() not in files[path]:
+            continue
+        tree = parsed(files[path].decode("utf-8", "replace"))
+        if tree is None:
+            continue
+        try:
+            deadline = _Deadline(tree)
+            for scope in deadline.scopes:
+                lines = deadline._all(list(getattr(scope, "body", [])), scope)
+                if len(lines) > 1:
+                    return f"{path}:{min(lines)}"
+        except RecursionError:
+            continue
+    return None
