@@ -347,6 +347,22 @@ async def test_both_copies_of_the_run_bucket_are_created_and_deleted(tmp_path: P
     assert local.buckets == remote.buckets == set()
 
 
+async def test_docker_down_here_does_not_hide_the_jobs_that_run_elsewhere(tmp_path: Path) -> None:
+    """A docker restart must not fail a run whose smoke or exec job runs in the cloud."""
+    backend, local, _, _ = _hybrid(tmp_path)
+    await backend.submit(_job(JobKind.EXEC))
+
+    async def down(prefix: str) -> list[Any]:
+        raise JobStatusUnavailable("docker did not list its containers")
+
+    local.list_jobs = down  # type: ignore[method-assign]
+    assert len(await backend.list_jobs(f"p2p-exec-{SLUG}-")) == 1
+    assert await backend.list_jobs("p2p-smoke-") == []
+    for prefix in ("p2p-", "p2p-prov-", "p2p-fetch-"):
+        with pytest.raises(JobStatusUnavailable):
+            await backend.list_jobs(prefix)
+
+
 async def test_only_the_cache_on_this_host_is_trimmed(tmp_path: Path) -> None:
     backend, local, remote, _ = _hybrid(tmp_path)
     local.cache_files = 2

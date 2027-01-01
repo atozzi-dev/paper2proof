@@ -393,7 +393,8 @@ class DevDockerBackend:
         state = info.get("State") if info is not None else None
         if info is None or not isinstance(state, dict) or state.get("Status") != "created":
             return False
-        return self._ours(info) and (await self._cli("rm", "-f", name))[0] == 0
+        # without -f: docker refuses if it has started in the meantime
+        return self._ours(info) and (await self._cli("rm", name))[0] == 0
 
     async def status(self, handle: JobHandle) -> JobState:
         info = await self._inspect(handle.name)
@@ -445,6 +446,8 @@ class DevDockerBackend:
             if not name.startswith(prefix):
                 continue
             info = await self._inspect(name)
+            if info is None and name in await self._containers():  # not just removed
+                raise JobStatusUnavailable(f"docker said nothing about {name}")
             if info is None or not self._ours(info):
                 continue
             handle = JobHandle(name=name, nebius_id=str(info.get("Id", "")))

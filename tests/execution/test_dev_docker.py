@@ -711,6 +711,15 @@ async def test_docker_not_answering_is_not_an_empty_list(tmp_path: Path) -> None
         await _backend(tmp_path, docker).list_jobs("p2p-")
 
 
+async def test_a_listed_container_docker_says_nothing_about_is_not_skipped(tmp_path: Path) -> None:
+    docker = Docker()
+    backend = _backend(tmp_path, docker)
+    await backend.submit(_spec())
+    docker.silent = {"inspect"}
+    with pytest.raises(JobStatusUnavailable, match="docker"):
+        await backend.list_jobs("p2p-")
+
+
 async def test_a_container_that_never_started_is_removed(tmp_path: Path) -> None:
     """Left as it is, it reads as a live job for ever: no clean-up runs while there is one."""
     docker = Docker()
@@ -736,6 +745,8 @@ async def test_cancelling_a_container_that_never_started_removes_it(tmp_path: Pa
     docker.state(handle.name, Status="created")
     await backend.cancel(handle)
     assert docker.containers == {}
+    # without -f: docker refuses if it has started in the meantime
+    assert ["docker", "rm", handle.name] in docker.calls
 
 
 # --- package cache (A-87) ----------------------------------------------------------------------

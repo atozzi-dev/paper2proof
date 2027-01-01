@@ -399,8 +399,10 @@ class HybridJobBackend:
 
     async def list_jobs(self, prefix: str) -> list[tuple[JobHandle, JobState, datetime]]:
         sandboxed = await self._sandbox.list_jobs(prefix) if self._sandbox is not None else []
+        # Smoke and exec jobs never run here: docker being down must not fail their runs.
+        elsewhere = prefix.startswith((_PREFIXES[JobKind.SMOKE], _PREFIXES[JobKind.EXEC]))
         return [
-            *await self._local.list_jobs(prefix),
+            *([] if elsewhere else await self._local.list_jobs(prefix)),
             *await self._remote.list_jobs(prefix),
             *sandboxed,
         ]
