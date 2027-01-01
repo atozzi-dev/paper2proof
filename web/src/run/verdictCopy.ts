@@ -30,7 +30,7 @@ export const REASON_TEXT: Record<ReasonCode, string> = {
     'An absolute number cannot be checked at reduced scale; the measured values are shown for reference.',
   REDUCED_SCALE_CONTRADICTS: 'The claimed trend was not observed at reduced scale.',
   IMPLAUSIBLE_GAP:
-    "The measured value is several times off the paper's: more likely a broken experiment or a unit mismatch than a wrong claim.",
+    "The measured value is several times off the paper's, or exactly zero at every seed: more likely a broken experiment or a unit mismatch than evidence about the claim.",
   BASELINE_MISMATCH:
     "Our baseline did not reach the paper's own baseline, so the run is not at the paper's level and its result cannot count against the claim.",
   IDENTICAL_VALUES:

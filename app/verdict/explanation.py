@@ -10,8 +10,8 @@ from app.verdict.engine import is_tie
 NOT_REPRODUCED_LABEL = "Not reproduced under our conditions"  # invariant 10
 _REASON_NOTES: dict[ReasonCode | None, str] = {  # reasons their name alone doesn't explain
     ReasonCode.IMPLAUSIBLE_GAP: (
-        "The measured value is several times off the paper's: more likely a broken experiment "
-        "or a unit mismatch than a wrong claim."
+        "The measured value is several times off the paper's, or exactly zero at every seed: more "
+        "likely a broken experiment or a unit mismatch than evidence about the claim."
     ),
     ReasonCode.BASELINE_MISMATCH: (
         "Our baseline did not reach the paper's own baseline, so the run is not at the paper's "
@@ -64,18 +64,18 @@ def _numbers(verdict: Verdict, claim: Claim) -> str:
         return "No usable measurements were collected."
     interval = ""
     if verdict.ci_low is not None and verdict.ci_high is not None:
-        interval = f" (95% CI {verdict.ci_low:.4g} to {verdict.ci_high:.4g})"
+        interval = f" (95% CI {verdict.ci_low + 0.0:.4g} to {verdict.ci_high + 0.0:.4g})"
     if claim.claim_type is ClaimType.RELATIVE:
         claimed = (
             f"{claim.claimed_delta:g}" if claim.claimed_delta is not None else "an improvement"
         )
         return (
             f"Mean difference in {claim.metric} against {claim.baseline_name}: "
-            f"{verdict.mean:.4g}{interval} over {verdict.n_seeds} seeds; "
+            f"{verdict.mean + 0.0:.4g}{interval} over {verdict.n_seeds} seeds; "
             f"the paper claims {'a tie' if is_tie(claim) else claimed}."
         )
     return (
-        f"Mean {claim.metric}: {verdict.mean:.4g}{interval} over {verdict.n_seeds} seeds; "
+        f"Mean {claim.metric}: {verdict.mean + 0.0:.4g}{interval} over {verdict.n_seeds} seeds; "
         f"the paper reports {claim.reported_value:g}."
     )
 

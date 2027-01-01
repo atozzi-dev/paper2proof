@@ -233,11 +233,21 @@ def test_the_implausible_gap_template_says_what_the_gap_likely_means() -> None:
     gap = _verdict(VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP)
     text = template_explanation(gap, absolute)
     assert text.startswith(
-        "Inconclusive (implausible gap). The measured value is several times off the paper's: "
-        "more likely a broken experiment or a unit mismatch than a wrong claim. Mean "
+        "Inconclusive (implausible gap). The measured value is several times off the paper's, or "
+        "exactly zero at every seed: more likely a broken experiment or a unit mismatch than "
+        "evidence about the claim. Mean "
     )
     assert "the paper reports 94.1" in text
     assert not contradicts(text, VerdictKind.INCONCLUSIVE)
+
+
+def test_the_template_never_shows_a_negative_zero() -> None:
+    absolute = CLAIM.model_copy(update={"claim_type": ClaimType.ABSOLUTE, "reported_value": 74.0})
+    zero = _verdict(VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP).model_copy(
+        update={"mean": -0.0, "ci_low": -0.0, "ci_high": -0.0}
+    )
+    text = template_explanation(zero, absolute)
+    assert ": 0 (95% CI 0 to 0)" in text
 
 
 def test_templates_for_absolute_claims_and_missing_numbers() -> None:

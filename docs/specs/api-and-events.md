@@ -14,7 +14,7 @@ Source: architecture §9.3, §11.1, §11.3, §16.1 (v0.2). Normative.
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
 | GET | `/healthz` | — | — | `200 {"ok":true}` |
-| GET | `/readyz` | — | — | `200` when the DB is open, Litestream is replicating and model roles are resolved; else `503` with the failing checks |
+| GET | `/readyz` | — | — | `200` when the DB is open, Litestream is replicating and model roles are resolved; else `503` with the failing checks. `warnings` lists what does not stop the service (`disk`: 85% full) and never changes the status |
 | POST | `/api/session` | — | `{"invite_code": str}` | `204` + cookie · `401` |
 | POST | `/api/runs` | session | `{"arxiv_id": str, "claim_hint": str \| null}` | `202 {"run_id", "events_url"}` · `400` bad ID · `402` kill switch active · `429` quota · `503` draining |
 | GET | `/api/runs/{id}` | gallery → public, else owner | — | `RunView` |

@@ -194,6 +194,26 @@ def test_an_implausible_gap_is_explained_as_a_likely_broken_experiment(
     assert not mentions_verdict(last)  # the Judge may quote it without naming another verdict
 
 
+def test_zero_errors_at_every_seed_are_explained_as_a_script_that_measured_nothing() -> None:
+    """A-89: no ratio with a zero."""
+    claim = ACCURACY.model_copy(
+        update={"metric": "test_errors", "higher_is_better": False, "reported_value": 74.0}
+    )
+    verdict = _decided(claim, [0.0, 0.0, 0.0])
+    assert verdict.reason is ReasonCode.IMPLAUSIBLE_GAP
+    last = judge_facts(claim, verdict).split("\n")[-1]
+    assert last.startswith("- The experiment measured exactly 0 at every seed, where the paper has")
+    assert not mentions_verdict(last)
+
+
+def test_a_method_at_zero_at_every_seed_is_explained_without_a_ratio() -> None:
+    claim = RMSE.model_copy(update={"reported_value": 3.0})
+    verdict = _decided(claim, [0.0, 0.0, 0.0], [4.266, 4.276, 4.286])
+    assert verdict.reason is ReasonCode.IMPLAUSIBLE_GAP
+    text = judge_facts(claim, verdict)
+    assert "the experiment measured exactly 0 for it at every seed" in text
+
+
 def test_a_relative_gap_names_the_methods_own_value_not_the_difference() -> None:
     """The verdict's mean is the difference; the gap is about the method's own value."""
     claim = RMSE.model_copy(update={"reported_value": 0.000133, "claimed_delta": -0.000515})
