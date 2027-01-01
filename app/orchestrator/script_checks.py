@@ -527,3 +527,232 @@ def shared_deadline(files: dict[str, bytes]) -> str | None:
         except RecursionError:
             continue
     return None
+
+
+_SOFTENS = frozenset({"softmax", "log_softmax"})
+# What returns the numbers it is given: a method of the values, or a function of them.
+_KEEPS = frozenset(
+    {"numpy", "detach", "cpu", "cuda", "to", "float", "double", "half", "clone", "copy", "astype"}
+    | {"type", "contiguous", "view", "reshape", "squeeze", "unsqueeze", "requires_grad_"}
+    | {"clamp", "clip"}
+)
+_WRAPS = frozenset(
+    {"from_numpy", "tensor", "as_tensor", "asarray", "array", "FloatTensor", "cat", "concat"}
+    | {"concatenate", "stack", "vstack", "clamp", "clip"}
+)
+_Scope = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef
+
+
+def _softened(call: ast.Call, names: frozenset[str]) -> ast.expr | None:
+    """What a call to one of these softmax functions softens: `softmax(x)`, `x.softmax(-1)` or
+    `Softmax(dim=1)(x)`."""
+    if isinstance(call.func, ast.Call):
+        return call.args[0] if _called(call.func) == "Softmax" and call.args else None
+    if _called(call) not in names:
+        return None
+    to = call.func.value if isinstance(call.func, ast.Attribute) else None
+    if isinstance(to, ast.Name) and to.id == "self":  # whatever the class calls by that name
+        return None
+    first = call.args[0] if call.args else None
+    if first is None or isinstance(first, ast.Constant | ast.UnaryOp):  # a dimension
+        named = [k.value for k in call.keywords if k.arg in ("input", "x", "logits", "a")]
+        return named[0] if named else to
+    return first
+
+
+class _Probabilities:
+    """Which names of one file always hold the output of a softmax. A name set in a way this
+    does not follow (a loop, an unpacking, `+=`, `p[:] =`, `p.log_()`, two different values)
+    does not count, nor does what a method takes or returns: its object is not known."""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.scopes: list[_Scope] = [tree, *(n for n in ast.walk(tree) if isinstance(n, _FUNCTION))]
+        self._nodes = {id(scope): _own(scope) for scope in self.scopes}
+        self._outer: dict[int, _Scope] = {}
+        self._stores: dict[tuple[int, str], int] = {}
+        self._values: dict[tuple[int, str], list[ast.expr]] = {}
+        self._added: dict[tuple[int, str], list[ast.expr]] = {}
+        self._calls: dict[str, list[tuple[ast.Call, _Scope]]] = {}
+        self._unclear: set[str] = set()  # in any scope: changed in place, or from elsewhere
+        self._handed: set[str] = set()  # read and not called: `map(f, rows)`
+        self._known: dict[tuple[int, str], bool] = {}
+        self._returns: dict[str, bool] = {}
+        for scope in self.scopes:
+            for node in self._nodes[id(scope)]:
+                self._read(node, scope)
+        self._functions = _functions(tree)
+        defined = [f.name for f in self.scopes if isinstance(f, _FUNCTION)]
+        twice = {name for name in defined if defined.count(name) > 1} if len(defined) < 500 else ()
+        self._functions = {
+            k: f
+            for k, f in self._functions.items()
+            if f.name not in twice and not k.startswith(".")
+        }
+        called = {id(c.func) for calls in self._calls.values() for c, _ in calls}
+        for scope in self.scopes:
+            for node in self._nodes[id(scope)]:
+                if isinstance(node, ast.Name) and id(node) not in called:
+                    self._handed.add(node.id)
+        self._keys = {id(f): key for key, f in self._functions.items()}
+
+    def _read(self, node: ast.AST, scope: _Scope) -> None:
+        if isinstance(node, _FUNCTION):
+            self._outer[id(node)] = scope
+        elif isinstance(node, ast.ClassDef):
+            for method in node.body:
+                self._outer[id(method)] = scope
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            key = (id(scope), node.id)
+            self._stores[key] = self._stores.get(key, 0) + 1
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            self._unclear.update(node.names)
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+            if isinstance(node.value, ast.Name):
+                self._unclear.add(node.value.id)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self._values.setdefault((id(scope), target.id), []).append(node.value)
+        elif isinstance(node, ast.AnnAssign | ast.NamedExpr):
+            if isinstance(node.target, ast.Name) and node.value is not None:
+                self._values.setdefault((id(scope), node.target.id), []).append(node.value)
+        elif isinstance(node, ast.Call):
+            self._calls.setdefault(_key(node), []).append((node, scope))
+            self._changed(node)
+            to = node.func.value if isinstance(node.func, ast.Attribute) else None
+            if _called(node) == "append" and isinstance(to, ast.Name) and len(node.args) == 1:
+                self._added.setdefault((id(scope), to.id), []).append(node.args[0])
+
+    def _changed(self, call: ast.Call) -> None:
+        """`p.log_()` and `rows.extend(other)` change what the name holds."""
+        name, to = _called(call), getattr(call.func, "value", None)
+        in_place = name.endswith("_") and not name.startswith("_") and name not in _KEEPS
+        if isinstance(to, ast.Name) and (in_place or name in ("extend", "insert")):
+            self._unclear.add(to.id)
+
+    def second(self) -> int | None:
+        """The line of the first softmax of probabilities."""
+        lines = []
+        for scope in self.scopes:
+            for node in self._nodes[id(scope)]:
+                if isinstance(node, ast.Call):
+                    given = _softened(node, _SOFTENS)
+                    while isinstance(given, ast.BinOp) and isinstance(given.op, ast.Div):
+                        given = given.left  # by a temperature
+                    if given is not None and self._holds(given, scope):
+                        lines.append(node.lineno)
+        return min(lines) if lines else None
+
+    def _holds(self, node: ast.expr, scope: _Scope) -> bool:
+        if isinstance(node, ast.Name):
+            return self._name(node.id, scope)
+        if isinstance(node, ast.Subscript):
+            return self._holds(node.value, scope)
+        if isinstance(node, ast.List | ast.Tuple):
+            return bool(node.elts) and all(self._holds(e, scope) for e in node.elts)
+        if isinstance(node, ast.ListComp):
+            return self._holds(node.elt, scope)
+        if not isinstance(node, ast.Call):
+            return False
+        if _softened(node, frozenset({"softmax"})) is not None:
+            return True
+        name = _called(node)
+        if name in _WRAPS and node.args and self._holds(node.args[0], scope):
+            return True
+        if name in _KEEPS and isinstance(node.func, ast.Attribute):
+            return self._holds(node.func.value, scope)
+        return self._returned(_key(node))
+
+    def _returned(self, key: str) -> bool:
+        """Every `return` of the script's own function gives probabilities."""
+        if key not in self._functions:
+            return False
+        if key not in self._returns:
+            self._returns[key] = False  # while it is read: a function that calls itself
+            scope = self._functions[key]
+            values = [n.value for n in self._nodes[id(scope)] if isinstance(n, ast.Return)]
+            self._returns[key] = bool(values) and all(
+                value is not None and self._holds(value, scope) for value in values
+            )
+        return self._returns[key]
+
+    def _name(self, name: str, scope: _Scope) -> bool:
+        key = (id(scope), name)
+        if key not in self._known:
+            self._known[key] = False  # while it is read: a name set from itself
+            self._known[key] = self._set(name, scope)
+        return self._known[key]
+
+    def _set(self, name: str, scope: _Scope) -> bool:
+        key = (id(scope), name)
+        values, stores = self._values.get(key, []), self._stores.get(key, 0)
+        parameters = _parameters(scope)
+        if name in self._unclear or name in _gathered(scope):
+            return False
+        if name in parameters:
+            return not stores and self._given(name, parameters, scope)
+        if not stores:
+            outer = self._outer.get(id(scope))
+            return outer is not None and self._name(name, outer)
+        if stores != len(values):
+            return False
+        added = self._added.get(key, [])
+        if added:  # `soft = []`, then `soft.append(...)`
+            empty = all(isinstance(v, ast.List) and not v.elts for v in values)
+            return empty and all(self._holds(v, scope) for v in added)
+        return all(self._holds(v, scope) for v in values)
+
+    def _given(self, name: str, parameters: list[str], scope: _Scope) -> bool:
+        """Every call of the function passes probabilities for this parameter."""
+        function = self._keys.get(id(scope))
+        if function is None or function in self._handed:
+            return False
+        calls = self._calls.get(function, [])
+        place = parameters.index(name)
+        return bool(calls) and all(
+            (value := _argument(call, place, name)) is not None and self._holds(value, where)
+            for call, where in calls
+        )
+
+
+def _parameters(scope: _Scope) -> list[str]:
+    if isinstance(scope, ast.Module):
+        return []
+    a = scope.args
+    return [p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)]
+
+
+def _gathered(scope: _Scope) -> list[str]:
+    """`*args` and `**kwargs`."""
+    if isinstance(scope, ast.Module):
+        return []
+    return [p.arg for p in (scope.args.vararg, scope.args.kwarg) if p is not None]
+
+
+def _argument(call: ast.Call, place: int, name: str) -> ast.expr | None:
+    if any(isinstance(a, ast.Starred) for a in call.args):
+        return None
+    if 0 <= place < len(call.args):
+        return call.args[place]
+    return next((k.value for k in call.keywords if k.arg == name), None)
+
+
+def softmax_twice(files: dict[str, bytes]) -> str | None:
+    """Where a script passes the output of a softmax to a softmax again (A-91), as "path:line"
+    of the second: the probabilities come out almost uniform. Followed through names, calls and
+    returns of one file; what is not clear is left alone. A tripwire, not a proof."""
+    if sum(map(len, files.values())) > MAX_DEADLINE_BYTES:
+        return None
+    for path in sorted(p for p in files if p.endswith(".py")):
+        if files[path].lower().count(b"softmax") < 2:
+            continue
+        tree = parsed(files[path].decode("utf-8", "replace"))
+        if tree is None:
+            continue
+        try:
+            line = _Probabilities(tree).second()
+        except RecursionError:
+            continue
+        if line is not None:
+            return f"{path}:{line}"
+    return None

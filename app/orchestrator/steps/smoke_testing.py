@@ -92,6 +92,7 @@ from app.orchestrator.script_checks import (
     hand_written_gradients,
     object_dtype_tests,
     shared_deadline,
+    softmax_twice,
     splits_not_apart,
 )
 from app.orchestrator.setup_check import (
@@ -224,6 +225,7 @@ class _State:
         self.failed_fixes = fixes if isinstance(fixes, int) and not isinstance(fixes, bool) else 0
         self.gradients_warned = False  # this attempt only: a hint, not a rule
         # The same, for trainings that share one deadline (A-88): the workspaces told so far
+        self.softmax_warned = False  # the same, for probabilities softened again (A-91)
         self.deadline_told: list[str] = []
         self.deadline_accepted = False  # sent again unchanged
         # The same, for two splits read as one (A-75): the workspace last told, and the datasets
@@ -913,6 +915,22 @@ class SmokeTestingStep:
                 "which is installed, and let loss.backward() compute them: gradients written by "
                 "hand are easy to get wrong. If the paper's method is itself a way to compute "
                 "gradients, or this function does something else, call run_smoke again unchanged "
+                "(no smoke run was spent)"
+            )
+        twice = None
+        if not state.softmax_warned and await _budget_left(ctx) >= FINISH_BELOW:
+            try:
+                twice = await ctx.run_cpu(softmax_twice, ws.files, timeout_s=10)
+            except Exception as exc:  # a hint, never a reason to fail the run
+                logger.warning("softmax_twice_check_failed: %s", type(exc).__name__)
+                state.softmax_warned = True  # nor to hold a worker again
+        if twice is not None:  # A-91: Distillation's student had almost uniform targets
+            state.softmax_warned = True
+            raise ToolError(
+                f"workspace/{twice} seems to pass the output of a softmax to a softmax again: the "
+                "probabilities come out almost uniform, and a model trained on them learns "
+                "little. Keep the logits and apply softmax(logits / T) once. If the method "
+                "itself does this, or the script does not do it, call run_smoke again unchanged "
                 "(no smoke run was spent)"
             )
         if state.deadline_told and state.deadline_told[-1] == sha:  # the Coder's choice
