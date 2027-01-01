@@ -109,6 +109,7 @@ def test_p3_better_is_never_worse(data: st.DataObject, eps: float) -> None:
     if decide(claim, meas, CFG).kind is not VerdictKind.REPRODUCED:
         return
     better = Measurements(scale=Scale.FULL, per_seed=[v + eps for v in per_seed])
+    assume(any(better.per_seed))  # exactly zero at every seed has its own rule (A-89)
     assert decide(claim, better, CFG).kind is VerdictKind.REPRODUCED
 
 
@@ -204,8 +205,9 @@ def test_p8_the_gap_rule_only_replaces_an_accusation_or_high_variance(
     before, after = decide(claim, meas, NO_GAP_RULE), decide(claim, meas, GAP_ONLY)
     if after == before:
         return
-    assert meas.scale is Scale.FULL and _far_off(claim, meas)
-    if claim.claim_type is ClaimType.ABSOLUTE:
+    zeros = claim.claim_type is ClaimType.ABSOLUTE and not any(meas.per_seed)  # A-89
+    assert meas.scale is Scale.FULL and (zeros or _far_off(claim, meas))
+    if claim.claim_type is ClaimType.ABSOLUTE and not zeros:
         assert before.kind is VerdictKind.NOT_REPRODUCED or before.reason is (
             ReasonCode.HIGH_VARIANCE
         )

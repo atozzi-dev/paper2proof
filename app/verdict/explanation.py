@@ -10,8 +10,8 @@ from app.verdict.engine import is_tie
 NOT_REPRODUCED_LABEL = "Not reproduced under our conditions"  # invariant 10
 _REASON_NOTES: dict[ReasonCode | None, str] = {  # reasons their name alone doesn't explain
     ReasonCode.IMPLAUSIBLE_GAP: (
-        "The measured value is several times off the paper's: more likely a broken experiment "
-        "or a unit mismatch than a wrong claim."
+        "The measured value is several times off the paper's, or exactly zero at every seed: more "
+        "likely a broken experiment or a unit mismatch than evidence about the claim."
     ),
     ReasonCode.BASELINE_MISMATCH: (
         "Our baseline did not reach the paper's own baseline, so the run is not at the paper's "

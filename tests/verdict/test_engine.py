@@ -314,6 +314,40 @@ def test_no_gap_rule_without_a_same_sign_ratio_beyond_k(claim: Claim, values: li
     assert decide(claim, m(Scale.FULL, values), CFG).kind is VerdictKind.NOT_REPRODUCED
 
 
+@pytest.mark.parametrize(
+    "claim",
+    [
+        absolute(74.0, metric="test_errors", hib=False),
+        absolute(1.6, metric="error_rate", hib=False),
+        absolute(-0.5, metric="log_lik"),
+    ],
+)
+def test_exactly_zero_at_every_seed_where_the_paper_is_worse_is_no_reproduction(
+    claim: Claim,
+) -> None:
+    """A-89: a script that measures nothing reports zero errors, better than any paper."""
+    zeros = m(Scale.FULL, [0.0, 0.0, -0.0])
+    assert decide(claim, zeros, NO_GAP_RULE).kind is VerdictKind.REPRODUCED
+    verdict = decide(claim, zeros, CFG)
+    assert (verdict.kind, verdict.reason) == (VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP)
+    assert verdict.mean == 0 and verdict.tolerance["v"] == claim.reported_value
+
+
+@pytest.mark.parametrize(
+    ("claim", "values"),
+    [
+        (absolute(74.0, metric="test_errors", hib=False), [0.0, 0.0, 1.0]),  # it counts something
+        (absolute(0.0, metric="test_errors", hib=False), [0.0, 0.0, 0.0]),  # the paper's own zero
+        (  # within the paper's own spread
+            absolute(0.5, metric="error", hib=False).model_copy(update={"reported_std": 0.3}),
+            [0.0, 0.0, 0.0],
+        ),
+    ],
+)
+def test_a_zero_that_can_be_real_is_still_a_reproduction(claim: Claim, values: list[float]) -> None:
+    assert decide(claim, m(Scale.FULL, values), CFG).kind is VerdictKind.REPRODUCED
+
+
 def test_the_gap_rule_leaves_other_outcomes_alone() -> None:
     """REPRODUCED (far better than the paper: P3) and reduced scale keep their verdict."""
     assert decide(absolute(0.25), m(Scale.FULL, [0.9, 0.91, 0.89]), CFG).kind is (

@@ -233,8 +233,9 @@ def test_the_implausible_gap_template_says_what_the_gap_likely_means() -> None:
     gap = _verdict(VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP)
     text = template_explanation(gap, absolute)
     assert text.startswith(
-        "Inconclusive (implausible gap). The measured value is several times off the paper's: "
-        "more likely a broken experiment or a unit mismatch than a wrong claim. Mean "
+        "Inconclusive (implausible gap). The measured value is several times off the paper's, or "
+        "exactly zero at every seed: more likely a broken experiment or a unit mismatch than "
+        "evidence about the claim. Mean "
     )
     assert "the paper reports 94.1" in text
     assert not contradicts(text, VerdictKind.INCONCLUSIVE)

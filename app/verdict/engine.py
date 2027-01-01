@@ -176,6 +176,10 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
         tolerance = {"w": w, "v": reported}
         if measurements.scale is Scale.REDUCED:
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.REDUCED_SCALE_ABSOLUTE
+        elif cfg.implausible_ratio is not None and v < -w and not any(values):
+            # No errors at all, at every seed, where the paper has some: more likely a script
+            # that counted nothing (an empty test set) than a perfect model (A-89).
+            kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP
         elif mean >= v - w:
             kind, reason = VerdictKind.REPRODUCED, None
         elif cfg.implausible_ratio is not None and implausible_gap(mean, v, cfg.implausible_ratio):
