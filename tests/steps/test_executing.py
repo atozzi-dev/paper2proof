@@ -1516,6 +1516,31 @@ async def test_a_manifest_whose_job_may_exist_keeps_its_digest(
     assert kept is not None and kept.image_digest == "sha256:" + "9" * 64
 
 
+class OutOfMemoryBackend(ScriptedBackend):
+    async def failure_reason(self, handle: JobHandle) -> str | None:
+        return "out_of_memory"
+
+
+@pytest.mark.parametrize("preemptible", [True, False])
+async def test_an_experiment_killed_for_its_memory_ends_without_results(
+    store: Store, tmp_path: Path, preemptible: bool
+) -> None:
+    """A-81: nothing it wrote is left. The run still gets its report (inconclusive), and no
+    retry: it would end the same way."""
+    ctx, artifacts, storage = await _setup(store, tmp_path)
+    backend = OutOfMemoryBackend({1: [JobState.FAILED]})
+    result = await _step(artifacts, storage, FakeClock(), preemptible=preemptible).run(
+        _with(ctx, backend)
+    )
+    assert result.next is StepName.ANALYZING and result.output_ref is not None
+    stored = artifacts.get_json(result.output_ref)
+    assert (stored["results_key"], stored["exit_reason"]) == (None, "experiment_error")
+    assert len(backend.specs) == 1
+    events = [e.payload for e in await store.events_after(ctx.run_id, 0)]
+    [told] = [e for e in events if getattr(e, "code", None) == "OUT_OF_MEMORY"]
+    assert "more memory" in told.message
+
+
 class DiskFullBackend(ScriptedBackend):
     """Sandboxes after the inputs filled an instance's disk before the runner ended (A-51)."""
 

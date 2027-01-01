@@ -505,6 +505,17 @@ async def test_a_full_sandbox_disk_is_its_own_error(
     assert isinstance(err.value, SmokeDiskFull) is disk_full
 
 
+async def test_a_smoke_run_killed_for_its_memory_is_a_failed_run_with_its_reason(
+    store: Store,
+) -> None:
+    """A-81: KAN sent the same script three times, told only to try again."""
+    smoke, _ = await _executor(store, DiskFullJobs("out_of_memory"), FakeRunStorage())
+    env = await smoke.prepare(RUN, {"train.py": b"x"})
+    result = await smoke.run(env, ARGV, {}, 60)
+    assert result.exit_code != 0 and result.metrics is None
+    assert "ran out of memory" in result.stderr and "smaller batches" in result.stderr
+
+
 def _runner_smoke() -> Any:
     """images/runner/smoke.py, as tests/runner/test_smoke_entry.py loads it (stdlib only)."""
     import importlib.util

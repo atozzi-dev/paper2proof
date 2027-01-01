@@ -843,6 +843,18 @@ def test_job_command_drops_privileges_and_harvests_as_uid_10001() -> None:
     assert command.rstrip().endswith('exit "$code"')
 
 
+def test_a_job_cannot_take_the_whole_memory_of_its_instance() -> None:
+    """A-81: a script over the limit gets a MemoryError it can report; over the instance's
+    memory, the platform kills everything and the output is lost."""
+    lines = job_command(kind=JobKind.SMOKE, out_dir="/mnt/run/smoke/1", watchdog_s=900,
+                        marker=MARKER).split("\n")  # fmt: skip
+    limit = next(i for i, line in enumerate(lines) if "ulimit -d" in line)
+    assert "MemTotal" in lines[limit - 1] and limit < next(
+        i for i, line in enumerate(lines) if "entrypoint.py" in line
+    )
+    assert "*[!0-9]*) ;;" in lines[limit]  # no number, no limit: the job still runs
+
+
 # --- cancel, list, forget -------------------------------------------------------------------
 
 
@@ -1147,6 +1159,31 @@ async def test_a_full_disk_before_the_program_ran_is_reported(
     assert await backend.failure_reason(handle) == "disk_full"
     again = _backend(tmp_path, local, storage)  # a restarted control plane reads the index
     assert await again.failure_reason(handle) == "disk_full"
+
+
+async def test_a_sandbox_killed_for_its_memory_is_reported(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    """A-81: the platform kills the whole instance, so nothing of the script's output is left;
+    the operation is a SUCCESS with exit code -1, and only `oom_killed` says why (probed
+    2027-01-01)."""
+    backend = _backend(tmp_path, local, storage)
+    handle = await backend.submit(_spec())
+    api.finish(handle.nebius_id, exit_code=-1, stdout="")
+    api.ops[handle.nebius_id]["metadata"]["result"]["state"].update(oom_killed=True, signal=9)
+    assert await backend.status(handle) is JobState.FAILED
+    assert await backend.failure_reason(handle) == "out_of_memory"
+
+
+async def test_a_job_that_finished_has_no_reason_whatever_the_flag_says(
+    tmp_path: Path, local: Path, storage: FakeRunStorage, api: Api
+) -> None:
+    backend = _backend(tmp_path, local, storage)
+    handle = await backend.submit(_spec())
+    api.finish(handle.nebius_id, outputs={"results.json": b"{}"})
+    api.ops[handle.nebius_id]["metadata"]["result"]["state"]["oom_killed"] = True
+    assert await backend.status(handle) is JobState.SUCCEEDED
+    assert await backend.failure_reason(handle) is None
 
 
 @pytest.mark.parametrize(

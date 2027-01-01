@@ -105,14 +105,17 @@ _DONE = frozenset({"SUCCESS", "SUCCEEDED", "FAILED"})
 # and only the operation's `error` said why: RemoteCallError('OSError', '28', 'No space left
 # on device (os error 28)'). Bounded and anchored on literals: linear on any text.
 _DISK_FULL = re.compile(r"No space left on device|\bos error 28\b|\bENOSPC\b")
-FAILURE_REASONS = frozenset({"disk_full"})
+FAILURE_REASONS = frozenset({"disk_full", "out_of_memory"})
 
 
 def _failure(op: dict[str, Any]) -> str | None:
     """`disk_full` for an instance the platform failed for lack of disk before its program
-    ended (no exit code); a program that exits by itself tells its own story on stderr."""
+    ended (no exit code); a program that exits by itself tells its own story on stderr.
+    `out_of_memory` for one it killed with everything in it (A-81): exit code -1, no output."""
     result = (op.get("metadata") or {}).get("result") or {}
     state = result.get("state") if isinstance(result, dict) else None
+    if isinstance(state, dict) and state.get("oom_killed") is True:
+        return "out_of_memory"
     code = state.get("exit_code") if isinstance(state, dict) else None
     if op.get("status") != "FAILED" or code is not None:
         return None
@@ -136,6 +139,10 @@ def job_command(*, kind: JobKind, out_dir: str, watchdog_s: int, marker: str) ->
             'install -d -m 0700 "$logdir" 2>/dev/null || logdir="$(mktemp -d)" || exit 40',
             f"mkdir -p {out_dir} && chown {JOB_UID}:{JOB_UID} {out_dir} && chmod 0750 {out_dir}"
             " || exit 41",
+            # A-81: over this, a process gets a MemoryError it can report; over the instance's
+            # memory, the platform kills the instance and every output is lost
+            "mem=$(awk '/^MemTotal:/{print int($2 * 0.9)}' /proc/meminfo 2>/dev/null) || mem=",
+            'case "$mem" in "" | *[!0-9]*) ;; *) ulimit -d "$mem" ;; esac',
             # its own session, no stdin: nothing it starts holds the instance's stdout
             f"timeout --preserve-status -k 30 -s TERM {term_s} setpriv {_DROP} "
             "--no-new-privs setsid -w /opt/venv/bin/python -I /opt/p2p/entrypoint.py "

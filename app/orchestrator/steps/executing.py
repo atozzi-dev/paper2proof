@@ -100,6 +100,7 @@ EXEC_DISK_GIB = 100
 CAPACITY_RETRIES = 3  # on the primary platform, before the fallback (architecture §15)
 CAPACITY_WAIT_S = 120
 NO_CAPACITY = "NO_GPU_CAPACITY"
+OUT_OF_MEMORY = "OUT_OF_MEMORY"
 _REASONS = frozenset({"completed", "experiment_error", "budget_timeout", "contract_error"})
 
 
@@ -852,8 +853,10 @@ class ExecutingStep:
                 )
             reason, wall = await self._exit_info(ctx, shard_leaf(attempt, None))
             await self._refuse_disk_full(ctx, outcome, reason)
+            killed = await self._out_of_memory(ctx, outcome, reason)
             if (
                 deadline is not None
+                and not killed
                 and outcome.state in (JobState.FAILED, JobState.CANCELLED)
                 and not outcome.ran
                 and reason is None
@@ -869,7 +872,7 @@ class ExecutingStep:
                 reason == "budget_timeout"
                 and (wall is None or wall < manifest.budget_seconds - PREEMPT_SLACK_S)
             )
-            if not (preemptible and preempted):
+            if killed or not (preemptible and preempted):
                 return await self._done(
                     ctx,
                     manifest,
@@ -905,6 +908,23 @@ class ExecutingStep:
                 "packages, the official repository and the data do not fit in a Token "
                 "Factory Sandbox, or the experiment wrote too much",
             )
+
+    async def _out_of_memory(
+        self, ctx: RunContext, outcome: JobOutcome, reason: str | None
+    ) -> bool:
+        """A-81: whether the platform killed the job for its memory, with everything it wrote.
+        Said in the timeline; a retry would end the same way."""
+        jobs = ctx.jobs
+        if (
+            outcome.state is not JobState.FAILED
+            or reason is not None
+            or not isinstance(jobs, ReportsFailures)
+            or await jobs.failure_reason(outcome.handle) != "out_of_memory"
+        ):
+            return False
+        message = "the experiment needed more memory than its sandbox has, and its output is lost"
+        await ctx.emit(EventType.WARNING, {"code": OUT_OF_MEMORY, "message": message})
+        return True
 
     async def _run_shards(
         self,
@@ -977,6 +997,7 @@ class ExecutingStep:
                 if not has_results:
                     reason, _ = await self._exit_info(ctx, leaf)
                     await self._refuse_disk_full(ctx, end.outcome, reason)
+                    await self._out_of_memory(ctx, end.outcome, reason)
                     has_results = reason is not None
             records.append(
                 {
