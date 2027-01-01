@@ -210,8 +210,15 @@ def _relative_paper(claim: Claim, verdict: Verdict) -> list[str]:
 
 
 def _method_gap(own: float, reported: float) -> str:
-    """A RELATIVE IMPLAUSIBLE_GAP: same sign, both non-zero (engine.py), so the ratio is
-    positive."""
+    """A RELATIVE IMPLAUSIBLE_GAP: zero at every seed, or same sign and both non-zero
+    (engine.py), so the ratio is positive."""
+    if own == 0:
+        return (
+            f"The paper reports {reported:g} for the method itself; the experiment measured "
+            "exactly 0 for it at every seed: more likely a script that measured nothing than a "
+            "real result, so the verdict code counts the difference neither for nor against the "
+            "paper."
+        )
     if abs(own) > abs(reported):
         ratio = f"{_fmt(own / reported)[0]} times the paper's value"
     else:
