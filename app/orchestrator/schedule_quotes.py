@@ -11,7 +11,7 @@ from app.orchestrator.setup_check import clean
 MIN_QUOTE = 10  # letters and digits: a sentence, not a number found anywhere
 MAX_QUOTE = 300  # what the plan keeps of a quote
 
-_NUMBER = r"(?<![\w.])\d[\d.,]*(?:\s?\^\s?\{?-?\d+\}?|e-?\d+)?"
+_NUMBER = r"(?<![\w.,])\d[\d.,]*(?:\s?\^\s?\{?-?\d+\}?|e-?\d+)?"
 _WORDS = (
     r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|sixty"
     r"|eighty|ninety|hundred)\b"
@@ -41,7 +41,7 @@ _LENGTH_OF_ELSE = re.compile(
 _RATE = re.compile(
     r"learning[ -]rates?|\blr\b|\bstep[ -]?sizes?\b|\\(?:eta|alpha)\b|[\u03b7\u03b1]"
 )
-_RATE_NUMBER = re.compile(r"(?<![\w.])(?:\d[\d.,]*|\.\d+)(?:\s?\^\s?\{?-?\d+\}?|e-?\d+)?")
+_RATE_NUMBER = re.compile(r"(?<![\w.,])(?:\d[\d.,]*|\.\d+)(?:\s?\^\s?\{?-?\d+\}?|e-?\d+)?")
 _RATE_FIRST = re.compile(
     rf"[\s$}}]{{0,3}}(?:(?:as|the|a|initial|constant|fixed|base) ){{0,3}}(?:{_RATE.pattern})"
     r"(?! (?:decay|schedul|warm|drop|factor))"
