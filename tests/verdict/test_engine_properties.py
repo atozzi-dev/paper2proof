@@ -15,6 +15,8 @@ from app.domain.models import (
     VerdictKind,
 )
 from app.verdict.engine import decide, is_tie
+from app.verdict.explanation import template_explanation
+from app.verdict.facts import judge_facts
 
 CFG = VerdictConfig()
 NO_GAP_RULE = VerdictConfig(implausible_ratio=None, calibration_factor=None)
@@ -138,10 +140,12 @@ def zero_cases(draw: st.DrawFn) -> tuple[Claim, Measurements]:
 
 @EXAMPLES
 @given(zero_cases())
-def test_p15_exactly_zero_at_every_seed_is_no_evidence(case: tuple[Claim, Measurements]) -> None:
+def test_p16_exactly_zero_at_every_seed_is_no_evidence(case: tuple[Claim, Measurements]) -> None:
     claim, meas = case
     assume(_measured_nothing(claim, meas))
-    assert decide(claim, meas, CFG).kind is VerdictKind.INCONCLUSIVE
+    verdict = decide(claim, meas, CFG)
+    assert verdict.kind is VerdictKind.INCONCLUSIVE
+    assert judge_facts(claim, verdict) and template_explanation(verdict, claim)  # no ratio
 
 
 def _negate(x: float | None) -> float | None:

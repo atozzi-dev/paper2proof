@@ -458,5 +458,5 @@ Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`)
 - **P15 (the paper's own numbers reproduce it):** a method and a baseline measured at the paper's
   values (small spread across seeds) give REPRODUCED, or REPRODUCED_AT_REDUCED_SCALE, for a gain and for a loss.
 
-- **P15 (nothing measured is no evidence, A-89):** at full scale, exactly 0 at every seed where
+- **P16 (nothing measured is no evidence, A-89):** at full scale, exactly 0 at every seed where
   the paper's value is further from 0 than the tolerance is INCONCLUSIVE, whatever the direction.
