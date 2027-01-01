@@ -551,3 +551,19 @@ def test_the_template_explains_a_method_better_than_claimed() -> None:
     )
     assert "says the method is worse than the baseline, and we measured it better" in text
     assert not contradicts(text, VerdictKind.INCONCLUSIVE)
+
+
+def test_a_guessed_schedule_does_not_hide_the_seeds_cut() -> None:
+    text = limitations(
+        scale=ScaleSpec(full=True),
+        planned_seeds=[0, 1, 2],
+        used_seeds=[0, 1, 2],
+        gpu="cpu",
+        exit_reason="completed",
+        deviations=[],
+        cut=[1],
+        schedule="below",
+        unstated=["learning rate"],
+    )
+    assert "- Run at reduced scale: no condition listed from the paper gives the learning" in text
+    assert "1 of the 3 seeds used ran into or close to the time limit per seed" in text
