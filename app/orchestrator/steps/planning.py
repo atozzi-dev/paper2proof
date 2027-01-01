@@ -76,6 +76,7 @@ from app.orchestrator.steps.common import (
     output_of,
     paper_excerpt,
 )
+from app.orchestrator.steps.extracting_claims import hinted_claims
 from app.storage.artifacts import ArtifactStore
 
 log = logging.getLogger(__name__)
@@ -398,6 +399,7 @@ class PlanningStep:
         stored = await ctx.store.get_claims(ctx.run_id)
         claims = [c for c, selected in stored if selected]
         run = await ctx.store.get_run(ctx.run_id)
+        asked = hinted_claims([c for c, _ in stored], run.claim_hint if run else None)
         discovery_key = await output_of(ctx, StepName.DISCOVERING)
         discovery = Discovery.model_validate(
             await asyncio.to_thread(self._artifacts.get_json, discovery_key)
@@ -411,7 +413,7 @@ class PlanningStep:
         inputs = _Inputs(
             claims=claims,
             # the user's own claims are never swapped for others
-            spare=[] if run and run.claim_hint else [c for c, selected in stored if not selected],
+            spare=[] if asked else [c for c, selected in stored if not selected],
             discovery=discovery,
             paper=None if paper is None else (paper.arxiv_id, excerpt or ""),
         )

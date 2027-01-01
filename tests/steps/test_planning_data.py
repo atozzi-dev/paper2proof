@@ -279,6 +279,19 @@ async def test_an_unusable_second_answer_keeps_the_claims_with_data(
     assert [w.code for w in warnings] == ["CLAIM_WITHOUT_DATA"]
 
 
+async def test_a_hint_that_names_no_claim_lets_one_without_data_be_swapped(
+    store: Store, tmp_path: Path
+) -> None:
+    """The hint of the MC Dropout run only said which table to read."""
+    search = _Search({"Wine Quality Red": [WINE]})
+    models = _Planner(
+        _answer({"c1": "unavailable"}, []), _answer({"c8": WINE.id}, [_hf(WINE.id, "red")])
+    )
+    hint = "Table 1: test RMSE of dropout on the UCI regression datasets"
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, {"c1"}, search, hint=hint)
+    assert plan.claim_ids == ["c8"]
+
+
 async def test_claims_the_user_asked_for_are_not_swapped(store: Store, tmp_path: Path) -> None:
     said = {"c1": "unavailable", "c4": "stanfordnlp/sst2"}
     models = _Planner(_answer(said, [SST2]), _answer({"c3": "stanfordnlp/sst2"}, [SST2]))
