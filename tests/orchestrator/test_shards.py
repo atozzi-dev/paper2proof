@@ -51,8 +51,11 @@ def test_never_more_jobs_than_seeds_and_one_job_is_not_a_split() -> None:
     assert shard_manifests(_manifest([7], min_seeds=1), 3) == []
 
 
-@pytest.mark.parametrize(("budget", "share"), [(1500, 440), (360, 60), (359, None), (60, None)])
-def test_a_seed_share_under_a_minute_is_no_deadline(budget: int, share: int | None) -> None:
+@pytest.mark.parametrize(
+    ("budget", "share"), [(1500, 440), (400, 73), (360, 60), (359, 60), (60, 60)]
+)
+def test_every_budget_gives_a_seed_a_deadline(budget: int, share: int) -> None:
+    """A-70: without one the runner never read a schedule reported as shortened."""
     assert seed_share(budget, 3) == share
 
 

@@ -354,13 +354,14 @@ async def test_a_cpu_manifest_gives_each_seed_its_share_of_the_budget(
     assert 60 + 3 * (manifest.seed_seconds + grace_and_joins) <= manifest.budget_seconds
 
 
-async def test_a_gpu_manifest_has_no_seed_deadline(store: Store, tmp_path: Path) -> None:
-    ctx, artifacts, storage = await _setup(store, tmp_path)
+async def test_a_gpu_manifest_has_a_seed_deadline_too(store: Store, tmp_path: Path) -> None:
+    """A-70: the runner reads `p2p/schedule_fraction` only with one, so a schedule the script
+    itself reported as shortened was judged at full scale."""
+    ctx, artifacts, storage = await _setup(store, tmp_path, gpu_minutes=8)
     backend = ScriptedBackend({1: [JobState.SUCCEEDED]})
     await _step(artifacts, storage, FakeClock()).run(_with(ctx, backend))
-    assert _manifest_of(backend.specs[0]).seed_seconds is None
-    injected = json.loads(backend.specs[0].inject_files["/etc/p2p/manifest.json"])
-    assert "seed_seconds" not in injected  # an older runner image refuses the key
+    manifest = _manifest_of(backend.specs[0])
+    assert (manifest.budget_seconds, manifest.seed_seconds) == (480, 100)
 
 
 async def test_a_demo_configuration_never_uses_preemptible_gpus(

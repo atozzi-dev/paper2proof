@@ -8,11 +8,12 @@ SETUP_ALLOWANCE_S = 60  # the runner's setup (extraction, inventory) spends the 
 SEED_KILL_S = 40  # a killed seed's grace (30 s) and log joins (2 x 5 s), in the runner
 
 
-def seed_share(budget_s: int, min_seeds: int) -> int | None:
-    """What each of the minimum seeds may use of a CPU job's budget (A-65), so one heavy seed
-    cannot spend it all, even if every one is killed at its limit; None under a minute."""
+def seed_share(budget_s: int, min_seeds: int) -> int:
+    """What each of the minimum seeds may use of a job's budget (A-65), so one heavy seed cannot
+    spend it all, even if every one is killed at its limit. Never less than a minute, and never
+    absent: without it the runner reads no shortened schedule (A-70)."""
     share = (budget_s - SETUP_ALLOWANCE_S) // min_seeds - SEED_KILL_S
-    return share if share >= MIN_SEED_SECONDS else None
+    return max(share, MIN_SEED_SECONDS)
 
 
 def shard_leaf(attempt: int, shard: int | None) -> str:
