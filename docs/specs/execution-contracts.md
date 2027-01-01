@@ -417,6 +417,12 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
 
 ### 6.2 Hints on what the script measures (A-74)
 
+**Before the smoke run, a softmax of probabilities (A-91).** `script_checks.softmax_twice` follows
+the output of a softmax through the names, calls and returns of one file. When it reaches a softmax
+again (divided by a temperature or not), `run_smoke` says so once, and no smoke run is spent: in
+production a distilled student was trained on almost uniform targets, and the experiment reviewer
+did not see it. A name set in a way the check does not follow is left alone.
+
 **Before the smoke run, one deadline for several trainings (A-88).** In 16 of 17 production
 scripts that read `P2P_SEED_DEADLINE`, several models were trained one after another, each with
 the seed's whole deadline: the first could take all the time, and in one run the baseline was
