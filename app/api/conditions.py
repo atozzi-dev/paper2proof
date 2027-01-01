@@ -132,9 +132,12 @@ async def _conditions(store: Store, artifacts: ArtifactStore, run_id: str) -> Ru
     return RunConditions(
         attempt=manifest.attempt,
         scale=ScaleView(
-            # a used seed the runner's clock cut trained less than planned (A-65)
+            # a used seed the runner's clock cut trained less than planned (A-65), and a
+            # schedule we chose may train too little (A-85)
             scale=Scale.FULL
-            if manifest.scale.full and not set(analysis.seeds_cut) & set(analysis.used_seeds)
+            if manifest.scale.full
+            and not set(analysis.seeds_cut) & set(analysis.used_seeds)
+            and analysis.schedule in (None, "reached")
             else Scale.REDUCED,
             fraction_of_data=manifest.scale.fraction_of_data,
             epochs=manifest.scale.epochs,

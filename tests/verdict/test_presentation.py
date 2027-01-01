@@ -113,6 +113,44 @@ def test_seeds_cut_by_their_deadline_lower_a_full_run_to_reduced_scale() -> None
     ) in lines
 
 
+@pytest.mark.parametrize(
+    ("schedule", "line"),
+    [
+        (
+            "unknown",
+            "- Run at reduced scale: no condition listed from the paper gives the training length "
+            "and the learning rate, so the script's were chosen for this run, and the paper gives "
+            "no value of a comparison model measured here to show that it was trained enough.",
+        ),
+        (
+            "below",
+            "- Run at reduced scale: no condition listed from the paper gives the training length "
+            "and the learning rate, so the script's were chosen for this run, and a comparison "
+            "model measured here is worse than the paper's value for it.",
+        ),
+        (
+            "reached",
+            "- No condition listed from the paper gives the training length and the learning "
+            "rate, so the script's were chosen for this run; the comparison models measured here "
+            "reach the paper's values, so the run counts as full scale.",
+        ),
+    ],
+)
+def test_a_schedule_we_chose_is_named(schedule: str, line: str) -> None:
+    text = limitations(
+        scale=ScaleSpec(full=True),
+        planned_seeds=[0, 1, 2],
+        used_seeds=[0, 1, 2],
+        gpu="cpu",
+        exit_reason="completed",
+        deviations=[],
+        schedule=schedule,  # type: ignore[arg-type]
+        unstated=["training length", "learning rate"],
+    )
+    assert line in text.splitlines()
+    assert ("Run at full scale" in text) is (schedule == "reached")
+
+
 def test_a_reduced_run_names_the_seeds_cut_too() -> None:
     text = limitations(
         scale=ScaleSpec(full=False, epochs=5), planned_seeds=[0, 1, 2], used_seeds=[0, 1],

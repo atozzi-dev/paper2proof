@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from app.domain.contracts import ScaleSpec
 from app.domain.models import Measurements, SetupKind, SetupRecord
 from app.verdict.explanation import mentions_verdict
+from app.verdict.results import Schedule
 from app.verdict.scale import ScaleNote
 
 DEVIATION_CHARS = 300
@@ -57,10 +58,14 @@ def limitations(
     not_started: Sequence[int] = (),
     cut: Sequence[int] = (),
     review: Sequence[tuple[str, str | None]] = (),
+    schedule: Schedule | None = None,
+    unstated: Sequence[str] = (),
 ) -> str:
     """`gpu` is what the job reported (results.json: "cpu" without a GPU); `platform` and
     `preset` are where EXECUTING submitted it (None for runs recorded before they were kept).
-    `measurements` are the claim's decided values, one per used seed (None: not measured)."""
+    `measurements` are the claim's decided values, one per used seed (None: not measured).
+    `unstated` names the parts of the training schedule the paper does not give (A-85), and
+    `schedule` what the comparison models show about the one the script uses."""
     lines: list[str] = []
     differ = [record for record in setup if not record.matches_paper]
     stopped = len(set(cut) & set(used_seeds))  # A-65: seeds cut by their deadline
@@ -69,7 +74,20 @@ def limitations(
         "seed, or shortened the training to fit it (decided by the runner's clock and the share "
         "of the schedule the script reports, never by a result)."
     )
-    if scale.full and stopped:  # analyze_results judged these claims at reduced scale
+    chosen = (
+        f"o condition listed from the paper gives the {' and the '.join(unstated)}, so the "
+        "script's were chosen for this run"
+    )
+    why = {
+        "below": "a comparison model measured here is worse than the paper's value for it",
+        "unknown": "the paper gives no value of a comparison model measured here to show that it "
+        "was trained enough",
+    }.get(schedule or "")
+    if scale.full and why:  # ANALYZING judged every claim at reduced scale
+        lines.append(f"Run at reduced scale: n{chosen}, and {why}.")
+        if stopped:
+            lines.append(shortened)
+    elif scale.full and stopped:  # analyze_results judged these claims at reduced scale
         lines.append(f"Run at reduced scale: the paper's setup was planned, but {shortened}")
     elif scale.full and setup:  # EXECUTING made it full because every record matches
         lines.append(f"Run at full scale: {matched_text(setup)}.")
@@ -88,6 +106,11 @@ def limitations(
         lines.append(f"Run at reduced scale{detail}.")
         if stopped:
             lines.append(shortened)
+    if scale.full and schedule == "reached":
+        full = "" if stopped else ", so the run counts as full scale"
+        lines.append(
+            f"N{chosen}; the comparison models measured here reach the paper's values{full}."
+        )
     if unmeasured_reason is not None:  # the Coder's reason is model text: plain, bounded
         why = _plain(unmeasured_reason)
         lines.append(

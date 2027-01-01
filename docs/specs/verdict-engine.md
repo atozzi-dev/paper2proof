@@ -210,6 +210,9 @@ implausible_method(own, v) = implausible_gap(own, v)
 
 #### Baseline calibration (RELATIVE)
 
+The same comparison decides, before `decide()`, whether a run whose training schedule the paper
+does not state is at full scale at all (A-85, execution-contracts §6.1).
+
 An experiment written by a model can be far below the paper's level and still look like the
 paper's: production, 2026-10-30, a KAN-against-MLP run labelled full scale trained for 200 steps
 and measured the MLP baseline at 0.020 where the paper reports 0.00065. For accuracy-like

@@ -85,6 +85,20 @@ def _below_paper(ours: float, paper: float, sign: float, claim: Claim, cfg: Verd
     return not unit
 
 
+def baseline_reaches_paper(
+    claim: Claim, measurements: Measurements, cfg: VerdictConfig
+) -> bool | None:
+    """Whether a RELATIVE claim's baseline, as measured, reaches the paper's own value for it
+    (A-85); None when that cannot be told."""
+    paper, ours = _paper_baseline(claim), measurements.baseline_per_seed
+    if cfg.calibration_factor is None or paper is None or not ours:
+        return None
+    if not all(math.isfinite(x) and abs(x) <= MAX_METRIC_ABS for x in (paper, *ours)):
+        return None
+    sign = 1.0 if claim.higher_is_better else -1.0
+    return not _below_paper(math.fsum(ours) / len(ours), paper, sign, claim, cfg)
+
+
 def is_tie(claim: Claim) -> bool:
     """The paper says the two are equal: a delta of 0, not a missing one ("just better")."""
     return claim.claim_type is ClaimType.RELATIVE and claim.claimed_delta == 0

@@ -75,6 +75,13 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   - a choice (an optimizer, a tuning protocol, a preprocessing step) counts by the Coder's own
     declaration, because papers state choices in words that code cannot match with a script;
   - a condition the Planner does not list is not checked, and at most 8 are listed;
+  - when no listed condition gives the training length or the learning rate, we chose them: the
+    run is at full scale only if its comparison models reach the values the paper gives for them.
+    Without such a value an absolute claim ends *Inconclusive* even when our number matches the
+    paper's. A comparison model that needs no training can pass this while the method is trained
+    too little, and training done inside a library is not seen;
+  - a validation set taken from the declared training rows is seen only by the names of the
+    script's variables;
   - the right setup with a wrong implementation of the method is not caught: from the numbers
     alone it looks like a wrong claim. The code is in the Proof Bundle for that reason.
 

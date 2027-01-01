@@ -177,6 +177,28 @@ async def test_a_full_run_with_seeds_cut_is_shown_at_reduced_scale(
     assert body["conditions"]["scale"]["scale"] == "REDUCED"
 
 
+@pytest.mark.parametrize(
+    ("schedule", "scale"),
+    [(None, "FULL"), ("reached", "FULL"), ("below", "REDUCED"), ("unknown", "REDUCED")],
+)
+async def test_a_schedule_we_chose_is_shown_at_the_scale_it_was_judged_at(
+    client: httpx.AsyncClient,
+    store: Store,
+    artifacts: LocalArtifactStore,
+    schedule: str | None,
+    scale: str,
+) -> None:
+    run_id = await _run(client)
+    await _store_run(store, artifacts, run_id, hardware=GPU)
+    key = f"runs/{run_id}/analysis_1.json"
+    stored = artifacts.get_json(key)
+    stored["manifest"]["scale"] = {"full": True}
+    stored["analysis"]["schedule"] = schedule
+    artifacts.put_json(key, stored)
+    body = (await client.get(f"/api/runs/{run_id}")).json()
+    assert body["conditions"]["scale"]["scale"] == scale
+
+
 async def test_no_conditions_before_the_results_are_analyzed(
     client: httpx.AsyncClient, artifacts: LocalArtifactStore
 ) -> None:

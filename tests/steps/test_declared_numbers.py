@@ -59,7 +59,13 @@ SMOKE = ("run_smoke", {"script": "train.py"})
 
 
 async def _run(
-    store: Store, tmp_path: Path, turns: list[tuple[str, dict[str, Any]]], rows: int, smokes: int
+    store: Store,
+    tmp_path: Path,
+    turns: list[tuple[str, dict[str, Any]]],
+    rows: int,
+    smokes: int,
+    datasets: list[DatasetReq] | None = None,
+    splits: tuple[str, ...] = ("train",),
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     folder = tmp_path / "m" / "coder" / "coder_system"
     folder.mkdir(parents=True)
@@ -69,9 +75,9 @@ async def _run(
     ]
     (folder / "default.json").write_text(json.dumps(calls), encoding="utf-8")
     mnist = DatasetReq(kind="hf", id="ylecun/mnist")
-    report = {"dataset_schemas": [{**MNIST_SCHEMA, "rows": rows}]}
+    report = {"dataset_schemas": [{**MNIST_SCHEMA, "rows": rows, "split": s} for s in splits]}
     ctx, artifacts = await _setup(
-        store, tmp_path / "a", datasets=[mnist], report=report, setup=[ROWS]
+        store, tmp_path / "a", datasets=datasets or [mnist], report=report, setup=[ROWS]
     )
     models = FakeModelClient(tmp_path / "m")
     smoke = FakeSmokeExecutor([PASS] * smokes)

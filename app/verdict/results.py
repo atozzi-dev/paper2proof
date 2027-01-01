@@ -31,6 +31,10 @@ ExitReason = Literal[
     "completed", "experiment_error", "budget_timeout", "contract_error", "capacity"
 ]
 
+# A training schedule the paper does not state (A-85, app/verdict/calibration.py): what the
+# comparison models show about it. Only "reached" keeps the claims at full scale.
+Schedule = Literal["reached", "below", "unknown"]
+
 
 class ClaimAnalysis(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -51,6 +55,7 @@ class Analysis(BaseModel):
     seeds_not_started: list[int] = []
     # seeds the runner's clock stopped at their deadline (A-65): their claims are REDUCED
     seeds_cut: list[int] = []
+    schedule: Schedule | None = None  # None: the paper states it, or there is none
 
     @property
     def used_seeds(self) -> list[int]:

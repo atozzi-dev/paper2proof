@@ -22,7 +22,8 @@ from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from app.domain.models import SetupItem, SetupKind, SetupRecord
-from app.orchestrator.script_checks import constants, names_read, parsed
+from app.orchestrator.script_checks import constants, held_out_line, names_read, parsed
+from app.verdict.calibration import LEARNING_RATE, TRAINING_LENGTH
 
 MAX_SETUP_ITEMS = 8
 MIN_CHOICE_CHARS = 2  # a shorter normalized choice says nothing
@@ -43,6 +44,21 @@ _TRAINING_ROWS = re.compile(
 )
 # Rows the script makes, or takes from other data than the plan's dataset.
 _OTHER_ROWS = re.compile(r"synthetic|generated|simulated|augmented|pre-?train")
+
+# A-85: training by gradients, as the script's own text shows it.
+_GRADIENTS = re.compile(r"\.backward\(|\bautograd\.grad\(|Trainer\(")
+# A condition that says how long, or how fast, the model is trained. Not a schedule's shape, and
+# not another phase than the training itself.
+_OTHER_PHASE = re.compile(
+    r"warm-?\s?up|pre-?train|decay|milestone|drop|patience|diffusion|sampling"
+)
+_LENGTH = re.compile(
+    r"\bepochs?\b|^(?:number of )?(?:steps|iterations)\b"
+    r"|\b(?:train(?:ing)?|gradient|optimi[sz](?:ation|er)|sgd) "
+    r"(?:steps|iterations|updates|length|time|duration)\b"
+)
+_RATE = re.compile(r"\blearning[ -]rate\b|\blr\b|\bstep[ -]size\b")
+_NO_RATE = re.compile(r"\bl-?bfgs\b")
 
 
 class Declared(NamedTuple):
@@ -358,6 +374,50 @@ def _is_training_rows(item: SetupItem) -> bool:
     if item.kind is not SetupKind.NUMBER or _OTHER_ROWS.search(name):
         return False
     return _TRAINING_ROWS.search(name) is not None
+
+
+def held_out_rows(
+    items: Sequence[SetupItem],
+    declared: Sequence[Declared],
+    rows: int | None,
+    sources: Mapping[str, str],
+) -> dict[str, str]:
+    """The conditions on the number of training rows declared as the whole training split (of
+    `rows` rows) by a script that also sets the size of a validation set (A-85), each with the
+    `file:line` that sets it. A tripwire on the names of the script's variables."""
+    whole = impossible_rows(items, declared, rows)
+    if not whole or sum(map(len, sources.values())) > MAX_PARSED_CHARS:
+        return {}
+    for path, code in sources.items():
+        if (line := held_out_line(code)) is not None:
+            return dict.fromkeys(whole, f"{path}:{line}")
+    return {}
+
+
+def held_out_doubt(value: str) -> str:
+    """What a record shows for a count of `held_out_rows`."""
+    return f"{clean(value)[:20]} declared; validation rows are taken out of them"
+
+
+def unstated_schedule(items: Sequence[SetupItem], sources: Mapping[str, str]) -> list[str]:
+    """Which of the training length and the learning rate no condition gives with a number, for a
+    script that trains by gradients (A-85): we chose them. Empty when the paper gives both, or
+    when nothing in the workspace's own code is trained that way."""
+    if not any(_GRADIENTS.search(code) for code in sources.values()):
+        return []
+    texts = [
+        text
+        for item in items
+        if not _OTHER_PHASE.search(clean(item.name).casefold())
+        for text in [f"{clean(item.name)} {clean(item.paper)}".casefold()]
+    ]
+    numbered = [text for text in texts if re.search(r"\d", text)]
+    missing = []
+    if not any(_LENGTH.search(text) for text in numbered):
+        missing.append(TRAINING_LENGTH)
+    if not any(_RATE.search(t) for t in numbered) and not any(_NO_RATE.search(t) for t in texts):
+        missing.append(LEARNING_RATE)
+    return missing
 
 
 def _matches_paper(item: SetupItem, declared: Declared) -> bool:

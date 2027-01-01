@@ -138,12 +138,16 @@ async def _verdict(
     unit: str | None = "raw",
     setup: list[dict[str, Any]] | None = None,
     review: dict[str, Any] | None = None,
+    unstated: Any = None,
 ) -> tuple[Any, list[Any]]:
     ctx, artifacts, storage = await _setup(
         store, tmp_path, results, StepName.ANALYZING, full, missing, unit, setup
     )
     if review is not None:
         artifacts.put_json(SMOKE_KEY, {**artifacts.get_json(SMOKE_KEY), "review": review})
+    if unstated is not None:
+        stored = {**artifacts.get_json(SMOKE_KEY), "unstated_schedule": unstated}
+        artifacts.put_json(SMOKE_KEY, stored)
     analyzed = await AnalyzingStep(artifacts, storage).run(ctx)
     assert analyzed.next is StepName.VERDICT and analyzed.output_ref is not None
     await store.transition(
