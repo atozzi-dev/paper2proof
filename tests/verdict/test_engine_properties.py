@@ -360,7 +360,9 @@ def test_p14_a_claimed_loss_is_never_an_accusation(
     assert verdict.kind is not VerdictKind.NOT_REPRODUCED
     if verdict.kind is not VerdictKind.INCONCLUSIVE:
         sign = 1.0 if claim.higher_is_better else -1.0
-        assert sign * (math.fsum(meas.per_seed) - math.fsum(base)) < 0
+        # the differences themselves: two sums hide one far smaller than the values
+        gaps = [m - b for m, b in zip(meas.per_seed, base, strict=True)]
+        assert sign * math.fsum(gaps) < 0
 
 
 @EXAMPLES
