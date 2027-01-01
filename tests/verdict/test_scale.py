@@ -235,3 +235,21 @@ def test_a_tie_is_aligned_by_the_paper_s_value_not_by_its_delta_of_zero() -> Non
     assert align_to_claim(tie, percent, "percent")[1] == 0.01
     lower = _tie("A ties B at 0.059 error.", 0.059, hib=False)
     assert align_to_claim(lower, percent, "percent")[1] == 1
+
+
+@pytest.mark.parametrize("marker", ["67-point", "67-percent", "67-percentage-point", "67 - point"])
+def test_a_hyphen_before_the_marker_is_still_percent(marker: str) -> None:
+    """Production, 2026-12-31, NAU c1: a difference of 1.0 (fractions) was compared with 67."""
+    text = f"98% success rate vs 31%, a {marker} higher success rate."
+    claim = _claim(text, delta=67)
+    assert claim_in_percent(claim)
+    aligned, factor, note = align_to_claim(claim, _m([1.0] * 3, [0.3] * 3), "fraction")
+    assert factor == 100 and note is not None and aligned.per_seed == [100.0] * 3
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["A 3-point stencil improves it by 67.", "It improves by 67 on 67-pointer graphs."],
+)
+def test_a_hyphen_after_another_number_or_in_another_word_does_not_count(text: str) -> None:
+    assert not claim_in_percent(_claim(text, delta=67))

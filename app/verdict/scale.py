@@ -25,8 +25,8 @@ from app.verdict.engine import is_tie
 
 MetricUnit = Literal["fraction", "percent", "raw"]
 _PM = r"(?:\u00b1|\\pm|\+/-|\+-)"
-_PERCENT_AFTER = re.compile(
-    rf"(?:\s*{_PM}\s*\d+(?:\.\d+)?)?\s*(?:\\?%|per\s?cent(?:age)?\b|points?\b|pp\b)",
+_PERCENT_AFTER = re.compile(  # "a 67-point higher rate" too
+    rf"(?:\s*{_PM}\s*\d+(?:\.\d+)?)?\s*(?:[-\u2010\u2011]\s*)?(?:\\?%|per\s?cent(?:age)?\b|points?\b|pp\b)",
     re.IGNORECASE,
 )
 _NUMBER = re.compile(r"(?<![\d.])[-+]?\d+(?:\.\d+)?(?![\d.])")
