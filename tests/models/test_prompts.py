@@ -28,6 +28,7 @@ def test_prompt_versions_moved_with_their_text() -> None:
     assert load_prompt("planner_experiment_plan").version == "11"
     assert load_prompt("coder_system").version == "22"
     assert load_prompt("coder_hardware_cpu").version == "2"
+    assert load_prompt("coder_hardware_gpu").version == "2"
 
 
 def test_the_coder_is_told_to_stop_training_at_the_seed_deadline() -> None:
@@ -40,6 +41,7 @@ def test_the_coder_is_told_to_stop_training_at_the_seed_deadline() -> None:
     assert "also always holds `p2p/schedule_fraction`" in text  # never judge a short run as full
     cpu = " ".join(load_prompt("coder_hardware_cpu").body.split())
     assert "`$P2P_SEED_DEADLINE`" in cpu
+    assert "`$P2P_SEED_DEADLINE`" in load_prompt("coder_hardware_gpu").body  # A-70
 
 
 def test_the_coder_is_told_which_key_is_the_method_and_that_seeds_are_the_runner_s() -> None:

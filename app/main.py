@@ -305,15 +305,14 @@ def _check_runner(settings: Settings) -> None:
             "(A-50): rebuild runner-cpu from this commit and list its digest under smoke_folder "
             "in config/runner_images.yaml (docs/DEPLOY.md)"
         )
-    if not has_seed_deadline(
-        settings.config_dir / "runner_images.yaml", execution.runner_cpu_image
-    ):
-        digest = execution.runner_cpu_image.rsplit("@", 1)[-1]
-        raise ConfigError(  # CPU manifests carry seed_seconds, which it would refuse
-            f"the CPU runner P2P_RUNNER_CPU_IMAGE {digest} predates the seed deadline (A-65): "
-            "rebuild runner-cpu from this commit and list its digest under seed_deadline in "
-            "config/runner_images.yaml (docs/DEPLOY.md)"
-        )
+    for image, variable in [*images, (execution.runner_cpu_image, "P2P_RUNNER_CPU_IMAGE")]:
+        if not has_seed_deadline(settings.config_dir / "runner_images.yaml", image):
+            digest = image.rsplit("@", 1)[-1]
+            raise ConfigError(  # every manifest carries seed_seconds, which it would refuse
+                f"the runner {variable} {digest} predates the seed deadline (A-65, A-70): rebuild "
+                "it from this commit and list its digest under seed_deadline in "
+                "config/runner_images.yaml (docs/DEPLOY.md)"
+            )
 
 
 def _check_hybrid(settings: Settings) -> None:

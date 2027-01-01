@@ -206,7 +206,7 @@ def _config(tmp_path: Path) -> Path:
         listed = "".join(f"  - {d}\n" for d in RUNNER_DIGESTS)
         (config / "runner_images.yaml").write_text(
             f"time_target:\n{listed}smoke_folder:\n  - {RUNNER_DIGESTS[1]}\n"
-            f"seed_deadline:\n  - {RUNNER_DIGESTS[1]}\n",
+            f"seed_deadline:\n{listed}",
             encoding="utf-8",
         )
     return config
@@ -299,10 +299,28 @@ def test_prod_refuses_a_runner_cpu_from_before_the_seed_deadline(
     path = settings.config_dir / "runner_images.yaml"
     listed = "".join(f"  - {d}\n" for d in RUNNER_DIGESTS)
     path.write_text(
-        f"time_target:\n{listed}smoke_folder:\n  - {RUNNER_DIGESTS[1]}\nseed_deadline: []\n",
+        f"time_target:\n{listed}smoke_folder:\n  - {RUNNER_DIGESTS[1]}\n"
+        f"seed_deadline:\n  - {RUNNER_DIGESTS[0]}\n",
         encoding="utf-8",
     )
     with pytest.raises(main.ConfigError, match=r"P2P_RUNNER_CPU_IMAGE sha256:c{64} .*A-65"):
+        main.prod_adapters(settings)
+
+
+def test_prod_refuses_a_gpu_runner_from_before_the_seed_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A-70: GPU manifests carry seed_seconds as well."""
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    settings = _prod(tmp_path, monkeypatch, **PROD_STORAGE)
+    path = settings.config_dir / "runner_images.yaml"
+    listed = "".join(f"  - {d}\n" for d in RUNNER_DIGESTS)
+    path.write_text(
+        f"time_target:\n{listed}smoke_folder:\n  - {RUNNER_DIGESTS[1]}\n"
+        f"seed_deadline:\n  - {RUNNER_DIGESTS[1]}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(main.ConfigError, match=r"P2P_RUNNER_IMAGE sha256:\w{64} .*A-65"):
         main.prod_adapters(settings)
 
 
@@ -315,7 +333,7 @@ def test_no_runner_from_before_the_time_target_is_listed() -> None:
     assert isinstance(data["smoke_folder"], list)  # A-50: built from A-50 or later only
     assert set(data["smoke_folder"]) <= set(data["time_target"])
     assert isinstance(data["seed_deadline"], list)  # A-65: built from A-65 or later only
-    assert set(data["seed_deadline"]) <= set(data["smoke_folder"])
+    assert set(data["seed_deadline"]) <= set(data["time_target"])  # A-70: GPU runners too
 
 
 def test_prod_refuses_unsigned_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

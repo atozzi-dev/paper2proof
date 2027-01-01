@@ -448,10 +448,10 @@ unless `P2P_RUNNER_CPU_IMAGE` is also listed under `smoke_folder` in `config/run
 Let the runs in SMOKE_TESTING finish before the switch: a resumed run whose script reads
 `data/smoke` is refused by the new checks.
 
-Since A-65 every CPU exec manifest carries `seed_seconds` (each seed's share of the budget),
-which a runner-cpu from before A-65 refuses (exit 30). `P2P_ENV=prod` refuses to start unless
-`P2P_RUNNER_CPU_IMAGE` is also listed under `seed_deadline` in `config/runner_images.yaml`. A
-run still in EXECUTING keeps the manifest it was given, without the key.
+Every exec manifest carries `seed_seconds` (each seed's share of the budget; A-65, on GPUs since
+A-70), which a runner from before A-65 refuses (exit 30). `P2P_ENV=prod` refuses to start unless
+`P2P_RUNNER_CPU_IMAGE`, and `P2P_RUNNER_IMAGE` when GPU jobs may run, are also listed under
+`seed_deadline` in `config/runner_images.yaml`. A run still in EXECUTING keeps the manifest it was given, without the key.
 
 Do these steps in order. Each one that changes the cloud or spends money is the human's.
 

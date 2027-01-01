@@ -263,11 +263,12 @@ written before A-46) runs every seed within `budget_seconds`, as before, and is 
 the two keys, so a runner image from before A-46 never sees them.
 
 `seed_seconds` (A-65, only with `min_seeds`, 60..3600) gives every seed its own time limit.
-EXECUTING writes it for a Sandboxes (CPU) target as `(budget_seconds - 60) // min_seeds - 40`
+EXECUTING always writes it, on GPUs too (A-70), as `(budget_seconds - 60) // min_seeds - 40`
 (440 s of 1500 s for three seeds): the 60 s are the runner's setup, the 40 s a killed seed's grace
-and log joins, so the minimum seeds fit the budget even if each is killed at its limit. GPU
-manifests have none. A
-manifest without it is written without the key and runs as before.
+and log joins, so the minimum seeds fit the budget even if each is killed at its limit. It is never
+less than 60 s: in a budget under 400 s or so the minimum seeds fit only if they stop by their
+deadline. The runner reads `p2p/schedule_fraction` only with a seed deadline, so without one a
+schedule the script reported as shortened was judged at full scale. A manifest from before is written without the key and runs as before.
 
 ## 6. Experiment script contract (produced by the Coder)
 

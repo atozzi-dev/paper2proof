@@ -419,9 +419,6 @@ class ExecutingStep:
         claims = _claim_specs(await planned_claims(ctx, plan), smoke)
         archives = await self._archives(ctx, plan)
         min_seeds = min(MIN_SEEDS, len(plan.seeds))
-        # A-65: in Sandboxes (CPU) each of the minimum seeds gets an equal share of the budget;
-        # on GPUs the budget is planned per run
-        seed_seconds = None if where.gpu else seed_share(budget, min_seeds)
         manifest = ExecManifest(
             schema_="p2p.manifest/v2",
             run_id=ctx.run_id,
@@ -435,7 +432,7 @@ class ExecutingStep:
             # (A-46); a plan approved before A-46 lists three seeds: nothing more to start
             min_seeds=min_seeds,
             target_seconds=ctx.limits.per_run.seed_target_s,
-            seed_seconds=seed_seconds,
+            seed_seconds=seed_share(budget, min_seeds),  # A-65; on GPUs too (A-70)
             paths=ManifestPaths(
                 overlay="/mnt/run/staging/overlay.tar.zst",
                 repo="/mnt/run/staging/repo.tar.zst" if archives.repo else None,

@@ -30,10 +30,11 @@ smoke_folder:
   # p2p-runner-cpu built from 60ef2bf (A-74), 2026-12-31
   - sha256:bed137f1b9185ebfe6b03634cc5c8a8710b594a1bd64c24faa6ffce035a3b594
 
-# p2p-runner-cpu digests built from A-65 or later: they accept the manifest's seed_seconds,
-# which every CPU manifest carries. An older one refuses it (exit 30), so P2P_ENV=prod refuses
-# to start with a P2P_RUNNER_CPU_IMAGE not listed here. A digest listed here is listed in
-# smoke_folder too.
+# Runner digests (p2p-runner and p2p-runner-cpu) built from A-65 or later: they accept the
+# manifest's seed_seconds, which every manifest carries (A-70: on GPUs too). An older one refuses
+# it (exit 30), so P2P_ENV=prod refuses to start with a P2P_RUNNER_CPU_IMAGE, or with a
+# P2P_RUNNER_IMAGE that runs jobs, not listed here. A digest listed here is listed in
+# time_target too, and a runner-cpu one in smoke_folder.
 seed_deadline:
   # p2p-runner-cpu built from 09c6f23 (A-65), 2026-12-29
   - sha256:c0606e62fe76570bb07739e0ad2a3f3c4f54838241a860dca821f7be02802dac
