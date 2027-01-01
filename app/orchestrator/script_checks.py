@@ -93,6 +93,37 @@ def parsed(code: str) -> ast.Module | None:
         return None
 
 
+MAX_NAME = 80
+# A size of a validation set, not the set itself (`val_loader` may read the test split).
+_SET = r"(?:val|valid|validation|held_?out|holdout|dev)"
+_OF = r"(?:(?:set|data|rows|cases|samples|examples|images)_)?"  # never batch, classes, device
+_HELD_OUT = re.compile(
+    rf"(?:^|_){_SET}_{_OF}(?:n|num|size|frac|fraction|ratio|share|split|rows|cases|pct|percent)$"
+    rf"|^(?:n|num|size|frac|fraction|ratio|rows)_{_OF}{_SET}$",
+    re.IGNORECASE,
+)
+
+
+def held_out_line(code: str) -> int | None:
+    """The first line that sets the size of a validation set to something else than 0."""
+    tree = parsed(code)
+    found = []
+    for node in ast.walk(tree) if tree is not None else ():
+        value = getattr(node, "value", None)
+        if isinstance(value, ast.Constant) and not value.value:
+            continue
+        if isinstance(node, ast.keyword):
+            names = [node.arg or ""]
+        elif isinstance(node, ast.Assign | ast.AnnAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+        else:
+            continue
+        if any(len(name) <= MAX_NAME and _HELD_OUT.search(name) for name in names):
+            found.append(node.lineno)
+    return min(found, default=None)
+
+
 def names_read(tree: ast.Module) -> frozenset[str] | None:
     """The names a file reads, as a variable, an attribute, an import under another name or a
     text (getattr); None when it can read them all at once."""

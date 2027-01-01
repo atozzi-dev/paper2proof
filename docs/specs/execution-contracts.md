@@ -371,6 +371,11 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
     false` and `used` gives the declared number and the rows on disk, so the run is judged at
     reduced scale. Rows the paper generates, augments or pre-trains on are not compared. The
     planned value gets no off-plan hint when it is impossible too.
+  - **Validation rows (A-85).** When the plan has the training split of one dataset and another
+    split of it, and the declared number of training rows is the whole training split, a script
+    that sets the size of a validation set (`n_val`, `VALIDATION_FRACTION`, `val_size`) trains on
+    fewer. `finish` says so once; finished again unchanged, the record has `matches_paper:
+    false`. A tripwire on the names of the script's variables, not a proof.
   - `CHOICE`: `value` says what the script uses and `as_paper` whether that is the paper's
     choice. The declaration decides, as for the metric's unit: code cannot read an optimizer
     or a protocol out of a script.
@@ -385,6 +390,24 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
 - **The effective scale** in the exec manifest is
   `full = plan.scale is FULL and len(records) == len(plan.setup) and all(matches_paper)`.
   A plan stored before this rule has no `setup` and keeps its scale.
+- **A training schedule we chose (A-85).** `Plan.setup` holds only what the paper states, so a
+  guessed schedule is no difference from it. When a Python file of the workspace trains by
+  gradients (`backward`, `autograd`, `torch.func`, `optim`, a `Trainer`), `finish` records in
+  `smoke_result.json` `unstated_schedule`: which of `training length` and `learning rate` no
+  condition gives with a number (L-BFGS needs no learning rate). If any is missing, ANALYZING
+  looks at the comparison models: the baselines of the measured RELATIVE claims whose value the
+  paper gives (verdict-engine.md, Baseline calibration). Each is read
+  in the unit `finish` declared for it, against a paper value that is in percent when it is above
+  1 or the claim's text says so. It shows nothing with fewer than `min_seeds` values, when the
+  two units do not fit, or when it is more than `implausible_ratio` times better than the
+  paper's. The claims keep full scale only if there is at least one such baseline and every one
+  reaches the paper's value; otherwise every claim of the run is
+  judged at `REDUCED`, so never NOT_REPRODUCED. Lowering the scale never makes a verdict more
+  favourable: a claim that is INCONCLUSIVE at full scale (a method several times off the paper's
+  value) stays so, with that reason. `analysis.schedule` says which: `null` (the paper
+  gives the schedule, or nothing is trained by gradients), `"reached"`, `"below"` or
+  `"unknown"` (no such baseline). The manifest keeps its scale, as for `seeds_cut`. A
+  `smoke_result.json` without the field is from before the rule.
 
 ### 6.2 Hints on what the script measures (A-74)
 

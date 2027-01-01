@@ -36,7 +36,7 @@ def _inconclusive(reason: ReasonCode, n_seeds: int) -> Verdict:
     )
 
 
-def _implausible_gap(mean: float, reported: float, k: float) -> bool:
+def implausible_gap(mean: float, reported: float, k: float) -> bool:
     """Same sign, both non-zero, and one more than k times the other. A wrong claim is off by a
     few to tens of percent; a gap of several times is a broken experiment or a unit mismatch
     (count vs rate, fraction vs percent). Multiplied, not divided: no overflow, no zero."""
@@ -51,12 +51,12 @@ def _implausible_method(mean: float, reported: float, k: float) -> bool:
     nothing. A factor of 100 is a fraction against a percent the scale alignment could not
     fix (the delta alone decides the unit), not another experiment: not a gap here."""
     return all(
-        _implausible_gap(m, v, k)
+        implausible_gap(m, v, k)
         for m, v in ((mean, reported), (100 * mean, reported), (mean, 100 * reported))
     )
 
 
-def _paper_baseline(claim: Claim) -> float | None:
+def paper_baseline(claim: Claim) -> float | None:
     """The paper's own baseline of a RELATIVE claim, in the raw direction: known when the paper
     gives both the method's value and the delta."""
     if claim.reported_value is None or claim.claimed_delta is None:
@@ -70,19 +70,24 @@ def _below_paper(ours: float, paper: float, sign: float, claim: Claim, cfg: Verd
     better than the paper's is no evidence against our run (a paper that understates its
     baseline is the claim to catch). A fraction against a percent is a unit mismatch, excused
     only when the value times 100 lands on the paper's, never by merely being better."""
-    factor = cfg.calibration_factor
-    if factor is None:
+    if cfg.calibration_factor is None:
         return False
-
-    def band(v: float) -> float:
-        return factor * max(
-            cfg.tol_rel * abs(v), cfg.tol_abs.get(claim.metric, cfg.default_tol_abs)
-        )
-
-    if sign * ours >= sign * paper - band(paper):
+    if sign * ours >= sign * paper - calibration_band(paper, claim, cfg):
         return False
-    unit = abs(100 * ours - paper) <= band(paper) or abs(ours - 100 * paper) <= band(100 * paper)
-    return not unit
+    return not _other_unit(ours, paper, claim, cfg)
+
+
+def calibration_band(value: float, claim: Claim, cfg: VerdictConfig) -> float:
+    """The calibration band around a paper's value."""
+    tolerance = max(cfg.tol_rel * abs(value), cfg.tol_abs.get(claim.metric, cfg.default_tol_abs))
+    return (cfg.calibration_factor or 0.0) * tolerance
+
+
+def _other_unit(ours: float, paper: float, claim: Claim, cfg: VerdictConfig) -> bool:
+    """The same value, one as a fraction and the other in percent."""
+    return abs(100 * ours - paper) <= calibration_band(paper, claim, cfg) or abs(
+        ours - 100 * paper
+    ) <= calibration_band(100 * paper, claim, cfg)
 
 
 def is_tie(claim: Claim) -> bool:
@@ -173,7 +178,7 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.REDUCED_SCALE_ABSOLUTE
         elif mean >= v - w:
             kind, reason = VerdictKind.REPRODUCED, None
-        elif cfg.implausible_ratio is not None and _implausible_gap(mean, v, cfg.implausible_ratio):
+        elif cfg.implausible_ratio is not None and implausible_gap(mean, v, cfg.implausible_ratio):
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.IMPLAUSIBLE_GAP
         elif ci_high < v - w:
             kind, reason = VerdictKind.NOT_REPRODUCED, None
@@ -199,7 +204,7 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.HIGH_VARIANCE
         # A tie's band is in the paper's unit: a factor of 100 is no excuse, at any scale. And two
         # under-trained models tie at chance level: below the paper's level it shows nothing.
-        far_off = _implausible_gap if band is not None else _implausible_method
+        far_off = implausible_gap if band is not None else _implausible_method
         if band is None and measurements.per_seed == base:
             # Two models never agree to the last bit at every seed: the script compared a model
             # with itself or measured nothing (an empty test set), so no trend was tested (A-74).
@@ -215,7 +220,7 @@ def decide(claim: Claim, measurements: Measurements, cfg: VerdictConfig) -> Verd
         elif (
             # at full scale only, and never takes a verdict away, except a tie's
             (kind is VerdictKind.NOT_REPRODUCED or (band is not None and reason is None))
-            and (paper_b := _paper_baseline(claim)) is not None
+            and (paper_b := paper_baseline(claim)) is not None
             and _below_paper(ours_b := math.fsum(base or []) / n, paper_b, sign, claim, cfg)
         ):
             kind, reason = VerdictKind.INCONCLUSIVE, ReasonCode.BASELINE_MISMATCH

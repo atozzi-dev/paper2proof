@@ -1,0 +1,150 @@
+"""What the finished script shows about its training (A-85): a schedule the paper does not give,
+and validation rows taken out of the declared training rows."""
+
+import pytest
+
+from app.domain.models import SetupItem, SetupKind
+from app.orchestrator.setup_check import Declared, held_out_rows, unstated_schedule
+
+TORCH = {"workspace/train.py": "loss = f(x)\nloss.backward()\nopt.step()\n"}
+LENGTH, RATE = "training length", "learning rate"
+
+
+def _item(name: str, paper: str, id_: str = "s1") -> SetupItem:
+    kind = SetupKind.NUMBER if paper.replace(".", "").isdigit() else SetupKind.CHOICE
+    return SetupItem(id=id_, name=name, kind=kind, paper=paper, planned=paper)
+
+
+@pytest.mark.parametrize(
+    ("items", "missing"),
+    [
+        ([("training cases", "60000"), ("distillation temperature", "20")], [LENGTH, RATE]),
+        ([("epochs", "200"), ("learning rate", "0.1")], []),
+        ([("number of training iterations", "5000"), ("optimizer", "Adam, lr 1e-3")], []),
+        ([("steps", "200"), ("optimizer", "LBFGS")], []),
+        ([("optimizer", "LBFGS"), ("grid number G", "200")], [LENGTH]),
+        ([("training schedule", "Adam with learning rate 0.001 for 50 epochs")], []),
+        ([("epochs", "200"), ("optimizer", "SGD")], [RATE]),
+        # none of these says how long or how fast this model is trained
+        ([("warmup epochs", "5"), ("learning rate decay", "0.1")], [LENGTH, RATE]),
+        ([("pre-training epochs", "90"), ("learning rate schedule", "cosine")], [LENGTH, RATE]),
+        ([("diffusion steps", "1000"), ("epochs", "until convergence")], [LENGTH, RATE]),
+        ([("PGD attack step size", "2/255"), ("steps per epoch", "500")], [LENGTH, RATE]),
+        ([("Langevin step size", "0.01"), ("PGD attack steps", "20")], [LENGTH, RATE]),
+        ([("learning rate schedule", "cosine, 3 cycles")], [LENGTH, RATE]),
+        ([("optimizer", "SGD momentum 0.9, learning rate tuned by grid search")], [LENGTH, RATE]),
+        ([("evaluation interval", "every 5 epochs"), ("final learning rate", "0")], [LENGTH, RATE]),
+        ([("CIFAR-10 epochs", "until convergence")], [LENGTH, RATE]),
+        ([("learning rate schedule", "divided by 10 at 30 and 60 epochs")], [LENGTH, RATE]),
+        ([("learning rate", "0.1, divided by 10 every 30 epochs")], [LENGTH]),
+        ([("learning rate", "0.1, decayed at 30 and 60 epochs")], [LENGTH]),
+        ([("optimizer", "Adam lr 1e-3, warmup 5 epochs")], [LENGTH]),
+        ([("training", "stopped after 10 epochs without improvement")], [LENGTH, RATE]),
+        ([("early stopping", "10 epochs without improvement")], [LENGTH, RATE]),
+        ([("gradient accumulation steps", "4"), ("SNN timesteps", "4")], [LENGTH, RATE]),
+        ([("number of timesteps", "1000"), ("denoising steps", "50")], [LENGTH, RATE]),
+        ([("message passing steps", "3"), ("prediction steps", "96")], [LENGTH, RATE]),
+        ([("optimizer", "SGD, cosine to a minimum lr 1e-6")], [LENGTH, RATE]),
+        ([("optimizer", "Adam followed by L-BFGS"), ("epochs", "100")], [RATE]),
+        ([("optimizer and learning rate", "SGD momentum 0.9")], [LENGTH, RATE]),
+        ([("optimizer and learning rate", "Adam, 1e-3"), ("epochs", "up to 200")], []),
+        ([("learning rate", "initial 0.1"), ("training steps", "1.6 million")], []),
+        ([("optimizer", "Adam with 1e-3 learning rate for 90 epochs")], []),
+        ([("total timesteps", "1000000"), ("learning rate", "0.0003")], []),
+        ([("training schedule", "64k iterations"), ("lr", "3e-4")], []),
+        ([("total steps", "100000"), ("learning rate and weight decay", "0.1, 5e-4")], []),
+        ([("max iterations", "1000"), ("dropout and learning rate", "0.5, 0.01")], []),
+        ([("number of updates", "20,000"), ("optimizer", "Adam (lr=.001)")], []),
+        ([("training", "10000 steps"), ("initial learning rate", "10^-3")], []),
+        ([("diffusion training steps", "100000"), ("optimizer", "LR of 1e-4")], []),
+    ],
+)
+def test_what_no_condition_of_the_paper_gives(
+    items: list[tuple[str, str]], missing: list[str]
+) -> None:
+    setup = [_item(name, paper, f"s{i}") for i, (name, paper) in enumerate(items, 1)]
+    assert unstated_schedule(setup, TORCH) == missing
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "accelerator.backward(loss)",
+        "g = torch.autograd.grad(loss, params)",
+        "Trainer(model=m, args=a).train()",
+        "trainer = SFTTrainer(m)",
+        "from torch.autograd import grad\ng = grad(loss, ps)",
+        "g = torch.func.grad(f)(ps)",
+        "loss.backward ()",
+        "b = loss.backward; b()",
+        "getattr(loss, 'backward')()",
+        "opt = torch.optim.SGD(ps, lr=1)",
+        "from torch import optim",
+    ],
+)
+def test_training_by_gradients_is_seen(code: str) -> None:
+    assert unstated_schedule([], {"workspace/a.py": code}) == [LENGTH, RATE]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "RandomForestClassifier(n_estimators=100).fit(x, y)",
+        "model.eval()\nmodel(x)",
+        "# keep backward compatible\nhmm = 'forward-backward'",
+        "",
+    ],
+)
+def test_what_is_not_trained_by_gradients_has_no_schedule(code: str) -> None:
+    assert unstated_schedule([], {"workspace/a.py": code}) == []
+
+
+CASES = [_item("training cases", "60000")]
+
+
+def _declared(value: str = "60000") -> list[Declared]:
+    return [Declared("s1", value, "workspace/train.py", as_paper=True)]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "n_val = max(1, n // 10)",
+        "VALIDATION_FRACTION = 0.1",
+        "val_size: int = 5000",
+        "n_train, n_val = n - 5000, 5000",
+        "VALIDATION_SPLIT = 0.1",
+        "val_set_size = 5000",
+        "num_samples_val = 5000",
+        "x, xv = train_test_split(x, val_size=5000)",
+    ],
+)
+def test_validation_rows_come_out_of_the_declared_training_rows(line: str) -> None:
+    found = held_out_rows(CASES, _declared(), 60000, {"workspace/train.py": f"n = 1\n{line}\n"})
+    assert found == {"s1": "workspace/train.py:2"}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "VALIDATION_FRACTION = 0.0",
+        "val_loader = load('test')",
+        "n_values = 10",
+        "interval_size = 5",
+        "val_batch_size = 128",
+        "valid_count = mask.sum()",
+        "dev_count = torch.cuda.device_count()",
+        "num_classes_val = 10",
+        "# n_val = 5000",
+        "n_val = 'x",  # does not parse
+    ],
+)
+def test_other_names_say_nothing_about_the_rows(line: str) -> None:
+    assert held_out_rows(CASES, _declared(), 60000, {"workspace/train.py": line}) == {}
+
+
+def test_a_number_below_the_whole_split_already_counts_the_validation_rows() -> None:
+    files = {"workspace/train.py": "n_val = 5000"}
+    assert held_out_rows(CASES, _declared("54000"), 60000, files) == {}
+    assert held_out_rows(CASES, _declared(), None, files) == {}
+    assert held_out_rows([_item("batch size", "60000")], _declared(), 60000, files) == {}

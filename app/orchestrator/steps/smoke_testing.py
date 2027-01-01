@@ -92,11 +92,14 @@ from app.orchestrator.script_checks import (
 )
 from app.orchestrator.setup_check import (
     Declared,
+    held_out_doubt,
+    held_out_rows,
     impossible_rows,
     off_plan,
     rows_doubt,
     setup_problems,
     setup_records,
+    unstated_schedule,
     unused_doubt,
     unused_numbers,
 )
@@ -110,6 +113,7 @@ from app.orchestrator.steps.common import (
 )
 from app.orchestrator.steps.executing import printable
 from app.storage.artifacts import ArtifactStore
+from app.verdict.calibration import SCHEDULE_PARTS
 from app.verdict.limitations import review_line, setup_line
 from app.verdict.scale import unit_mismatch
 
@@ -797,6 +801,7 @@ class SmokeTestingStep:
                             _rows_of_the_only_split(plan, schemas),
                             why,
                             planned_splits(plan.datasets),
+                            _rows_of_the_training_split(plan, schemas),
                         )
                     else:  # pragma: no cover - parse_args only returns the types above
                         raise ToolError(f"unsupported tool {call.name}")
@@ -1137,12 +1142,14 @@ class SmokeTestingStep:
         setup: Sequence[SetupItem],
         args: Finish,
         rows: int | None,
+        train_rows: int | None,
     ) -> list[SetupRecord]:
         """The paper's conditions against what the script declares it uses (execution-contracts
         §6.1): every condition once, each number written in the cited file (a tripwire and not a
         proof). Then one hint per condition for a count of training rows the only split on disk
-        cannot give (`rows` is that split's), a number the script never uses (A-76) and a value
-        off the plan's: finished again unchanged, the first two are recorded as in doubt. Nothing
+        cannot give (`rows` is that split's), a number the script never uses (A-76), validation
+        rows taken out of the whole training split (`train_rows`, A-85) and a value off the
+        plan's: finished again unchanged, all but the last are recorded as in doubt. Nothing
         is read outside the workspace and the repository snapshot. The errors carry ids and the
         Coder's own words, never the conditions' names or values, which are the paper's text."""
         declared = [Declared(d.id, d.value, d.where, d.as_paper) for d in args.setup]
@@ -1187,8 +1194,27 @@ class SmokeTestingStep:
                 "smoke run is left, call finish again unchanged and the run is judged at "
                 "reduced scale"
             )
+        try:
+            held_out = await ctx.run_cpu(
+                held_out_rows, list(setup), declared, train_rows, _python_sources(ws), timeout_s=10
+            )
+        except TimeoutError:  # a hint, never a reason to fail the run
+            held_out = {}
+        told = [ident for ident in held_out if ident not in state.rows_warned]
+        if told:
+            state.rows_warned.update(told)
+            state.setup_warned.update(told)  # the honest number is not the planned one
+            raise ToolError(
+                f"setup {', '.join(told)}: {train_rows} rows are the whole training split, and "
+                f"the script takes validation rows out of them ({printable(held_out[told[0]])}), "
+                "so it trains on fewer. Train on all of them if nothing uses the validation rows, "
+                "or declare the number the full run really trains on, as a constant the script "
+                "uses, and run_smoke again; finished again unchanged, the run is judged at "
+                "reduced scale"
+            )
         values = {d.id: d.value for d in declared}
-        doubts = {ident: unused_doubt(values[ident]) for ident in unused}
+        doubts = {ident: held_out_doubt(values[ident]) for ident in held_out}
+        doubts |= {ident: unused_doubt(values[ident]) for ident in unused}
         if rows is not None:
             doubts |= {ident: rows_doubt(values[ident], rows) for ident in impossible}
         records = setup_records(setup, declared, doubts)
@@ -1213,14 +1239,14 @@ class SmokeTestingStep:
         declared: Sequence[Declared],
         files: dict[str, str],
     ) -> dict[str, str]:
-        sources = {
-            f"workspace/{path}": data.decode("utf-8", "replace")
-            for path, data in ws.files.items()
-            if path.endswith(".py")
-        }
         try:
             return await ctx.run_cpu(
-                unused_numbers, list(setup), declared, files, sources, timeout_s=10
+                unused_numbers,
+                list(setup),
+                declared,
+                files,
+                _python_sources(ws),
+                timeout_s=10,
             )
         except TimeoutError:  # the text search passed: as for a file that does not parse
             return {}
@@ -1255,6 +1281,7 @@ class SmokeTestingStep:
         rows: int | None = None,
         forced: str | None = None,
         splits: Mapping[str, Sequence[str]] | None = None,
+        train_rows: int | None = None,
     ) -> StepResult:
         if not args.measures:  # the Coder says nothing can be tested faithfully here
             _check_measures(claims, args, {}, state.difference_warned)  # each claim, once
@@ -1330,7 +1357,7 @@ class SmokeTestingStep:
                 "was trained (1.0 for all of it, less when the deadline or a time cap shortened "
                 "it; the smallest over the models). Write it, then run_smoke again"
             )
-        records = await self._setup_records(ctx, ws, state, setup, args, rows)
+        records = await self._setup_records(ctx, ws, state, setup, args, rows, train_rows)
         try:
             options = await ctx.run_cpu(extra_generator_options, ws.files, paper_text, timeout_s=10)
         except TimeoutError:  # a hint, never a reason to fail the run
@@ -1349,6 +1376,12 @@ class SmokeTestingStep:
         except SmokeContractError as err:
             raise ToolError(str(err)) from None
         mixed = await _mixed_splits(ctx, ws, splits or {})  # what will run, accepted or not
+        try:
+            unstated = await ctx.run_cpu(
+                unstated_schedule, list(setup), _python_sources(ws), timeout_s=10
+            )
+        except TimeoutError:  # not known: as if the paper stated nothing
+            unstated = list(SCHEDULE_PARTS)
         body: dict[str, Any] = {  # smoke_result.json
             "entrypoint": f"workspace/{script}",
             "args": list(args.args),
@@ -1367,6 +1400,7 @@ class SmokeTestingStep:
             "swap_hints": state.swap_hints,
             "mixed_splits": [dataset for _, _, dataset in mixed],
             "setup": [record.model_dump(mode="json") for record in records],
+            "unstated_schedule": unstated,  # A-85
         }
         if review is not None:
             await self._ask_review(ctx, ws, state, body, review)
@@ -1920,6 +1954,30 @@ def _data_schemas(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
             "the number of classes from the paper, not from the rows read."
         )
     return out
+
+
+def _python_sources(ws: Workspace) -> dict[str, str]:
+    return {
+        f"workspace/{path}": data.decode("utf-8", "replace")
+        for path, data in ws.files.items()
+        if path.endswith(".py")
+    }
+
+
+def _rows_of_the_training_split(plan: Plan, schemas: Sequence[dict[str, Any]]) -> int | None:
+    """How many rows the training split has, when the plan has one dataset in two splits: then
+    the whole of it may be trained on, and validation rows come out of it (A-85). Not when the
+    other split is the validation set itself."""
+    if len(plan.datasets) != 2 or len({d.id for d in plan.datasets}) != 1:
+        return None
+    if any(re.match(r"val|dev", d.split or "", re.IGNORECASE) for d in plan.datasets):
+        return None
+    name = plan.datasets[0].id.replace("/", "__")
+    rows = next(
+        (s.get("rows") for s in schemas if (s.get("name"), s.get("split")) == (name, "train")),
+        None,
+    )
+    return rows if type(rows) is int and rows > 0 else None
 
 
 def _rows_of_the_only_split(plan: Plan, schemas: Sequence[dict[str, Any]]) -> int | None:

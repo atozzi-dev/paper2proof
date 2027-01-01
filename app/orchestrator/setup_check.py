@@ -22,7 +22,8 @@ from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from app.domain.models import SetupItem, SetupKind, SetupRecord
-from app.orchestrator.script_checks import constants, names_read, parsed
+from app.orchestrator.script_checks import constants, held_out_line, names_read, parsed
+from app.verdict.calibration import LEARNING_RATE, TRAINING_LENGTH
 
 MAX_SETUP_ITEMS = 8
 MIN_CHOICE_CHARS = 2  # a shorter normalized choice says nothing
@@ -43,6 +44,56 @@ _TRAINING_ROWS = re.compile(
 )
 # Rows the script makes, or takes from other data than the plan's dataset.
 _OTHER_ROWS = re.compile(r"synthetic|generated|simulated|augmented|pre-?train")
+
+# A-85: training by gradients, as the script's own text shows it.
+_GRADIENTS = re.compile(
+    r"\.\s*backward\b|['\"]backward['\"]|\bautograd\b|\btorch\.func\b|\boptim\b|Trainer\b"
+    r"|\bGradientTape\b|\bvalue_and_grad\b"
+)
+_NUMBER_NEXT = r"[~≈]?\.?\d"
+_PRETRAIN = re.compile(r"pre-?train")
+_RATE_WORDS = r"(?:learning[ -]rate|\blr\b)"
+_RATE_STATED = re.compile(rf"{_RATE_WORDS}s? ?(?:of|=|:|is)? ?{_NUMBER_NEXT}")
+_RATE_AFTER = re.compile(rf"\d ?(?:(?:initial|constant|fixed|base) )?{_RATE_WORDS}")
+# What may stand before the number when the condition itself is the learning rate.
+_RATE_VALUE = re.compile(
+    r"(?:(?:initial|constant|fixed|base|of|with|adam|adamw|sgd|rmsprop|adagrad|nadam|lion)[ ,:]+)*"
+    rf"{_NUMBER_NEXT}"
+)
+# The shape of its schedule or one of its ends: not the learning rate itself.
+_RATE_SHAPE = re.compile(
+    rf"{_RATE_WORDS} (?:decay|schedul|warm|drop|milestone|factor|anneal|step)"
+    rf"|(?:decay|warm-?\s?up|final|end|min|minimum|max|maximum)(?: of)?(?: the)? {_RATE_WORDS}"
+)
+_RATE_END = re.compile(
+    r"(?:decay\w*|warm-?\s?up|final|end|min|minimum|max|maximum|to)(?: an?| the)? $"
+)
+_LBFGS = re.compile(r"\bl-?bfgs\b")  # a line search finds its step
+_OTHER_OPTIMIZER = re.compile(r"\badam|\bsgd\b|\brmsprop\b|\badagrad\b|\bmomentum\b|\bnadam\b")
+_UNIT = r"(?:epochs?|iterations?|steps?|updates?)"
+_LENGTH_NAME = re.compile(
+    rf"\bepochs?\b|^{_UNIT}\b|\btrain(?:ing)? (?:length|time|duration)\b"
+    r"|\b(?:train(?:ing)?|total|max(?:imum)?|number of|num|gradient|optimi[sz](?:er|ation)|sgd)"
+    rf" (?:(?:training|gradient|optimi[sz](?:er|ation)|sgd) )?{_UNIT}\b"
+    r"|\b(?:train(?:ing)?|total) (?:environment )?timesteps\b"
+)
+_LENGTH_VALUE = re.compile(rf"(?:(?:up to|about|approximately|for|around) )?{_NUMBER_NEXT}")
+# A length inside a longer text, where the text is about the training as a whole.
+_LENGTH_TEXT = re.compile(r"^(?:train|schedule|optimi[sz])")
+_LENGTH_STATED = re.compile(
+    rf"(?<![\w.])\d[\d.,]* ?(?:k|m|thousand|million)? ?(?:(?:training|gradient) )?{_UNIT}\b"
+    r"(?! (?:without|of warm|warm|per|decay|patience|interval))"
+)
+_NOT_THE_LENGTH = re.compile(
+    r"\b(?:every|each|at|after|and|or|last|first|next|patience|warm-?\s?up|decay\w*)"
+    r"(?: (?:of|for|the|at|over))*[ :=(]*$"
+)
+# Another phase or another loop than the training, or a rhythm inside it.
+_OTHER_LOOP = re.compile(
+    r"warm-?\s?up|pre-?train|decay|milestone|drop|patience|early|interval|eval|inference|sampling"
+    r"|diffusion (?!training)|attack|\bpgd\b|langevin|solver|\bode\b|\btime steps\b|\blocal\b"
+    r"|\binner\b|rollout|unroll|\bper\b|\bevery\b|\bstep[ -]size\b"
+)
 
 
 class Declared(NamedTuple):
@@ -358,6 +409,67 @@ def _is_training_rows(item: SetupItem) -> bool:
     if item.kind is not SetupKind.NUMBER or _OTHER_ROWS.search(name):
         return False
     return _TRAINING_ROWS.search(name) is not None
+
+
+def held_out_rows(
+    items: Sequence[SetupItem],
+    declared: Sequence[Declared],
+    rows: int | None,
+    sources: Mapping[str, str],
+) -> dict[str, str]:
+    """The conditions on the number of training rows declared as the whole training split (of
+    `rows` rows) by a script that also sets the size of a validation set (A-85), each with the
+    `file:line` that sets it. A tripwire on the names of the script's variables."""
+    whole = impossible_rows(items, declared, rows)
+    if not whole or sum(map(len, sources.values())) > MAX_PARSED_CHARS:
+        return {}
+    for path, code in sources.items():
+        if (line := held_out_line(code)) is not None:
+            return dict.fromkeys(whole, f"{path}:{line}")
+    return {}
+
+
+def held_out_doubt(value: str) -> str:
+    """What a record shows for a count of `held_out_rows`."""
+    return f"{clean(value)[:20]} declared; validation rows are taken out of them"
+
+
+def unstated_schedule(items: Sequence[SetupItem], sources: Mapping[str, str]) -> list[str]:
+    """Which of the training length and the learning rate no condition gives with a number, for a
+    script that trains by gradients (A-85): we chose them. Empty when the paper gives both, or
+    when nothing in the workspace's own code is trained that way."""
+    if not any(_GRADIENTS.search(code) for code in sources.values()):
+        return []
+    stated = [(clean(i.name).casefold(), clean(i.paper).casefold()) for i in items]
+    missing = []
+    if not any(_gives_length(name, paper) for name, paper in stated):
+        missing.append(TRAINING_LENGTH)
+    texts = " ; ".join(f"{name} {paper}" for name, paper in stated)
+    line_search = _LBFGS.search(texts) is not None and _OTHER_OPTIMIZER.search(texts) is None
+    if not line_search and not any(_gives_rate(name, paper) for name, paper in stated):
+        missing.append(LEARNING_RATE)
+    return missing
+
+
+def _gives_length(name: str, paper: str) -> bool:
+    if _OTHER_LOOP.search(name) or _RATE_SHAPE.search(name):
+        return False
+    if _LENGTH_NAME.search(name) and _LENGTH_VALUE.match(paper):
+        return True
+    return _LENGTH_TEXT.search(name) is not None and any(
+        not _NOT_THE_LENGTH.search(paper[: found.start()])
+        for found in _LENGTH_STATED.finditer(paper)
+    )
+
+
+def _gives_rate(name: str, paper: str) -> bool:
+    if _RATE_SHAPE.search(name) or _PRETRAIN.search(name):
+        return False
+    if re.search(_RATE_WORDS, name) and _RATE_VALUE.match(paper):
+        return True
+    return _RATE_AFTER.search(paper) is not None or any(
+        not _RATE_END.search(paper[: found.start()]) for found in _RATE_STATED.finditer(paper)
+    )
 
 
 def _matches_paper(item: SetupItem, declared: Declared) -> bool:

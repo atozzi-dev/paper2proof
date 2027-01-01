@@ -10,6 +10,7 @@ against its own manifest, then they are joined by seed (app/verdict/shards.py)."
 
 import asyncio
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from app.domain.contracts import ExecManifest
@@ -26,6 +27,8 @@ from app.orchestrator.shards import shard_leaf
 from app.orchestrator.steps.common import output_of
 from app.orchestrator.steps.executing import printable
 from app.storage.artifacts import ArtifactStore
+from app.verdict.calibration import judge_schedule, read_unstated
+from app.verdict.config import DEFAULT_PATH, load_verdict_config
 from app.verdict.explanation import mentions_verdict
 from app.verdict.results import (
     MAX_RESULTS_BYTES,
@@ -45,8 +48,14 @@ class AnalyzingStep:
     name = StepName.ANALYZING
 
     def __init__(
-        self, artifacts: ArtifactStore, storage: RunStorage, models: ModelClient | None = None
+        self,
+        artifacts: ArtifactStore,
+        storage: RunStorage,
+        models: ModelClient | None = None,
+        *,
+        config_path: Path = DEFAULT_PATH,
     ) -> None:
+        self._config = load_verdict_config(config_path)
         self._artifacts = artifacts
         self._storage = storage
         self._models = models
@@ -104,6 +113,8 @@ class AnalyzingStep:
             analysis = await self._analyze(ctx, manifest, str(execution["results_key"]))
         if analysis.exit_reason == "contract_error":
             raise P2PError(ErrorCode.CONTRACT_ERROR, analysis.problem or "results.json is invalid")
+        if manifest.scale.full:  # a run planned smaller has its own reasons
+            analysis = await self._at_scale(ctx, analysis)
         key = f"runs/{ctx.run_id}/analysis_{manifest.attempt}.json"
         jobs = range(1, len(shards) + 1)
         leaves = [shard_leaf(manifest.attempt, k) for k in jobs or [None]]
@@ -118,6 +129,24 @@ class AnalyzingStep:
             },
         )
         return StepResult(next=StepName.VERDICT, output_ref=key)
+
+    async def _at_scale(self, ctx: RunContext, analysis: Analysis) -> Analysis:
+        """A-85: a training schedule we chose is full scale only if the comparison models show
+        that it trains enough."""
+        smoke = await asyncio.to_thread(
+            self._artifacts.get_json, await output_of(ctx, StepName.SMOKE_TESTING)
+        )
+        unstated = read_unstated(smoke)
+        if not unstated:
+            return analysis
+        measures = smoke.get("measures") if isinstance(smoke, dict) else None
+        units = {
+            str(m.get("claim_id")): str(m.get("unit"))
+            for m in (measures if isinstance(measures, list) else [])
+            if isinstance(m, dict)
+        }
+        claims = [claim for claim, _ in await ctx.store.get_claims(ctx.run_id)]
+        return judge_schedule(analysis, claims, units, unstated, self._config)
 
     async def _results(self, ctx: RunContext, key: str) -> bytes:
         try:
