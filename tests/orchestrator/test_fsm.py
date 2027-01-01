@@ -164,7 +164,7 @@ async def test_concurrent_runs_are_capped(
 ) -> None:
     running = 0
     peak = 0
-    gate = asyncio.Event()
+    gate, two_running = asyncio.Event(), asyncio.Event()
 
     class Slow:
         name = StepName.INGESTING
@@ -173,6 +173,8 @@ async def test_concurrent_runs_are_capped(
             nonlocal running, peak
             running += 1
             peak = max(peak, running)
+            if running == 2:
+                two_running.set()
             await gate.wait()
             running -= 1
             return StepResult(next=RunStatus.FAILED, error_code=ErrorCode.INGEST_FAILED)
@@ -184,7 +186,9 @@ async def test_concurrent_runs_are_capped(
     for run_id in run_ids:
         await new_run(store, run_id)
     tasks = [await orchestrator.submit(run_id) for run_id in run_ids]
-    await asyncio.sleep(0.2)
+    async with asyncio.timeout(30):  # a slow disk delays the start of a run, not the cap
+        await two_running.wait()
+    await asyncio.sleep(0.5)  # time for a third one to start, if it could
     assert peak == 2  # global.concurrent_runs in config/budgets.yaml
     gate.set()
     assert set(await asyncio.gather(*tasks)) == {RunStatus.FAILED}
