@@ -1,6 +1,8 @@
 """What the finished script shows about its training (A-85): a schedule the paper does not give,
 and validation rows taken out of the declared training rows."""
 
+import time
+
 import pytest
 
 from app.domain.models import PlanSchedule, SetupItem, SetupKind
@@ -224,6 +226,28 @@ def _stated(text: str) -> tuple[bool, bool]:
         "Networks are pre-trained for 10 epochs on ImageNet",
         "A linear learning rate warmup lasts 5 epochs",
         "We use a momentum of 0.9 and a weight decay of 0.0001",
+        "During warm-up we train for 5 epochs",
+        "Warm-up training lasts 5 epochs",
+        "In the pre-training phase we train for 10 epochs",
+        "For fine-tuning we train for 10 epochs",
+        "We use PGD with 20 steps to attack the model",
+        "The diffusion process has 1000 steps",
+        "DDIM needs only 50 steps to generate an image",
+        "Each episode has 1000 steps",
+        "Results are averaged over 5 rounds",
+        "We use gradient accumulation over 4 steps",
+        "The baseline of Smith et al. was trained for 300 epochs",
+        "The teacher is trained for 200 epochs while the student waits",
+        "The learning rate affects accuracy, which reaches 76.3",
+        "We tried learning rates in {0.1, 0.01, 0.001}",
+        "Learning rates of $\\{0.1, 0.01\\}$ give similar curves",
+        "The learning rate is searched between 0.0001 and 0.1",
+        "We use a warm-up learning rate of 0.01",
+        "It decays to a final learning rate of 1e-5",
+        "We use label smoothing with \\alpha = 0.1",
+        "We use SGD and mixup with \\alpha = 0.2",
+        "The attack uses a step size of 2/255",
+        "StepLR with a step size of 30 epochs",
     ],
 )
 def test_a_sentence_about_something_else_is_no_schedule(text: str) -> None:
@@ -242,6 +266,7 @@ def test_a_sentence_about_something_else_is_no_schedule(text: str) -> None:
         "The number of training epochs is set to 90",
         "We use a 200-epoch schedule for all the networks",
         "trained for 5,000,000 iterations with a batch of 64",
+        "All the baselines and our model are trained for 200 epochs",
     ],
 )
 def test_a_sentence_on_the_whole_training_gives_its_length(text: str) -> None:
@@ -262,3 +287,12 @@ def test_a_sentence_on_the_whole_training_gives_its_length(text: str) -> None:
 )
 def test_a_sentence_with_the_value_gives_the_learning_rate(text: str) -> None:
     assert _stated(text)[1]
+
+
+@pytest.mark.parametrize("filler", ["-", "-a", "1,", "warm ", "{1, ", "90 steps-", "lr {"])
+def test_a_hostile_quote_is_read_quickly(filler: str) -> None:
+    """Letters and digits alone are compared, so the model can pad a real sentence freely."""
+    text = ("We train with Adam for 90 epochs" + filler * 2000)[:2000]
+    start = time.process_time()
+    checked_schedule(_quoted(text, text), text)
+    assert time.process_time() - start < 1

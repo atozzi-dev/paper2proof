@@ -37,6 +37,7 @@ from app.domain.models import (
     Plan,
     PlanArtifact,
     PlanMode,
+    PlanSchedule,
     Scale,
     StepName,
 )
@@ -540,7 +541,11 @@ class PlanningStep:
             )
         plan = await self._packaged(ctx, plan, inputs.discovery)
         text = inputs.paper[1] if inputs.paper is not None else None  # what the Planner read
-        schedule = await ctx.run_cpu(checked_schedule, plan.schedule, text)
+        try:
+            schedule = await ctx.run_cpu(checked_schedule, plan.schedule, text, timeout_s=10)
+        except TimeoutError:  # not checked: nothing counts as stated by the paper
+            log.warning("schedule_quotes_check_timed_out")
+            schedule = PlanSchedule()
         return plan.model_copy(update={"schedule": schedule})
 
     async def _packaged(self, ctx: RunContext, plan: Plan, discovery: Discovery) -> Plan:

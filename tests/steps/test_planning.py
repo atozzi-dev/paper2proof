@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import httpx
 import pytest
@@ -45,7 +45,9 @@ from app.models.client import Message, Role
 from app.models.fake import FakeModelClient
 from app.models.pricing import load_cloud_prices
 from app.orchestrator.budget import BudgetExceeded, load_budget_limits
+from app.orchestrator.context import RunContext
 from app.orchestrator.cost_estimate import estimate_plan_cost
+from app.orchestrator.schedule_quotes import checked_schedule
 from app.orchestrator.steps.awaiting_approval import AwaitingApprovalStep
 from app.orchestrator.steps.planning import (
     MIN_SEEDS,
@@ -1311,3 +1313,19 @@ async def test_the_quotes_stay_out_of_the_event_and_an_empty_schedule_out_of_the
     (event,) = [e for e in await store.events_after(RUN, 0) if e.type is EventType.PLAN_READY]
     assert "schedule" not in event.model_dump(mode="json")["payload"]["plan"]
     assert "schedule" not in plan.model_copy(update={"schedule": None}).model_dump(mode="json")
+
+
+async def test_a_schedule_check_that_takes_too_long_states_nothing(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """None would fall back to the words of the conditions, which is less cautious."""
+    run_cpu = RunContext.run_cpu
+
+    async def slow(self: RunContext, fn: Any, *args: Any, timeout_s: float | None = None) -> Any:
+        if fn is checked_schedule:
+            raise TimeoutError
+        return await run_cpu(self, fn, *args, timeout_s=timeout_s)
+
+    monkeypatch.setattr(RunContext, "run_cpu", slow)
+    plan, _, _ = await _plan(store, tmp_path, "schedule_quoted")
+    assert plan.schedule == PlanSchedule()

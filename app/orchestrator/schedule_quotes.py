@@ -16,7 +16,7 @@ _WORDS = (
     r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|sixty"
     r"|eighty|ninety|hundred)\b"
 )
-_UNITS = r"(?:epoch|iteration|step|timestep|update|round)"
+_UNITS = r"(?:epoch|iteration|step|timestep|update)"
 _BETWEEN = r"[\s$}{~\\,-]{0,4}"
 _LENGTH = re.compile(
     rf"(?:{_NUMBER}{_BETWEEN}(?:k|m|thousand|million|hundred)?|{_WORDS}){_BETWEEN}"
@@ -34,9 +34,15 @@ _NOT_LENGTH = re.compile(
 )
 _LENGTH_OF_ELSE = re.compile(
     r"\s*(?:per|every|each)\b"
-    r"|(?:[ -](?!with|and|using|then|before|after|followed)[\w-]+){0,3}"
+    r"|(?:[ -](?!with|and|using|then|before|after|followed)\w+){0,3}"
     r"[ -](?:warm|pre-?\s?train|patience|decay|interval)"
 )
+# Wherever it stands near the number, also before the word "train".
+_OTHER_PHASE = re.compile(
+    r"warm|pre-?\s?train|fine-?\s?tun|attack|\bpgd\b|adversar|diffusion (?!model|training)|denois"
+    r"|\bddim\b|langevin|episode|averag|accumulat|boosting|\bbaseline\b|teacher|\bet al\b"
+)
+_NEAR = 40  # characters
 
 _RATE = re.compile(
     r"learning[ -]rates?|\blr\b|\bstep[ -]?sizes?\b|\\(?:eta|alpha)\b|[\u03b7\u03b1]"
@@ -50,6 +56,17 @@ _RATE_FIRST = re.compile(
 _NOT_RATE = re.compile(
     r"decay|schedul|warm|drop|divid|reduc|halv|multipl|factor|anneal|milestone|final|minim|momentum"
     r"|dropout|weight|batch|\bevery\b|epoch|iteration|\bsteps?\b|\btable|\bsec|\bfig|append|\["
+    r"|between|range|grid|accura|reach"
+)
+_RATE_END = re.compile(r"(?:warm-?\s?up|final|end|min|minimum|max|maximum)(?: of)?(?: the)? ?$")
+_SEARCHED = re.compile(r"search|\btried\b|\btry\b|\btuned?\b|\bgrid\b|\bsweep|\bswept\b")
+_LISTED = re.compile(r",|.[\s$]*,")  # from the number's last character
+_NOT_A_RATE = re.compile(rf"[\s$}}]*(?:{_UNITS}s?\b|%|\\%)")
+# A Greek letter or a "step size" is a learning rate only next to an optimizer.
+_SAYS_RATE = re.compile(r"learning[ -]rate|\blr\b")
+_OPTIMIZER = re.compile(r"\bsgd\b|\badam|\brmsprop\b|\badagrad\b|optimi[sz]|gradient descent")
+_OTHER_LETTER = re.compile(
+    r"smoothing|mixup|significan|attack|adversar|\bddim\b|langevin|diffusion"
 )
 
 
@@ -79,27 +96,40 @@ def _letters(text: str) -> str:
 
 def _gives_length(line: str) -> bool:
     """A number of epochs or steps that is not said to be of something else. The words since the
-    number before it count, or since "train": "decays its learning rate and trains for 90"."""
+    number before it count, some of them only since "train": "decays its rate and trains for"."""
     start = 0
     for found in _LENGTH.finditer(line):
-        before = line[start : found.start()]
-        for trains in _TRAINS.finditer(before):
-            before = before[trains.end() :]
-            break
-        if not _NOT_LENGTH.search(before) and not _LENGTH_OF_ELSE.match(line, found.end()):
+        before, after = line[start : found.start()], line[found.end() : found.end() + _NEAR]
+        trains = _TRAINS.search(before)
+        if not (
+            _OTHER_PHASE.search(before)
+            or _NOT_LENGTH.search(before[trains.end() :] if trains else before)
+            or _LENGTH_OF_ELSE.match(after)
+            or _OTHER_PHASE.search(re.split(r"[\d,;.]| with | and ", after, maxsplit=1)[0])
+        ):
             return True
         start = found.end()
     return False
 
 
 def _gives_rate(line: str) -> bool:
-    """A number right after the words "learning rate", or right before them."""
+    """A number right after the words "learning rate", or right before them, that is not one of
+    the values of a search."""
+    if not _SAYS_RATE.search(line) and (not _OPTIMIZER.search(line) or _OTHER_LETTER.search(line)):
+        return False
     start = 0
     for found in _RATE_NUMBER.finditer(line):
-        names = list(_RATE.finditer(line, start, found.start()))
-        if names and not _NOT_RATE.search(line, names[-1].end(), found.start()):
-            return True
-        if _RATE_FIRST.match(line, found.end()):
+        before = line[start : found.start()]
+        one_of_a_set = "{" in before and _LISTED.match(line, found.end() - 1)
+        other = one_of_a_set or _SEARCHED.search(before) or _NOT_A_RATE.match(line, found.end())
+        names = list(_RATE.finditer(before))
+        if names and not other and len(before) - names[-1].end() <= _NEAR:
+            name = names[-1]
+            if not _NOT_RATE.search(before, name.end()) and not _RATE_END.search(
+                before[: name.start()]
+            ):
+                return True
+        if not other and _RATE_FIRST.match(line, found.end()):
             return True
         start = found.end()
     return False
