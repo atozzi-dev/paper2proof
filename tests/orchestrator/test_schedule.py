@@ -296,3 +296,21 @@ def test_a_hostile_quote_is_read_quickly(filler: str) -> None:
     start = time.process_time()
     checked_schedule(_quoted(text, text), text)
     assert time.process_time() - start < 1
+
+
+@pytest.mark.parametrize(
+    ("paper", "quote"),
+    [
+        # the Planner's own quote in the trial of 2027-01-01 (2001.05016)
+        (
+            "Each experiment is trained for $5 \\cdot 10^6$ iterations with early stopping by",
+            "Each experiment is trained for $5 \u00b7 10^6$ iterations with early stopping by",
+        ),
+        ("We train for $5\\times10^{5}$ steps in all", "We train for 5 \u00d7 10^5 steps in all"),
+        ("We train for $5\\cdot10^{5}$ steps in all", "We train for $5\\cdot10^{5}$ steps in all"),
+        (r"We train for \textbf{90} epochs in all", "We train for 90 epochs in all"),
+    ],
+)
+def test_a_quote_may_write_the_paper_s_latex_as_plain_text(paper: str, quote: str) -> None:
+    kept = checked_schedule(_quoted(quote, None), paper)
+    assert kept is not None and kept.training_length is not None

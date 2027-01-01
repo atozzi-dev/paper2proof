@@ -9,6 +9,8 @@ from app.domain.models import PlanSchedule
 from app.orchestrator.setup_check import clean
 
 MIN_QUOTE = 10  # letters and digits: a sentence, not a number found anywhere
+_TIMES = re.compile(r"\\(?:cdot|times)(?![a-zA-Z])|\u00d7")
+_FONT = re.compile(r"\\(?:text(?:bf|it|rm|tt|sf|sc)?|math(?:bf|rm|it|tt)|emph)(?![a-zA-Z])")
 MAX_QUOTE = 300  # what the plan keeps of a quote
 
 _NUMBER = r"(?<![\w.,])\d[\d.,]*(?:\s?\^\s?\{?-?\d+\}?|e-?\d+)?"
@@ -86,13 +88,18 @@ def checked_schedule(schedule: PlanSchedule | None, paper: str | None) -> PlanSc
 
     length, rate = found(schedule.training_length), found(schedule.learning_rate)
     return PlanSchedule(
-        training_length=length[:MAX_QUOTE].strip() if _gives_length(length.casefold()) else None,
-        learning_rate=rate[:MAX_QUOTE].strip() if _gives_rate(rate.casefold()) else None,
+        training_length=length[:MAX_QUOTE].strip() if _gives_length(_plain(length)) else None,
+        learning_rate=rate[:MAX_QUOTE].strip() if _gives_rate(_plain(rate)) else None,
     )
 
 
 def _letters(text: str) -> str:
-    return "".join(c for c in text.casefold() if c.isalnum())
+    return "".join(c for c in _plain(text) if c.isalnum())
+
+
+def _plain(text: str) -> str:
+    """The LaTeX of a number or of a font as a model writes it: "5 \\cdot 10^6" with a dot."""
+    return _FONT.sub("", _TIMES.sub(" \u00b7 ", text)).casefold()
 
 
 def _gives_length(line: str) -> bool:
