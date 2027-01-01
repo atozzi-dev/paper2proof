@@ -6,8 +6,15 @@ from typing import Any
 
 import pytest
 
-from app.domain.models import Claim, Measurements, Scale, VerdictConfig, VerdictKind
-from app.verdict.calibration import judge_schedule
+from app.domain.models import (
+    Claim,
+    Measurements,
+    ReasonCode,
+    Scale,
+    VerdictConfig,
+    VerdictKind,
+)
+from app.verdict.calibration import decide_as_judged, judge_schedule
 from app.verdict.engine import decide
 from app.verdict.results import Analysis, ClaimAnalysis
 
@@ -70,6 +77,23 @@ def test_without_a_value_of_the_paper_to_reach_the_run_is_reduced(claims: list[C
     assert judged.schedule == "unknown" and _scales(judged) == {Scale.REDUCED}
 
 
+def test_a_lowered_scale_never_makes_a_verdict_more_favourable() -> None:
+    """A KAN measured 36 times off the paper's value: inconclusive at full scale, and a trend
+    "reproduced at reduced scale" without this (found on the stored runs)."""
+    claims = [ALONE, _claim()]
+    far = _judged(_analysis(1000, 1400), claims)
+    assert far.schedule == "below"
+    verdict = decide_as_judged(claims[1], far.claims["c2"].measurements, CFG, far.schedule)
+    assert verdict.reason is ReasonCode.IMPLAUSIBLE_GAP
+    near = _judged(_analysis(140, 300), claims)
+    measured = near.claims["c2"].measurements
+    kind = decide_as_judged(claims[1], measured, CFG, near.schedule).kind
+    assert kind is VerdictKind.REPRODUCED_AT_REDUCED_SCALE
+    # planned smaller than the paper: its values may be far off, and the trend still counts
+    planned = decide_as_judged(claims[1], far.claims["c2"].measurements, CFG, None)
+    assert planned.kind is VerdictKind.REPRODUCED_AT_REDUCED_SCALE
+
+
 def test_every_comparison_model_has_to_reach_the_paper() -> None:
     other = _claim("c3", claimed_delta=-10)  # its baseline is 84 in the paper, 144 here
     raw = _analysis(74, 144)
@@ -80,6 +104,15 @@ def test_every_comparison_model_has_to_reach_the_paper() -> None:
 def test_a_schedule_the_paper_states_changes_nothing() -> None:
     raw = _analysis(140, 300)
     assert _judged(raw, [ALONE, _claim()], []) is raw
+
+
+def test_a_run_already_at_reduced_scale_is_left_as_it_is() -> None:
+    """Planned smaller, or every seed cut by the clock (A-65): it has its own reasons."""
+    raw = _analysis(1000, 1400)
+    for ref, claim in raw.claims.items():
+        reduced = claim.measurements.model_copy(update={"scale": Scale.REDUCED})
+        raw.claims[ref] = claim.model_copy(update={"measurements": reduced})
+    assert _judged(raw, [ALONE, _claim()]) is raw
 
 
 def test_a_comparison_model_with_no_value_shows_nothing() -> None:

@@ -398,7 +398,9 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
   looks at the comparison models: the baselines of the measured RELATIVE claims whose value the
   paper gives (verdict-engine.md, Baseline calibration). The claims keep full scale only if there
   is at least one and all of them reach the paper's value; otherwise every claim of the run is
-  judged at `REDUCED`, so never NOT_REPRODUCED. `analysis.schedule` says which: `null` (the paper
+  judged at `REDUCED`, so never NOT_REPRODUCED. Lowering the scale never makes a verdict more
+  favourable: a claim that is INCONCLUSIVE at full scale (a method several times off the paper's
+  value) stays so, with that reason. `analysis.schedule` says which: `null` (the paper
   gives the schedule, or nothing is trained by gradients), `"reached"`, `"below"` or
   `"unknown"` (no such baseline). The manifest keeps its scale, as for `seeds_cut`. A
   `smoke_result.json` without the field is from before the rule.

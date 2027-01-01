@@ -38,7 +38,7 @@ from app.orchestrator.context import RunContext
 from app.orchestrator.fsm import StepResult
 from app.orchestrator.steps.common import active_plan, output_of, planned_claims
 from app.storage.artifacts import ArtifactStore
-from app.verdict.calibration import read_unstated
+from app.verdict.calibration import decide_as_judged, read_unstated
 from app.verdict.config import DEFAULT_PATH, config_sha256, load_verdict_config
 from app.verdict.engine import decide
 from app.verdict.explanation import NOT_REPRODUCED_LABEL, contradicts, template_explanation
@@ -242,7 +242,10 @@ class VerdictStep:
             measurements, scale_factor, scale_note = align_to_claim(
                 claim, measured.measurements, _UNITS.get(unit or "")
             )
-            verdict = adjust_reason(decide(claim, measurements, self._config), analysis.exit_reason)
+            verdict = adjust_reason(
+                decide_as_judged(claim, measurements, self._config, analysis.schedule),
+                analysis.exit_reason,
+            )
         limits = limitations(
             scale=manifest.scale,
             planned_seeds=manifest.seeds,

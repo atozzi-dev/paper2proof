@@ -5,8 +5,16 @@ paper gives for them. Pure: it can lower a scale, never raise one."""
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from app.domain.models import Claim, ClaimType, Scale, VerdictConfig
-from app.verdict.engine import baseline_reaches_paper
+from app.domain.models import (
+    Claim,
+    ClaimType,
+    Measurements,
+    Scale,
+    Verdict,
+    VerdictConfig,
+    VerdictKind,
+)
+from app.verdict.engine import baseline_reaches_paper, decide
 from app.verdict.results import Analysis, ClaimAnalysis, Schedule
 from app.verdict.scale import MetricUnit, align_to_claim
 
@@ -33,7 +41,8 @@ def judge_schedule(
     cfg: VerdictConfig,
 ) -> Analysis:
     """`units`: what finish declared for each claim's values."""
-    if not unstated:
+    full = any(c.measurements.scale is Scale.FULL for c in analysis.claims.values())
+    if not unstated or not full:  # a run already at reduced scale has its own reasons
         return analysis
     shown = [
         reached
@@ -46,6 +55,20 @@ def judge_schedule(
         return analysis.model_copy(update={"schedule": schedule})
     reduced = {ref: _reduced(claim) for ref, claim in analysis.claims.items()}
     return analysis.model_copy(update={"schedule": schedule, "claims": reduced})
+
+
+def decide_as_judged(
+    claim: Claim, measurements: Measurements, cfg: VerdictConfig, schedule: Schedule | None
+) -> Verdict:
+    """decide(), except that a scale `judge_schedule` lowered never makes the verdict more
+    favourable: what is inconclusive at the scale the run was planned at (a method several times
+    off the paper's value) stays so, for its own reason."""
+    if schedule in ("below", "unknown"):
+        planned = measurements.model_copy(update={"scale": Scale.FULL})
+        verdict = decide(claim, planned, cfg)
+        if verdict.kind is VerdictKind.INCONCLUSIVE:
+            return verdict
+    return decide(claim, measurements, cfg)
 
 
 def _reached(
