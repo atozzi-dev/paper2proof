@@ -133,7 +133,9 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
     result says so if it runs all the same. That check reads the script's text: it cannot prove
     that no test row was trained on. Rows that a dataset's own authors put in both splits are not
     looked for either.
-  - A few well-known datasets map to fixed public parquet copies. **Adult** maps to
+  - A few well-known datasets map to fixed public parquet copies, added with their training and
+    test splits when a claim names one and the plan lists no data for it (SST-2 with its
+    validation split: its public test labels are blank). **Adult** maps to
     `AiresPucrs/adult-census-income` on Hugging Face: 32,561 rows, the UCI training portion
     only, so a paper's test-set number is compared with a held-out part of the training data.
     It is a copy in a personal account, fetched at its latest revision (the provisioner pins

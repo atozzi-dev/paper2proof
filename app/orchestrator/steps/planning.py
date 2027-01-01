@@ -245,12 +245,23 @@ def correct_plan(
     for known in _named(claim_ids, named or {}):  # the experiment runs offline: no downloads
         if any(d.id.lower() in known.ids for d in datasets):
             continue
-        copy = DatasetReq(kind="hf", id=known.hf_id)
-        if _fits(copy, datasets):
-            datasets.append(copy)
-            notes.append(f"dataset {known.hf_id} added: a claim is on {known.name}")
-        else:
+        test = known.test_split  # without it the script tests on held-out training rows (A-82)
+        copy = DatasetReq(kind="hf", id=known.hf_id, split=DEFAULT_SPLIT if test else None)
+        if not _fits(copy, datasets):
             notes.append(f"dataset {known.hf_id} for {known.name} not added: over the cap")
+            continue
+        datasets.append(copy)
+        splits, left_out = f"split {_split(copy)}", ""
+        if test:
+            held_out = copy.model_copy(update={"split": test})
+            if _fits(held_out, datasets):
+                datasets.append(held_out)
+                splits = f"splits {DEFAULT_SPLIT} and {test}"
+            else:
+                left_out = f"; its split {test} is over the cap"
+        notes.append(
+            f"dataset {known.hf_id} ({splits}) added: a claim is on {known.name}{left_out}"
+        )
     gpu, scale = plan.gpu_minutes_est, plan.scale
     if gpu > gpu_cap:
         gpu, scale = gpu_cap, Scale.REDUCED
