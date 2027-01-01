@@ -225,6 +225,14 @@ class SetupRecord(_Strict):
     matches_paper: StrictBool
 
 
+class PlanSchedule(_Strict):
+    """The sentences of the paper that give the training schedule, quoted by the Planner (A-86);
+    None when the paper gives none. PLANNING keeps a quote only if the paper has it. Untrusted."""
+
+    training_length: str | None = Field(default=None, max_length=2000)
+    learning_rate: str | None = Field(default=None, max_length=2000)
+
+
 class Plan(_Strict):
     mode: PlanMode
     claim_ids: list[str] = Field(min_length=1)
@@ -238,6 +246,7 @@ class Plan(_Strict):
     notes: list[str] = Field(default_factory=list)
     # Lenient bound: PLANNING keeps the first usable ones (setup_check.MAX_SETUP_ITEMS).
     setup: list[SetupItem] = Field(default_factory=list, max_length=40)
+    schedule: PlanSchedule | None = None  # None: not quoted, or there was no text to check it
 
     @field_validator("seeds")
     @classmethod

@@ -720,6 +720,16 @@
           "scale": {
             "$ref": "#/components/schemas/Scale"
           },
+          "schedule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanSchedule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "seeds": {
             "items": {
               "type": "integer"
@@ -817,6 +827,38 @@
           "needs_approval"
         ],
         "title": "PlanReadyPayload",
+        "type": "object"
+      },
+      "PlanSchedule": {
+        "additionalProperties": false,
+        "description": "The sentences of the paper that give the training schedule, quoted by the Planner (A-86);\nNone when the paper gives none. PLANNING keeps a quote only if the paper has it. Untrusted.",
+        "properties": {
+          "learning_rate": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Learning Rate"
+          },
+          "training_length": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Training Length"
+          }
+        },
+        "title": "PlanSchedule",
         "type": "object"
       },
       "ReasonCode": {
