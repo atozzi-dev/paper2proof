@@ -49,7 +49,9 @@ class Finding(BaseModel):
 class Review(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    answered: bool  # False: no reading, or no second look at what a reading found
+    # False: no reading, or no second look at what a reading found; what an earlier review
+    # confirmed may still be in `findings`
+    answered: bool
     findings: list[Finding]
 
 
@@ -174,6 +176,19 @@ def parse_checks(text: str | None) -> dict[int, str] | None:
     }
 
 
+def _still_there(
+    earlier: Sequence[Finding], files: dict[str, str], measured: set[str]
+) -> list[Finding]:
+    """The findings on the script as it was whose line the Coder left in, where it is now."""
+    lines = {path: source.splitlines() for path, source in files.items()}
+    found = [
+        f.model_copy(update={"claim_ids": ids, "where": _where(f.line, lines)})
+        for f in earlier
+        if (ids := [i for i in f.claim_ids if i in measured])
+    ]
+    return [f for f in found if f.where is not None]
+
+
 def _merged(findings: Sequence[Finding]) -> list[Finding]:
     """One finding per place: the readings often name the same line in other words."""
     kept: list[Finding] = []
@@ -215,12 +230,16 @@ async def review_experiment(
     *,
     run_id: str,
     step: str,
+    earlier: Sequence[Finding] = (),
 ) -> Review:
+    """`earlier` is what the review of the script before its last changes confirmed (A-83): the
+    Coder may have fixed none of it, and new readings often do not repeat it."""
+    left = _still_there(earlier, files, measured)
     try:
         async with asyncio.timeout(REVIEW_TIMEOUT_S):
-            return await _review(models, request, files, measured, run_id, step)
+            return await _review(models, request, files, measured, left, run_id, step)
     except TimeoutError:
-        return Review(answered=False, findings=[])
+        return Review(answered=False, findings=_merged(left))
 
 
 async def _review(
@@ -228,6 +247,7 @@ async def _review(
     request: str,
     files: dict[str, str],
     measured: set[str],
+    left: Sequence[Finding],
     run_id: str,
     step: str,
 ) -> Review:
@@ -238,9 +258,9 @@ async def _review(
         )
     )
     readings = [r for a in answers if (r := parse_defects(a, files, measured)) is not None]
-    found = [finding for reading in readings for finding in reading]
+    found = [*left, *(finding for reading in readings for finding in reading)]
     if not readings or not found:
-        return Review(answered=bool(readings), findings=[])
+        return Review(answered=bool(readings), findings=_merged(left))
     listed = [
         {"id": i, **f.model_dump(include={"claim_ids", "line", "problem"})}
         for i, f in enumerate(found, start=1)
@@ -252,6 +272,10 @@ async def _review(
         await _ask(models, Role.REVIEWER, "reviewer_confirm", second, run_id, step)
     )
     if checks is None:  # most first findings on a right script are wrong: never unchecked
-        return Review(answered=False, findings=[])
-    sure = [f for i, f in enumerate(found, start=1) if checks.get(i) == "invalidates"]
+        return Review(answered=False, findings=_merged(left))
+    sure = [  # one confirmed before stays open unless this look clears it
+        f
+        for i, f in enumerate(found, start=1)
+        if checks.get(i, "invalidates" if i <= len(left) else None) == "invalidates"
+    ]
     return Review(answered=True, findings=_merged(sure))

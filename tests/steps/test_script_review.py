@@ -27,7 +27,7 @@ SCRIPT = """import argparse, json, os
 p = argparse.ArgumentParser()
 p.add_argument('--seed', type=int); p.add_argument('--out'); p.add_argument('--smoke')
 a = p.parse_args()
-hits = labels == ' >50K'  # {version}
+hits = labels == {wanted}  # {version}
 json.dump({{'top1_accuracy': a.seed}}, open(os.path.join(a.out, 'metrics.json'), 'w'))
 """
 FINISH = {
@@ -60,8 +60,9 @@ CLEAN = json.dumps({"defects": []})
 SURE = json.dumps({"checks": [{"id": 1, "decision": "invalidates", "why": "line 5"}]})
 
 
-def _write(version: str) -> tuple[str, dict[str, Any]]:
-    return "write_file", {"path": "workspace/train.py", "content": SCRIPT.format(version=version)}
+def _write(version: str, wanted: str = "' >50K'") -> tuple[str, dict[str, Any]]:
+    content = SCRIPT.format(version=version, wanted=wanted)
+    return "write_file", {"path": "workspace/train.py", "content": content}
 
 
 SMOKE = ("run_smoke", {"script": "train.py"})
@@ -124,7 +125,7 @@ async def test_a_right_hint_is_fixed_and_the_new_script_reviewed_once_more(
     store: Store, tmp_path: Path
 ) -> None:
     ctx, artifacts = await _setup(store, tmp_path / "a")
-    turns = [_write("1"), SMOKE, DONE, _write("2"), SMOKE, DONE]
+    turns = [_write("1"), SMOKE, DONE, _write("2", wanted="1.0"), SMOKE, DONE]
     models = _models(tmp_path / "m", turns, [FOUND, CLEAN], [CLEAN, CLEAN], [SURE])
     stored, _ = await _run(ctx, artifacts, models, [PASS, PASS])
     coder = [messages for role, messages in models.requests if role is Role.CODER][-1]
@@ -148,6 +149,18 @@ async def test_a_hint_the_coder_does_not_follow_stays_next_to_the_result(
     [(code, message)] = await _warnings(store)
     assert code == "REVIEW_FINDING" and message.startswith("c1: an automated review")
     assert "REPRODUCED" not in message  # never a verdict word from a model
+
+
+async def test_a_hint_left_in_a_changed_script_stays_next_to_the_result(
+    store: Store, tmp_path: Path
+) -> None:
+    """A-83: the Coder changed something else, and the new readings find nothing."""
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    turns = [_write("1"), SMOKE, DONE, _write("2"), SMOKE, DONE]
+    models = _models(tmp_path / "m", turns, [FOUND, CLEAN], [CLEAN, CLEAN], [SURE, SURE])
+    stored, _ = await _run(ctx, artifacts, models, [PASS, PASS])
+    assert [f["where"] for f in stored["review"]["findings"]] == ["workspace/train.py:5"]
+    assert [code for code, _ in await _warnings(store)] == ["REVIEW_FINDING"]
 
 
 async def test_a_second_review_never_sends_the_coder_back(store: Store, tmp_path: Path) -> None:

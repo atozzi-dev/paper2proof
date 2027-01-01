@@ -13,6 +13,7 @@ from app.models.client import Completion, Message, Role
 from app.orchestrator.budget import BudgetExceeded
 from app.orchestrator.experiment_review import (
     MAX_FINDINGS,
+    Finding,
     parse_checks,
     parse_defects,
     review_experiment,
@@ -67,12 +68,15 @@ class Models:
         )
 
 
-async def _review(models: Models, measured: set[str] | None = None) -> Any:
+async def _review(
+    models: Models, measured: set[str] | None = None, earlier: list[Finding] | None = None
+) -> Any:
     return await review_experiment(
         models,  # type: ignore[arg-type]
         "the request",
         FILES,
         measured or {"c1", "c2"},
+        earlier=earlier or [],
         run_id="r_1",
         step="SMOKE_TESTING",
     )
@@ -133,6 +137,54 @@ async def test_one_reading_is_enough() -> None:
 async def test_a_review_without_an_answer_says_so(first: Any, deep: Any, confirm: Any) -> None:
     review = await _review(Models(first, deep, confirm))
     assert not review.answered and review.findings == []
+
+
+def _earlier(line: str = LINE, claims: tuple[str, ...] = ("c1",)) -> Finding:
+    """Confirmed on the script as it was before the Coder changed it."""
+    return Finding(
+        claim_ids=list(claims), where="workspace/train.py:9", line=line, problem="Old.", fix="f"
+    )
+
+
+async def test_a_confirmed_finding_still_in_the_script_is_checked_again() -> None:
+    """A-83. Distillation: the Coder fixed other points, the new readings did not repeat this
+    one, and it was in neither the warnings nor the Limitations."""
+    models = Models(_defects(), _defects(), _checks("invalidates"))
+    review = await _review(models, earlier=[_earlier()])
+    [finding] = review.findings
+    assert (finding.problem, finding.where) == ("Old.", "workspace/train.py:3")  # where it is now
+    assert '"Old."' in str(models.sent[-1][2][-1].content)
+
+
+async def test_an_earlier_finding_the_coder_handled_is_dropped() -> None:
+    models = Models(_defects(), _defects(), _checks("false"))  # the line stays, now harmless
+    review = await _review(models, earlier=[_earlier()])
+    assert review.answered and review.findings == []
+    gone = Models(_defects(), _defects())
+    other = [_earlier("hits = y == 1.5"), _earlier("y"), _earlier(claims=("c8",))]
+    review = await _review(gone, earlier=other)  # not in the script, too short, not measured
+    assert review.answered and review.findings == []
+    assert len(gone.sent) == 2  # nothing left to check: no call spent
+
+
+async def test_a_finding_repeated_by_the_new_readings_is_named_once() -> None:
+    models = Models(
+        _defects(_defect(claim_ids=["c2"])), _defects(), _checks("invalidates", "invalidates")
+    )
+    [finding] = (await _review(models, earlier=[_earlier()])).findings
+    assert finding.claim_ids == ["c1", "c2"]
+
+
+@pytest.mark.parametrize(
+    ("first", "confirm"), [(_defects(), "no json"), ("no json", None), (_defects(_defect()), None)]
+)
+async def test_an_earlier_finding_stays_open_when_nobody_can_check_it(
+    first: str, confirm: str | None
+) -> None:
+    """It was confirmed once and its line is still there: silence is no reason to hide it."""
+    review = await _review(Models(first, "no json", confirm), earlier=[_earlier()])
+    assert not review.answered
+    assert [f.problem for f in review.findings] == ["Old."]
 
 
 def test_hostile_or_broken_answers_are_bounded() -> None:
