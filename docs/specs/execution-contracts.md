@@ -403,7 +403,9 @@ never fails a run; finishing again unchanged goes on.
   and the facts of the machine (rows, columns and the only split on disk, library versions).
   `REVIEWER` then checks every defect said to invalidate a measured claim, and only those it
   confirms are kept. The first review's findings go to the Coder once; a changed script is
-  reviewed once more, and those findings never go back.
+  reviewed once more, and those findings never go back. What the first review confirmed and the
+  Coder left in (its quoted line is still in the script) is checked again in the second review's
+  confirming call (A-83): it stays open unless that call clears it, also when there is no answer.
 - **A hint never costs the run.** The script the first review held back is kept: if the Coder
   then fails 3 smoke runs (A-78, "No circles" above), runs out of smoke runs, turns, packages,
   model budget or its model, or finishes measuring nothing, that script runs (the experiment has its own cloud budget check). Two

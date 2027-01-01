@@ -633,8 +633,15 @@ class SmokeTestingStep:
                 files=files,
                 script=script,
             )
+            before = state.reviews[0]["findings"] if state.reviews else []
             return await review_experiment(
-                self._models, request, files, measured, run_id=ctx.run_id, step=ctx.step.value
+                self._models,
+                request,
+                files,
+                measured,
+                run_id=ctx.run_id,
+                step=ctx.step.value,
+                earlier=[Finding.model_validate(f) for f in before],
             )
 
         late = 0  # turns under the budget's floor with a fix that passed (A-78)
@@ -1450,8 +1457,9 @@ class SmokeTestingStep:
                 EventType.WARNING,
                 {
                     "code": "REVIEW_UNAVAILABLE",
-                    "message": "no automated review of the experiment script: the run goes on "
-                    "without it",
+                    "message": "no automated review of the experiment script"
+                    + (" as it is now" if review["findings"] else "")
+                    + ": the run goes on without it",
                 },
             )
         for finding in map(Finding.model_validate, review["findings"] if review else []):

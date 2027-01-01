@@ -58,8 +58,9 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   rule above when its numbers are far enough off.
 - **The review of the script is a hint, not a gate.** Before the run another model reads the
   script and says where it may measure the wrong thing. The Coder sees this once, and has three
-  smoke runs to fix it: after that the script runs as it was, even when the hint was right. What
-  is still open is listed under *Limitations* as "To check", and never changes the verdict. In our trial
+  smoke runs to fix it: after that the script runs as it was, even when the hint was right. When
+  the Coder fixes only some points, the others are checked again on the new script, as long as the
+  line they quote is still there. What is still open is listed under *Limitations* as "To check", and never changes the verdict. In our trial
   (17 scripts from 5 papers, `docs/spikes/RESULTS.md` S16) it found the defect in 8 of 9 wrong
   scripts and raised a false alarm on 4 of 6 right ones, so "To check" may be wrong and an empty
   list proves nothing.
