@@ -4,12 +4,8 @@ and validation rows taken out of the declared training rows."""
 import pytest
 
 from app.domain.models import PlanSchedule, SetupItem, SetupKind
-from app.orchestrator.setup_check import (
-    Declared,
-    checked_schedule,
-    held_out_rows,
-    unstated_schedule,
-)
+from app.orchestrator.schedule_quotes import checked_schedule
+from app.orchestrator.setup_check import Declared, held_out_rows, unstated_schedule
 
 TORCH = {"workspace/train.py": "loss = f(x)\nloss.backward()\nopt.step()\n"}
 LENGTH, RATE = "training length", "learning rate"
@@ -204,3 +200,65 @@ def test_a_long_quote_is_cut_after_it_is_checked() -> None:
     kept = checked_schedule(_quoted(text, None), text)
     assert kept is not None and kept.training_length is not None
     assert len(kept.training_length) == 300
+
+
+def _stated(text: str) -> tuple[bool, bool]:
+    """Whether `text`, quoted from a paper that has it, gives the length and the rate."""
+    kept = checked_schedule(_quoted(text, text), text)
+    assert kept is not None
+    return kept.training_length is not None, kept.learning_rate is not None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We use a warm-up of 5 epochs before training",
+        "One of our models is larger than the other",
+        "Table 3 shows an accuracy of 76.3 on ImageNet",
+        "Early stopping has a patience of 10 epochs",
+        "The learning rate is divided by 10 at epoch 30",
+        "The learning rate is decayed by a factor of 0.1 every 30 epochs",
+        "The learning rate schedule follows [12] and Table 2",
+        "We evaluate every 1000 steps on the validation set",
+        "We take 100 steps per epoch with a batch size of 128",
+        "Networks are pre-trained for 10 epochs on ImageNet",
+        "A linear learning rate warmup lasts 5 epochs",
+        "We use a momentum of 0.9 and a weight decay of 0.0001",
+    ],
+)
+def test_a_sentence_about_something_else_is_no_schedule(text: str) -> None:
+    """The A-86 review: any sentence with a number counted as the schedule."""
+    assert _stated(text) == (False, False)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We train for 90 epochs with 5 epochs of warm-up",
+        "The model is trained for 200 epochs with learning rate decay",
+        "Training runs for 64k iterations on two GPUs",
+        "All networks are trained for $10^{5}$ gradient steps",
+        "We train each model for ten epochs",
+        "The number of training epochs is set to 90",
+        "We use a 200-epoch schedule for all the networks",
+        "trained for 5,000,000 iterations with a batch of 64",
+    ],
+)
+def test_a_sentence_on_the_whole_training_gives_its_length(text: str) -> None:
+    assert _stated(text)[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The learning rate starts at $10^{-1}$ and is divided by 10",
+        "We use SGD with a learning rate of 0.1 and momentum 0.9",
+        "Adam with a 1e-3 learning rate is used for all the models",
+        "The initial learning rate is 0.05, decayed every 30 epochs",
+        "We optimise with Adam (lr = 0.0003, batch size 64)",
+        "trained with Adam at a step size of 0.001",
+        "SGD with $\\eta = 0.1$ on all the datasets",
+    ],
+)
+def test_a_sentence_with_the_value_gives_the_learning_rate(text: str) -> None:
+    assert _stated(text)[1]

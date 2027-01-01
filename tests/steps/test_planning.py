@@ -16,7 +16,12 @@ from app.discovery.hf_datasets import DatasetProblem, DatasetReport, RunCpu
 from app.discovery.known_datasets import named_in
 from app.domain.discovery import MAX_DATASETS, Discovery, RepoRef
 from app.domain.errors import P2PError
-from app.domain.events import ApprovalRequiredPayload, PlanReadyPayload, WarningPayload
+from app.domain.events import (
+    ApprovalRequiredPayload,
+    EventType,
+    PlanReadyPayload,
+    WarningPayload,
+)
 from app.domain.models import (
     Claim,
     ClaimType,
@@ -1285,3 +1290,24 @@ async def test_a_quoted_schedule_is_kept_only_if_the_paper_has_it(
 async def test_without_the_paper_s_text_no_quote_is_kept(store: Store, tmp_path: Path) -> None:
     plan, _, _ = await _plan(store, tmp_path, "schedule_quoted")
     assert plan.schedule is None
+
+
+async def test_the_quotes_stay_out_of_the_event_and_an_empty_schedule_out_of_the_plan(
+    store: Store, tmp_path: Path
+) -> None:
+    """A release from before A-86 reads the events of every run, and plans without quotes."""
+    text = "All networks are trained for 200 epochs with SGD."
+    paper = IngestedPaper(
+        arxiv_id="2401.00001",
+        sha256="0" * 64,
+        title="T",
+        sections=[Section(title="Training", text=text)],
+        tables=[],
+        source_kind="latex",
+    )
+    LocalArtifactStore(tmp_path).put_json("i", paper.model_dump(mode="json"))
+    plan, _, _ = await _plan(store, tmp_path, "schedule_quoted")
+    assert plan.schedule is not None
+    (event,) = [e for e in await store.events_after(RUN, 0) if e.type is EventType.PLAN_READY]
+    assert "schedule" not in event.model_dump(mode="json")["payload"]["plan"]
+    assert "schedule" not in plan.model_copy(update={"schedule": None}).model_dump(mode="json")

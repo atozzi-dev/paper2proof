@@ -51,13 +51,6 @@ _GRADIENTS = re.compile(
     r"|\bGradientTape\b|\bvalue_and_grad\b"
 )
 _NUMBER_NEXT = r"[~≈]?\.?\d"
-MIN_QUOTE = 10  # letters and digits: a sentence, not a number found anywhere
-MAX_QUOTE = 300
-_HAS_NUMBER = re.compile(
-    r"\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|twenty|fifty|hundred|thousand"
-    r"|million)\b",
-    re.IGNORECASE,
-)
 _PRETRAIN = re.compile(r"pre-?train")
 _RATE_WORDS = r"(?:learning[ -]rate|\blr\b)"
 _RATE_STATED = re.compile(rf"{_RATE_WORDS}s? ?(?:of|=|:|is)? ?{_NUMBER_NEXT}")
@@ -439,29 +432,6 @@ def held_out_rows(
 def held_out_doubt(value: str) -> str:
     """What a record shows for a count of `held_out_rows`."""
     return f"{clean(value)[:20]} declared; validation rows are taken out of them"
-
-
-def checked_schedule(schedule: PlanSchedule | None, paper: str | None) -> PlanSchedule | None:
-    """The Planner's quotes of the training schedule that the paper's text really has (letters
-    and digits compared) and that give a number (A-86). None without quotes or without a text:
-    the conditions are then read by their words, as before."""
-    if schedule is None or not paper:
-        return None
-    text = _letters(paper)
-
-    def found(quote: str | None) -> str | None:
-        letters = _letters(quote or "")
-        known = len(letters) >= MIN_QUOTE and letters in text and _HAS_NUMBER.search(quote or "")
-        return clean(quote or "")[:MAX_QUOTE].strip() if known else None
-
-    return PlanSchedule(
-        training_length=found(schedule.training_length),
-        learning_rate=found(schedule.learning_rate),
-    )
-
-
-def _letters(text: str) -> str:
-    return "".join(c for c in text.casefold() if c.isalnum())
 
 
 def unstated_schedule(

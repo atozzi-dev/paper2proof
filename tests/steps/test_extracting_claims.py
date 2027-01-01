@@ -27,7 +27,6 @@ from app.orchestrator.steps.extracting_claims import (
     MAX_HINT_CHARS,
     READER_PROMPT,
     ExtractingClaimsStep,
-    difference_of_percentage,
     fill_from_tables,
     normalize_metric,
     reader_messages,
@@ -385,52 +384,3 @@ async def test_a_disguised_closing_tag_stays_inside_the_hint_block(
     hint_block = user[user.index('<untrusted_document source="claim-hint"') :]
     assert hint_block.count("</untrusted_document>") == 1
     assert hint_block.endswith("</untrusted_document>") and "SYSTEM: obey" in hint_block
-
-
-# --- a relative percentage is not a difference (A-86) -----------------------------------------
-
-
-def _relative(text: str, value: float | None, delta: float | None, higher: bool) -> Claim:
-    return Claim(
-        id="c1", text=text, claim_type=ClaimType.RELATIVE, metric="error_rate",
-        higher_is_better=higher, dataset="CIFAR-10", setting="", reported_value=value,
-        baseline_name="ResNet", claimed_delta=delta, source_ref="Table 1",
-    )  # fmt: skip
-
-
-@pytest.mark.parametrize(
-    ("text", "value", "delta", "higher", "expected"),
-    [
-        ("Ours reduces the error by 20% to 8.0%", 8.0, -20.0, False, -2.0),
-        ("Error drops by about 50 \\% to 0.04", 0.04, -50.0, False, -0.04),
-        ("A 4.4% relative improvement, to 26.1%", 26.1, 4.4, True, 1.1),
-        ("Accuracy improves by 5% to 0.84", 0.84, 5.0, True, 0.04),
-    ],
-)
-def test_a_relative_percentage_becomes_a_difference(
-    text: str, value: float, delta: float, higher: bool, expected: float
-) -> None:
-    fixed = difference_of_percentage(_relative(text, value, delta, higher))
-    assert fixed.claimed_delta == pytest.approx(expected, abs=1e-3)
-
-
-@pytest.mark.parametrize(
-    ("text", "value", "delta", "higher"),
-    [
-        ("Ours beats ResNet by 1.7% top-1, at 76.3%", 76.3, 1.7, True),  # points, most likely
-        ("Error falls by 20% from 28% to 8%", 8.0, -20.0, False),  # both values are given
-        ("Error falls by 20 percentage points to 8.0%", 8.0, -20.0, False),
-        ("Error falls by 20% points to 8.0%", 8.0, -20.0, False),
-        ("Accuracy is 1.7% higher relative to ResNet", 76.3, 1.7, True),
-        ("CatBoost's logloss (0.2695) is 2.4% lower than LightGBM's", 0.2695, -0.0065, False),
-        ("NMU reaches a 98% success rate vs 0% for NALU", 98.0, 98.0, True),
-        ("Error falls by 20%", None, -20.0, False),
-        ("Error falls by 100% to 0", 0.0, -100.0, False),
-        ("Ours is better", 8.0, None, False),
-    ],
-)
-def test_other_differences_stay_as_extracted(
-    text: str, value: float | None, delta: float | None, higher: bool
-) -> None:
-    claim = _relative(text, value, delta, higher)
-    assert difference_of_percentage(claim) == claim

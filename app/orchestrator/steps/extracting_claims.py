@@ -175,34 +175,6 @@ def fill_from_tables(claim: Claim, table_rows: TableRows) -> Claim:
     return claim
 
 
-_PERCENT = r"(\d+(?:\.\d+)?) ?(?:\\?%|per ?cent\b)(?!age| ?-?points?\b)"
-_BY_PERCENT = re.compile(
-    rf"\bby (?:about |around |roughly |over |up to |~)?{_PERCENT}"
-    rf"|{_PERCENT} (?:relative|lower|higher|fewer|less|more|better|reduction|decrease|increase"
-    r"|improvement)\b",
-    re.IGNORECASE,
-)
-_RELATIVELY = re.compile(r"\brelative(?:ly)?\b(?! to\b)", re.IGNORECASE)
-_NUMBER = re.compile(r"\d+(?:\.\d+)?")
-
-
-def difference_of_percentage(claim: Claim) -> Claim:
-    """A change in percent of the baseline's value, extracted as a difference, becomes one (A-86):
-    "reduces the error by 20% to 8.0%" is -2.0 from 10.0, not -20 from 28. Only where a difference
-    makes no sense: the text says "relative", or the change is larger than the value itself, and
-    the text does not give the baseline that a difference would need."""
-    value, delta, text = claim.reported_value, claim.claimed_delta, claim.text
-    if claim.claim_type is not ClaimType.RELATIVE or not value or not delta or delta <= -100:
-        return claim
-    stated = {float(a or b) for a, b in _BY_PERCENT.findall(text)}
-    if abs(delta) not in stated or abs(value - delta) in map(float, _NUMBER.findall(text)):
-        return claim
-    if not _RELATIVELY.search(text) and abs(delta) <= abs(value):
-        return claim  # "by 1.7%, to 76.3%": points, most likely
-    difference = value - value / (1 + delta / 100)
-    return claim.model_copy(update={"claimed_delta": float(f"{difference:.3g}")})
-
-
 def select(claims: list[Claim], hint: str | None) -> set[str]:
     hinted = []
     if hint:
@@ -311,7 +283,7 @@ class ExtractingClaimsStep:
                 metric=metric,
                 higher_is_better=higher,
             )
-            claims.append(difference_of_percentage(fill_from_tables(claim, table_rows)))
+            claims.append(fill_from_tables(claim, table_rows))
 
         chosen = select(claims, hint)
         await ctx.store.save_claims(ctx.run_id, claims, selected=chosen)

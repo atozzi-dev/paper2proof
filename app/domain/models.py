@@ -232,6 +232,12 @@ class PlanSchedule(_Strict):
     training_length: str | None = Field(default=None, max_length=2000)
     learning_rate: str | None = Field(default=None, max_length=2000)
 
+    @field_validator("training_length", "learning_rate", mode="before")
+    @classmethod
+    def _cut(cls, quote: object) -> object:
+        """A quote that is too long is no reason to refuse the whole plan."""
+        return quote[:2000] if isinstance(quote, str) else quote
+
 
 class Plan(_Strict):
     mode: PlanMode
@@ -246,7 +252,9 @@ class Plan(_Strict):
     notes: list[str] = Field(default_factory=list)
     # Lenient bound: PLANNING keeps the first usable ones (setup_check.MAX_SETUP_ITEMS).
     setup: list[SetupItem] = Field(default_factory=list, max_length=40)
-    schedule: PlanSchedule | None = None  # None: not quoted, or there was no text to check it
+    # None: not quoted, or there was no text to check it. Then left out of what is stored, which
+    # a release from before A-86 can read.
+    schedule: PlanSchedule | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("seeds")
     @classmethod
