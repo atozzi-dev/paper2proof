@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -36,6 +37,7 @@ from app.domain.models import (
     Plan,
     PlanArtifact,
     PlanMode,
+    PlanSchedule,
     Scale,
     StepName,
 )
@@ -55,6 +57,7 @@ from app.orchestrator.budget import PerRunLimits, SpendKind
 from app.orchestrator.context import RunContext
 from app.orchestrator.cost_estimate import EXEC_PLATFORM, EXEC_PRESET, estimate_plan_cost
 from app.orchestrator.fsm import StepResult
+from app.orchestrator.schedule_quotes import checked_schedule
 from app.orchestrator.setup_check import correct_setup, reduced_by
 from app.orchestrator.steps.common import (
     PAPER_EXCERPT_CHARS,
@@ -421,13 +424,11 @@ class PlanningStep:
         await ctx.emit(
             EventType.PLAN_READY,
             {
-                "plan": plan.model_dump(mode="json"),
+                "plan": _shown(plan),
                 "est_cost_usd": artifact.est_cost_usd,
                 "needs_approval": needs_approval,
                 "target": artifact.target.value,
-                "cpu_plan": None
-                if artifact.cpu_plan is None
-                else artifact.cpu_plan.model_dump(mode="json"),
+                "cpu_plan": None if artifact.cpu_plan is None else _shown(artifact.cpu_plan),
                 "est_cost_max_usd": artifact.est_cost_max_usd,
                 "gpu_skipped": artifact.gpu_skipped,
             },
@@ -538,7 +539,14 @@ class PlanningStep:
             plan = await self._fetchable(
                 ctx, self._dataset_check, plan, history, selected, named, minutes
             )
-        return await self._packaged(ctx, plan, inputs.discovery)
+        plan = await self._packaged(ctx, plan, inputs.discovery)
+        text = inputs.paper[1] if inputs.paper is not None else None  # what the Planner read
+        try:
+            schedule = await ctx.run_cpu(checked_schedule, plan.schedule, text, timeout_s=10)
+        except TimeoutError:  # not checked: nothing counts as stated by the paper
+            log.warning("schedule_quotes_check_timed_out")
+            schedule = PlanSchedule()
+        return plan.model_copy(update={"schedule": schedule})
 
     async def _packaged(self, ctx: RunContext, plan: Plan, discovery: Discovery) -> Plan:
         """The plan's packages through the policy, with the authors' package and notes."""
@@ -696,3 +704,9 @@ class _Inputs:
 def _said(plan: Plan) -> Message:
     """The Planner's first plan, as it proposed it, for the retry's conversation."""
     return Message(role="assistant", content=plan.model_dump_json())
+
+
+def _shown(plan: Plan) -> dict[str, Any]:
+    """The plan as the PLAN_READY event has it: without the paper's sentences, which no reader of
+    the event uses and a release from before A-86 refuses."""
+    return plan.model_dump(mode="json", exclude={"schedule"})

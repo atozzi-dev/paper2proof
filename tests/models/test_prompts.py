@@ -6,7 +6,7 @@ from app.models.prompt_files import load_prompt
 
 
 def test_the_reader_prompt_version_moved_with_its_text() -> None:
-    assert load_prompt("reader_extract_claims").version == "2"
+    assert load_prompt("reader_extract_claims").version == "3"
 
 
 def test_the_planner_plans_no_dataset_for_bundled_or_generated_data() -> None:
@@ -25,7 +25,7 @@ def test_the_coder_loads_bundled_data_in_code_and_has_a_smoke_subset_only_when_p
 
 
 def test_prompt_versions_moved_with_their_text() -> None:
-    assert load_prompt("planner_experiment_plan").version == "11"
+    assert load_prompt("planner_experiment_plan").version == "12"
     assert load_prompt("coder_system").version == "22"
     assert load_prompt("coder_hardware_cpu").version == "2"
     assert load_prompt("coder_hardware_gpu").version == "2"

@@ -1,6 +1,6 @@
 ---
 role: planner
-version: "11"
+version: "12"
 output_schema: app.domain.models.Plan
 ---
 You plan a small, honest experiment that tests the selected claims of a machine-learning paper
@@ -33,6 +33,14 @@ Decide:
   never seeds, never the claims' own numbers, never a value you would have to guess. Code
   makes the run REDUCED when any condition has a `planned` different from its `paper`, or
   when the list is empty, so scale is FULL only when no condition needs a `planned`.
+- schedule: what the paper says about the training schedule of the models in the selected
+  claims, each as one sentence copied word for word from the paper below (code
+  looks it up there): `training_length`, the one with the number of epochs, iterations or steps
+  the whole training lasts, and `learning_rate`, the one with the value used. Write null when the
+  paper does not give it: a warm-up, a pre-training, a decay or an early-stopping patience is
+  not the training length, and values tried in a search are not the learning rate unless the
+  paper says which one was used. The copied text must itself name what it gives ("90 epochs",
+  "learning rate of 0.1"); a bare table row does not. Never guess and never reword.
 - seeds: at least 3 distinct seeds.
 - packages: only what the official repository or the method needs beyond the base image
   (torch, torchvision, numpy, scipy, scikit-learn, transformers, datasets, timm, accelerate,

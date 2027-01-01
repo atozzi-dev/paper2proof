@@ -19,6 +19,7 @@ from app.domain.models import (
     PackageReq,
     Plan,
     PlanMode,
+    PlanSchedule,
     Scale,
     SetupItem,
     SetupKind,
@@ -68,6 +69,7 @@ async def _setup(
     datasets: list[DatasetReq] | None = None,
     packages: list[PackageReq] | None = None,
     setup: list[SetupItem] | None = None,
+    schedule: PlanSchedule | None = None,
 ) -> tuple[RunContext, LocalArtifactStore]:
     artifacts = LocalArtifactStore(tmp_path)
     ids = ["c1", "c2"] if two_claims else ["c1"]
@@ -84,6 +86,7 @@ async def _setup(
         datasets=datasets or [],
         packages=packages or [],
         setup=setup or [],
+        schedule=schedule,
     )
     artifacts.put_json(PLAN_KEY, {"plan": plan.model_dump(mode="json"), "est_cost_usd": 0.1})
     artifacts.put_json(REPORT_KEY, {"overlay_sha256": "a" * 64, **(report or {})})

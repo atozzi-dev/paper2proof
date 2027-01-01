@@ -21,7 +21,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
-from app.domain.models import SetupItem, SetupKind, SetupRecord
+from app.domain.models import PlanSchedule, SetupItem, SetupKind, SetupRecord
 from app.orchestrator.script_checks import constants, held_out_line, names_read, parsed
 from app.verdict.calibration import LEARNING_RATE, TRAINING_LENGTH
 
@@ -434,19 +434,27 @@ def held_out_doubt(value: str) -> str:
     return f"{clean(value)[:20]} declared; validation rows are taken out of them"
 
 
-def unstated_schedule(items: Sequence[SetupItem], sources: Mapping[str, str]) -> list[str]:
-    """Which of the training length and the learning rate no condition gives with a number, for a
-    script that trains by gradients (A-85): we chose them. Empty when the paper gives both, or
-    when nothing in the workspace's own code is trained that way."""
+def unstated_schedule(
+    items: Sequence[SetupItem], sources: Mapping[str, str], quoted: PlanSchedule | None = None
+) -> list[str]:
+    """Which of the training length and the learning rate the paper does not give with a number,
+    for a script that trains by gradients (A-85): we chose them. The Planner's checked quotes say
+    it (A-86); without them, the conditions' words do. Empty when the paper gives both, or when
+    nothing in the workspace's own code is trained that way."""
     if not any(_GRADIENTS.search(code) for code in sources.values()):
         return []
     stated = [(clean(i.name).casefold(), clean(i.paper).casefold()) for i in items]
     missing = []
-    if not any(_gives_length(name, paper) for name, paper in stated):
+    if quoted is not None:
+        length, rate = quoted.training_length is not None, quoted.learning_rate is not None
+    else:
+        length = any(_gives_length(name, paper) for name, paper in stated)
+        rate = any(_gives_rate(name, paper) for name, paper in stated)
+    if not length:
         missing.append(TRAINING_LENGTH)
     texts = " ; ".join(f"{name} {paper}" for name, paper in stated)
     line_search = _LBFGS.search(texts) is not None and _OTHER_OPTIMIZER.search(texts) is None
-    if not line_search and not any(_gives_rate(name, paper) for name, paper in stated):
+    if not line_search and not rate:
         missing.append(LEARNING_RATE)
     return missing
 

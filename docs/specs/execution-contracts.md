@@ -394,8 +394,13 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
 - **A training schedule we chose (A-85).** `Plan.setup` holds only what the paper states, so a
   guessed schedule is no difference from it. When a Python file of the workspace trains by
   gradients (`backward`, `autograd`, `torch.func`, `optim`, a `Trainer`), `finish` records in
-  `smoke_result.json` `unstated_schedule`: which of `training length` and `learning rate` no
-  condition gives with a number (L-BFGS needs no learning rate). If any is missing, ANALYZING
+  `smoke_result.json` `unstated_schedule`: which of `training length` and `learning rate` the
+  paper does not give with a number (L-BFGS needs no learning rate). `Plan.schedule` says it
+  (A-86): the Planner copies the paper's sentence for each, or null, and PLANNING keeps a quote
+  only if the text the Planner read has it (letters and digits compared) and it gives a number of
+  epochs, iterations or steps (not of a warm-up, a patience or a pre-training), or a number for
+  the learning rate itself. The quotes are in `plan.json` only, never in the PLAN_READY event. A
+  plan without it, or made without the paper's text, is read by the words of its conditions. If any is missing, ANALYZING
   looks at the comparison models: the baselines of the measured RELATIVE claims whose value the
   paper gives (verdict-engine.md, Baseline calibration). Each is read
   in the unit `finish` declared for it, against a paper value that is in percent when it is above

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from app.domain.events import WarningPayload
-from app.domain.models import DatasetReq, SetupItem, SetupKind, StepName
+from app.domain.models import DatasetReq, PlanSchedule, SetupItem, SetupKind, StepName
 from app.execution.run_storage import FakeRunStorage
 from app.execution.smoke import FakeSmokeExecutor
 from app.models.client import Role
@@ -67,6 +67,7 @@ async def _run(
     smokes: int,
     datasets: list[DatasetReq] | None = None,
     splits: tuple[str, ...] = ("train",),
+    schedule: PlanSchedule | None = None,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     folder = tmp_path / "m" / "coder" / "coder_system"
     folder.mkdir(parents=True)
@@ -78,7 +79,12 @@ async def _run(
     mnist = DatasetReq(kind="hf", id="ylecun/mnist")
     report = {"dataset_schemas": [{**MNIST_SCHEMA, "rows": rows, "split": s} for s in splits]}
     ctx, artifacts = await _setup(
-        store, tmp_path / "a", datasets=datasets or [mnist], report=report, setup=[ROWS]
+        store,
+        tmp_path / "a",
+        datasets=datasets or [mnist],
+        report=report,
+        setup=[ROWS],
+        schedule=schedule,
     )
     models = FakeModelClient(tmp_path / "m")
     smoke = FakeSmokeExecutor([PASS] * smokes)

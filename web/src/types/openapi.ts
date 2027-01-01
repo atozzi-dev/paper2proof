@@ -463,6 +463,7 @@ export interface components {
             /** Packages */
             packages?: components["schemas"]["PackageReq"][];
             scale: components["schemas"]["Scale"];
+            schedule?: components["schemas"]["PlanSchedule"] | null;
             /** Seeds */
             seeds: number[];
             /** Setup */
@@ -487,6 +488,17 @@ export interface components {
             plan: components["schemas"]["Plan"];
             /** @default cpu */
             target: components["schemas"]["ExecTarget"];
+        };
+        /**
+         * PlanSchedule
+         * @description The sentences of the paper that give the training schedule, quoted by the Planner (A-86);
+         *     None when the paper gives none. PLANNING keeps a quote only if the paper has it. Untrusted.
+         */
+        PlanSchedule: {
+            /** Learning Rate */
+            learning_rate?: string | null;
+            /** Training Length */
+            training_length?: string | null;
         };
         /**
          * ReasonCode
