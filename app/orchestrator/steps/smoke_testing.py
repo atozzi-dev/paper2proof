@@ -77,6 +77,7 @@ from app.orchestrator.coder_tools import (
 )
 from app.orchestrator.context import RunContext
 from app.orchestrator.experiment_review import (
+    DEEP_TOKENS,
     Finding,
     Review,
     review_experiment,
@@ -646,6 +647,7 @@ class SmokeTestingStep:
                 run_id=ctx.run_id,
                 step=ctx.step.value,
                 earlier=[Finding.model_validate(f) for f in before],
+                deep=await _room_for_deep_reading(ctx),
             )
 
         late = 0  # turns under the budget's floor with a fix that passed (A-78)
@@ -2050,6 +2052,14 @@ def _difference_of(key: str, baseline_key: str, metrics: dict[str, Any]) -> str 
         if any(math.isclose(value, d, rel_tol=1e-9) for d in (number - base, base - number)):
             return other
     return None
+
+
+async def _room_for_deep_reading(ctx: RunContext) -> bool:
+    """Whether the run keeps FINISH_BELOW of its output tokens even if the reading takes all
+    it may: what comes after it (a fix, the Judge) needs them (A-84)."""
+    cap = float(ctx.limits.per_run.tokens_out)
+    spent = await ctx.budget.run_spend(ctx.run_id, SpendKind.TOKENS_OUT)
+    return cap - spent - DEEP_TOKENS >= FINISH_BELOW * cap
 
 
 async def _budget_left(ctx: RunContext) -> float:

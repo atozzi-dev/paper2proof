@@ -424,7 +424,9 @@ never fails a run; finishing again unchanged goes on.
 - **The review** (`app/orchestrator/experiment_review.py`), after every other check has passed:
   `REVIEWER` and `REVIEWER_DEEP` read the script with the claims, the paper's excerpt, the setup
   and the facts of the machine (rows, columns and the only split on disk, library versions).
-  `REVIEWER` then checks every defect said to invalidate a measured claim, and only those it
+  The deep reading may think for 32,000 tokens and 90 s; past either it has no answer and the
+  other reading stands alone (A-84). It is not asked when it could leave the run under a fifth
+  of its output tokens. `REVIEWER` then checks every defect said to invalidate a measured claim, and only those it
   confirms are kept. The first review's findings go to the Coder once; a changed script is
   reviewed once more, and those findings never go back. What the first review confirmed and the
   Coder left in (its quoted line is still in the script) is checked again in the second review's
