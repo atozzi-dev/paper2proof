@@ -275,31 +275,35 @@ class Reaper:
             for handle, state, _ in await self._jobs.list_jobs("p2p-")
             if not state.is_terminal and (m := _OUR_JOB.fullmatch(handle.name))
         }
-        now = self._clock()
         for name, created in await self._jobs.list_run_buckets():
-            match = _RUN_BUCKET.fullmatch(name)
-            if match is None or now - _aware(created) < BUCKET_MAX_AGE:
-                continue
-            slug = match.group(1)
-            run_id = f"r_{slug}"
-            run = await self._store.get_run(run_id)
-            if run is None or not run.status.is_terminal or slug in live:
-                continue
-            action = "bucket_deleted"
-            if not await self._bundles.exists(run_id):
-                # A completed run had one: its files are then all that is left of it.
-                lost = run.status is RunStatus.COMPLETED
-                if lost or now - _aware(created) < NO_BUNDLE_MAX_AGE:
-                    self._count(actions, "bucket_kept_no_bundle", bucket=name)
-                    continue
-                action = "bucket_deleted_no_bundle"
-            try:
-                await self._jobs.delete_run_bucket(run_id)
-            except Exception:  # still emptying, planted keys...: retried on the next tick
-                log.exception("reaper: bucket %s not deleted", name)
-                self._count(actions, "bucket_delete_failed", bucket=name)
-                continue
-            self._count(actions, action, bucket=name)
+            work = self._reap_bucket(name, created, live, actions)
+            await self._isolated(actions, "buckets", name, work)
+
+    async def _reap_bucket(
+        self, name: str, created: datetime, live: set[str], actions: Counter[str]
+    ) -> None:
+        match = _RUN_BUCKET.fullmatch(name)
+        age = self._clock() - _aware(created)
+        if match is None or age < BUCKET_MAX_AGE or match.group(1) in live:
+            return
+        run_id = f"r_{match.group(1)}"
+        run = await self._store.get_run(run_id)
+        if run is None or not run.status.is_terminal:
+            return
+        action = "bucket_deleted"
+        if not await self._bundles.exists(run_id):
+            # A completed run had one: its files are then all that is left of it.
+            if run.status is RunStatus.COMPLETED or age < NO_BUNDLE_MAX_AGE:
+                self._count(actions, "bucket_kept_no_bundle", bucket=name)
+                return
+            action = "bucket_deleted_no_bundle"
+        try:
+            await self._jobs.delete_run_bucket(run_id)
+        except Exception:  # still emptying, planted keys...: retried on the next tick
+            log.exception("reaper: bucket %s not deleted", name)
+            self._count(actions, "bucket_delete_failed", bucket=name)
+            return
+        self._count(actions, action, bucket=name)
 
     # --- package cache -------------------------------------------------------------------------
 

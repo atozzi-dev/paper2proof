@@ -476,6 +476,24 @@ async def test_an_old_bucket_of_an_active_or_unknown_run_is_kept(world: World) -
     assert world.backend.buckets == {bucket_name(RUN), bucket_name(RUN2)}
 
 
+async def test_one_unreadable_bundle_does_not_stop_the_other_buckets(world: World) -> None:
+    for run_id in (RUN, RUN2):
+        await world.run(run_id, RunStatus.COMPLETED)
+        await world.bundles.put(run_id, b"bundle")
+        add_bucket(world.backend, run_id, NOW - timedelta(days=2))
+    real_exists = world.bundles.exists
+
+    async def unreadable_first(run_id: str) -> bool:
+        if run_id == RUN:
+            raise RuntimeError("SlowDown")
+        return await real_exists(run_id)
+
+    world.bundles.exists = unreadable_first  # type: ignore[method-assign]
+    actions = await world.reaper.tick()
+    assert actions["error"] == 1 and actions["bucket_deleted"] == 1
+    assert world.backend.buckets == {bucket_name(RUN)}
+
+
 # --- package cache ------------------------------------------------------------------------------
 
 

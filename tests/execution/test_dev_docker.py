@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 
 from app.execution import dev_docker
-from app.execution.backend import JobHandle, JobKind, JobSpec, JobState, VolumeMount
+from app.execution.backend import (
+    JobHandle,
+    JobKind,
+    JobSpec,
+    JobState,
+    JobStatusUnavailable,
+    VolumeMount,
+)
 from app.execution.dev_docker import DevDockerBackend, LocalRunStorage, local_image
 from app.execution.local_trusted import LocalTrustedRefused, PaperRef
 
@@ -31,10 +38,17 @@ class Docker:
         self.calls: list[list[str]] = []
         self.containers: dict[str, dict[str, object]] = {}
         self.kill_fails = False
+        self.start_fails = False
+        self.silent: set[str] = set()  # docker commands the daemon does not answer
 
     async def __call__(self, argv: Sequence[str], timeout_s: float) -> tuple[int, str, str]:
         argv = list(argv)
         self.calls.append(argv)
+        if argv[1] in self.silent:
+            return 1, "", "Cannot connect to the Docker daemon"
+        if argv[1] == "rm":
+            self.containers.pop(argv[-1], None)
+            return 0, argv[-1], ""
         if argv[1] == "run":
             name = next(a.split("=", 1)[1] for a in argv if a.startswith("--name="))
             labels = dict(
@@ -48,6 +62,9 @@ class Docker:
                 "Config": {"Labels": labels, "Image": argv[-1]},  # the reference as given
                 "State": {"Status": "running", "ExitCode": 0, "StartedAt": _now()},
             }
+            if self.start_fails:
+                self.state(name, Status="created")
+                return 125, "", "network not found"
             return 0, "cid-" + name + "\n", ""
         if argv[1] == "inspect":
             if argv[-1] not in self.containers:
@@ -641,6 +658,84 @@ async def test_a_canary_hash_under_another_arxiv_id_gets_no_job(tmp_path: Path) 
     with pytest.raises(LocalTrustedRefused, match="canary"):
         await _backend(tmp_path, docker, arxiv_id="2106.09685").submit(_spec())
     assert not [c for c in docker.calls if c[1] == "run"]
+
+
+# --- nothing of a run is left behind unseen (A-87) ----------------------------------------------
+
+
+async def _run_with_a_job(tmp_path: Path, docker: Docker) -> tuple[DevDockerBackend, Path, Path]:
+    backend = _backend(tmp_path, docker)
+    await backend.ensure_run_bucket(RUN)
+    await backend.submit(_spec())
+    bucket = tmp_path / "buckets" / f"p2p-run-{SLUG}"
+    return backend, bucket, tmp_path / "jobs" / f"p2p-exec-{SLUG}-1"
+
+
+@pytest.mark.parametrize("command", ["ps", "inspect", "rm"])
+async def test_a_run_whose_container_cannot_be_removed_is_tried_again(
+    tmp_path: Path, command: str
+) -> None:
+    """The reaper finds a run by its bucket: gone first, the rest would stay unseen forever."""
+    docker = Docker()
+    backend, bucket, job = await _run_with_a_job(tmp_path, docker)
+    docker.silent = {command}
+    with pytest.raises((RuntimeError, JobStatusUnavailable)):
+        await backend.delete_run_bucket(RUN)
+    assert bucket.is_dir() and job.is_dir()
+    docker.silent = set()
+    await backend.delete_run_bucket(RUN)
+    assert not bucket.exists() and not job.exists() and docker.containers == {}
+
+
+@pytest.mark.parametrize("locked", ["jobs", "buckets"])
+async def test_files_that_cannot_be_deleted_are_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locked: str
+) -> None:
+    backend, bucket, _ = await _run_with_a_job(tmp_path, Docker())
+    real = dev_docker.shutil.rmtree
+
+    def rmtree(path: Path, ignore_errors: bool = False) -> None:
+        if Path(path).parent.name != locked:
+            real(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(dev_docker.shutil, "rmtree", rmtree)
+    with pytest.raises(RuntimeError, match="not removed"):
+        await backend.delete_run_bucket(RUN)
+    assert bucket.is_dir()
+
+
+async def test_docker_not_answering_is_not_an_empty_list(tmp_path: Path) -> None:
+    docker = Docker()
+    docker.silent = {"ps"}
+    with pytest.raises(JobStatusUnavailable, match="docker"):
+        await _backend(tmp_path, docker).list_jobs("p2p-")
+
+
+async def test_a_container_that_never_started_is_removed(tmp_path: Path) -> None:
+    """Left as it is, it reads as a live job for ever: no clean-up runs while there is one."""
+    docker = Docker()
+    docker.start_fails = True
+    backend = _backend(tmp_path, docker)
+    with pytest.raises(RuntimeError, match="network not found"):
+        await backend.submit(_spec(JobKind.PROVISION))
+    assert docker.containers == {}
+
+
+async def test_a_refused_name_never_removes_the_running_container(tmp_path: Path) -> None:
+    docker = Docker()
+    backend = _backend(tmp_path, docker)
+    await backend.submit(_spec())
+    await backend._remove_unstarted(f"p2p-exec-{SLUG}-1")
+    assert len(docker.containers) == 1
+
+
+async def test_cancelling_a_container_that_never_started_removes_it(tmp_path: Path) -> None:
+    docker = Docker()
+    backend = _backend(tmp_path, docker)
+    handle = await backend.submit(_spec())
+    docker.state(handle.name, Status="created")
+    await backend.cancel(handle)
+    assert docker.containers == {}
 
 
 # --- package cache (A-87) ----------------------------------------------------------------------
