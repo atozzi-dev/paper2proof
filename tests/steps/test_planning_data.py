@@ -486,6 +486,7 @@ async def test_a_claim_that_stays_keeps_both_its_splits(store: Store, tmp_path: 
         ("Wine Quality", {"red": 1599, "white": 4898}, []),  # which one? the Planner is asked
         ("Wine Quality", {"red": 1599, "train": 6497}, ["train"]),
         ("Wine Quality", {"all": 6497}, ["all"]),
+        ("Wine Quality test set", {"train": 5000, "test": 1497}, ["train"]),
     ],
 )
 def test_the_split_of_a_dataset_named_but_not_planned(
@@ -531,3 +532,24 @@ async def test_a_free_place_goes_to_the_claim_whose_data_was_found(
     )
     plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, {"c1"}, search)
     assert plan.claim_ids == ["c8"]
+
+
+@pytest.mark.parametrize(
+    ("second", "kept"), [("test", ["train"]), ("validation", ["train", "validation"])]
+)
+async def test_the_training_split_stays_when_the_second_plan_lists_another(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second: str, kept: list[str]
+) -> None:
+    async def no_test(datasets: list[DatasetReq], run_cpu: RunCpu) -> DatasetReport:
+        lost = [d for d in datasets if d.split == "test"]
+        problems = [DatasetProblem(id=d.id, split=d.split, reason="no files") for d in lost]
+        left = [d for d in datasets if d not in lost]
+        return DatasetReport(kept=left, dropped=problems, unchecked=[])
+
+    monkeypatch.setitem(globals(), "_check", no_test)
+    models = _Planner(
+        _answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id), _hf(CONCRETE.id, "test")]),
+        _answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id, second)]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, {"c2"}, _Search({}))
+    assert plan.claim_ids == ["c2"] and [d.split for d in plan.datasets] == kept

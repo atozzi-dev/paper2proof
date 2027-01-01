@@ -743,7 +743,9 @@ class PlanningStep:
                 said |= {
                     c: said_first[c] for c in stay if c in said_first and not _gives_up(said, c)
                 }
-                broken = {d.id.lower() for d in before} & listed  # a split of it: planned anew
+                # a dataset with a split missing is planned anew when its training split is listed
+                anew = {d.id.lower() for d in retried.datasets if _split(d) == DEFAULT_SPLIT}
+                broken = {d.id.lower() for d in before} & anew
                 whole = [d for d in report.kept if d.id.lower() not in broken]
                 ready = {  # their data was found: first in line for a free place
                     c.id: _has_known_data(c)

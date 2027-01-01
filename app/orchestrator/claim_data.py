@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from pydantic import Field, field_validator
 
+from app.discovery.hf_datasets import USUAL_SPLITS
 from app.discovery.hf_search import Candidate
 from app.discovery.known_datasets import KnownDataset, comes_with_code
 from app.domain.discovery import DEFAULT_SPLIT, HF_DATASET_ID
@@ -60,7 +61,8 @@ def _split_of(ident: str, claim: Claim, found: Found) -> str | None:
         if candidate.id.lower() == ident.lower():
             splits = [*candidate.splits]
             words = re.findall(r"\w+", claim.dataset[:200].lower())
-            in_name = [s for s in splits if s.lower() in words]
+            # "the test set" says what the paper reports on, not what to train on
+            in_name = [s for s in splits if s.lower() in words and s not in USUAL_SPLITS]
             if len(in_name) == 1:
                 return in_name[0]
             if DEFAULT_SPLIT in splits:
