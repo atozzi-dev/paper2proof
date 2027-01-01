@@ -175,11 +175,16 @@ def fill_from_tables(claim: Claim, table_rows: TableRows) -> Claim:
     return claim
 
 
+def hinted_claims(claims: list[Claim], hint: str | None) -> list[str]:
+    """The claims the user's hint points at; none for one that only says where to look."""
+    if not hint:
+        return []
+    needle = hint.lower()
+    return [c.id for c in claims if needle in c.text.lower() or needle == c.id.lower()]
+
+
 def select(claims: list[Claim], hint: str | None) -> set[str]:
-    hinted = []
-    if hint:
-        needle = hint.lower()
-        hinted = [c.id for c in claims if needle in c.text.lower() or needle == c.id.lower()]
+    hinted = hinted_claims(claims, hint)
     ranked = sorted(claims, key=lambda c: -_score(c))  # stable: ties keep the paper's order
     chosen = list(dict.fromkeys([*hinted, *(c.id for c in ranked)]))
     return set(chosen[:SELECTED])
