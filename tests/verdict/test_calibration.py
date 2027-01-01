@@ -146,6 +146,19 @@ def test_a_fraction_is_read_as_the_percent_the_paper_gives() -> None:
         ("accuracy 0.94 against 0.92", True, 0.94, 0.02, "fraction", 0.95, "reached"),
         ("accuracy 0.94 against 0.92", True, 0.94, 0.02, "fraction", 0.70, "below"),
         ("74 errors against 146", False, 74, -72, "raw", 20, "unknown"),
+        # a rate declared raw, and a percent sign that belongs to another number
+        ("error 1.4 against 1.6", False, 1.4, -0.2, "raw", 0.90, "unknown"),
+        ("error 1.4 against 1.6", False, 1.4, -0.2, "raw", 1.5, "reached"),
+        (
+            "with 10% of the labels, 0.70 against 0.68",
+            True,
+            0.70,
+            0.02,
+            "fraction",
+            0.01,
+            "unknown",
+        ),
+        ("0.4% error against 0.5%", False, 0.4, -0.1, "fraction", 0.003, "reached"),
     ],
 )
 def test_a_value_in_another_unit_is_no_proof_of_training(

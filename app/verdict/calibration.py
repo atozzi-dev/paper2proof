@@ -99,25 +99,26 @@ def _reached(claim: Claim, analysed: ClaimAnalysis, unit: str, cfg: VerdictConfi
     if unit not in ("raw", "fraction", "percent"):
         return None
     marked = _PERCENT.search(claim.text) is not None
+    large = max(abs(paper), abs(claim.reported_value or 0.0)) > 1
     value = mean
-    in_percent: float | None = None  # `in_percent`: when the paper's value may be in percent too
+    other: float | None = None  # the value in the unit the paper's may be in instead
     if unit == "raw":
         if marked:  # the paper gives a rate, the script something else
             return None
+        other = 100 * mean if large and abs(mean) <= 1 else None  # a rate declared raw
     else:
         percent = mean * 100 if unit == "fraction" else mean
-        if marked or max(abs(paper), abs(claim.reported_value or 0.0)) > 1:
-            value = percent
-        else:
-            value, in_percent = percent / 100, percent
+        value = percent if marked or large else percent / 100
+        if not large:  # the percent sign may belong to another number of the text
+            other = percent / 100 if marked else percent
     band = calibration_band(paper, claim, cfg)
     if abs(value - paper) <= band:
         return True
     sign = 1.0 if claim.higher_is_better else -1.0
     if sign * value < sign * paper:
         return False
-    # Better than the paper's: in the other reading too, when the paper's unit is not written.
-    if in_percent is not None and sign * in_percent < sign * paper - band:
+    # Better than the paper's: it has to be in the other reading too.
+    if other is not None and sign * other < sign * paper - band:
         return None
     return True if value * paper > 0 and not implausible_gap(value, paper, k) else None
 
