@@ -121,6 +121,8 @@ the count; at least `min_seeds` always run, and such a script could as well writ
 v = reported_value
 w = max(2 * (reported_std or 0), cfg.tol_rel * abs(v), cfg.tol_abs.get(metric, cfg.default_tol_abs))
 if scale == REDUCED:            return INCONCLUSIVE(REDUCED_SCALE_ABSOLUTE)   # numbers still returned
+if |v| > w and every measurement == 0:
+                                return INCONCLUSIVE(IMPLAUSIBLE_GAP)          # A-89, below
 if mean >= v - w:               return REPRODUCED
 if implausible_gap(mean, v):    return INCONCLUSIVE(IMPLAUSIBLE_GAP)          # numbers still returned
 if ci_high < v - w:             return NOT_REPRODUCED
@@ -158,7 +160,14 @@ alignment could not fix). Such a gap is evidence about the experiment, not about
 - **RELATIVE claims are never judged on their delta**: a planted reversal legitimately
   differs from the claimed delta by several times (and usually has the opposite sign). They
   have their own rule on the method's own value (below).
-- **Opposite signs, or a zero mean or paper value**: no ratio, no change.
+- **Opposite signs, or a zero mean or paper value**: no ratio, no change, except for the next rule.
+- **Exactly zero at every seed (A-89)**, where the paper's value is further from 0 than the
+  tolerance: a script that counted nothing (an empty test set) reports 0 errors, better than any
+  paper, or an accuracy of 0, worse than any. INCONCLUSIVE in both directions: neither praise nor
+  an accusation. It is the one exception to P3, and a real perfect result is not called a
+  reproduction either. Zero at some seeds only is judged as usual. For a RELATIVE claim it is the
+  method's own value that counts, where the paper gives one, at the scales of its own gap rule.
+  Off with `implausible_ratio = None`.
 
 Known limit: a mismatch whose numbers happen to be close is not caught. A claim of 74 test
 errors (a count) measured as an 89% error rate has a ratio of 1.2 and stays NOT_REPRODUCED.
@@ -417,7 +426,7 @@ Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`)
 
 - **P1 (no false accusation at reduced scale):** for any claim and any REDUCED measurements, `kind != NOT_REPRODUCED`.
 - **P2 (variance monotonicity):** if `decide(c, m)` is INCONCLUSIVE/HIGH_VARIANCE, then spreading the same values further apart around the same mean never yields NOT_REPRODUCED.
-- **P3 (better is never worse):** for ABSOLUTE FULL, adding a constant `ε > 0` to every measurement never changes REPRODUCED into anything else.
+- **P3 (better is never worse):** for ABSOLUTE FULL, adding a constant `ε > 0` to every measurement never changes REPRODUCED into anything else, unless every measurement becomes exactly 0 (A-89).
 - **P4 (direction symmetry):** negating every measurement, every baseline measurement, `reported_value` and `claimed_delta`, and flipping `higher_is_better`, yields the same `kind`.
 - **P5 (purity):** two calls with equal inputs return equal outputs.
 - **P6:** `reason is not None` if and only if `kind == INCONCLUSIVE`.
@@ -428,7 +437,7 @@ Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`)
   `implausible_ratio = None` (the rule disabled), a verdict either is unchanged or, at full
   scale with the measured mean far off `reported_value`, is now INCONCLUSIVE/IMPLAUSIBLE_GAP
   with the same numbers; for an ABSOLUTE claim it was NOT_REPRODUCED or
-  INCONCLUSIVE/HIGH_VARIANCE. (Ties excepted: their gap applies at any scale.)
+  INCONCLUSIVE/HIGH_VARIANCE, or REPRODUCED with exactly 0 at every seed (A-89; such a mean counts as far off). (Ties excepted: their gap applies at any scale.)
 - **P10 (no accusation from a baseline below the paper's):** for any RELATIVE claim at
   full scale with `reported_value` and `claimed_delta`, whose baseline mean is worse than
   the paper's baseline beyond the band and not within the band at a factor of 100 either
@@ -448,3 +457,6 @@ Property-based tests with Hypothesis (`tests/verdict/test_engine_properties.py`)
   reproduced only when the method is measured worse than its baseline.
 - **P15 (the paper's own numbers reproduce it):** a method and a baseline measured at the paper's
   values (small spread across seeds) give REPRODUCED, or REPRODUCED_AT_REDUCED_SCALE, for a gain and for a loss.
+
+- **P15 (nothing measured is no evidence, A-89):** at full scale, exactly 0 at every seed where
+  the paper's value is further from 0 than the tolerance is INCONCLUSIVE, whatever the direction.
