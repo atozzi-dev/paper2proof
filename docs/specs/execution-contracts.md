@@ -268,7 +268,8 @@ claim and a RELATIVE one about the same method).
 order, then the smallest unused integers, each from 0 to 2**31 - 1 (what numpy, torch and
 `random` all take; the schema, the model and the runner refuse more). `min_seeds` and `target_seconds` (A-46, both or
 neither) set the time rule of §7 step 3: `min_seeds` is the verdict's minimum (3, at most
-`len(seeds)`), `target_seconds` is `per_run.seed_target_s` (1500, the whole of a CPU job: A-102; 600 before). A manifest without them (one
+`len(seeds)`), `target_seconds` is `per_run.seed_target_s` (1500: A-102; 600 before), but at least 100 s before the
+end of the budget, or a last seed that starts just in time would be marked as cut. A manifest without them (one
 written before A-46) runs every seed within `budget_seconds`, as before, and is written without
 the two keys, so a runner image from before A-46 never sees them.
 
@@ -319,6 +320,12 @@ inference cap is left (`"budget"`). Every check of `finish` applies; a refused o
 free until its next smoke run, and so does a restart of the step. Forced by `"passes"`, a finish
 with unmeasured claims is refused. `smoke_result.json` keeps `finish_forced` and `loss_broadcast`,
 and the timeline shows the warning `FINISH_FORCED`.
+
+**Names (A-104).** `run_smoke` is refused, and no smoke run is spent, on a script that reads a
+name nothing in its file defines, or that writes a column's name without all its spaces (a name
+may end with one). The Coder is told the line and the name. Columns with such a name are listed to
+it in quotes. A script that reads names in ways the code cannot follow (`globals()`, `import *`),
+or that cleans the names it reads, is left alone.
 
 **No circles (A-78).** `run_smoke` is refused, and no smoke run is spent, on a workspace that
 already failed with the same script and arguments, at any earlier smoke run and not only the last;

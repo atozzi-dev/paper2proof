@@ -91,10 +91,12 @@ from app.orchestrator.fsm import StepResult
 from app.orchestrator.paper_numbers import results_in_code
 from app.orchestrator.script_checks import (
     hand_written_gradients,
+    misspaced_column,
     object_dtype_tests,
     shared_deadline,
     softmax_twice,
     splits_not_apart,
+    undefined_name,
 )
 from app.orchestrator.setup_check import (
     Declared,
@@ -398,7 +400,7 @@ class SmokeTestingStep:
             )
         return snapshot
 
-    async def _archives(self, ctx: RunContext) -> tuple[ArchiveDigests, list[str]]:
+    async def _archives(self, ctx: RunContext, plan: Plan) -> tuple[ArchiveDigests, list[str]]:
         """Digests of what smoke jobs extract, from the validated provision report artifact,
         and the folders the subset goes to (A-50): every dataset's (A-101), or the first one
         fetched, from a provisioner that cuts the subset from the plan's first dataset."""
@@ -433,6 +435,9 @@ class SmokeTestingStep:
             isinstance(f, str) and re.fullmatch(ARCHIVE_NAME_PATTERN, f) for f in folders
         ):
             raise failed  # a subset with no folder would sit where the script cannot find it
+        planned = {dataset_folder(d.id) for d in plan.datasets}
+        if report.get("smoke_all") is True and sorted(folders) != sorted(planned):
+            raise failed  # the smoke runner would refuse every run
         return archives, folders
 
     async def _schemas(self, ctx: RunContext) -> tuple[list[dict[str, Any]], bool]:
@@ -621,7 +626,7 @@ class SmokeTestingStep:
         if fallback:  # now: a script kept for the GPU plan must never run on this one
             await self._put(f"runs/{ctx.run_id}/workspace.json", state.dump(ws))
         max_runs = ctx.limits.per_run.fix_iterations
-        executor = self._smoke(ctx, *await self._archives(ctx))
+        executor = self._smoke(ctx, *await self._archives(ctx, plan))
         env: str | None = None
         paper = await ingested_paper(ctx, self._artifacts)
         excerpt = (
@@ -801,6 +806,7 @@ class SmokeTestingStep:
                                 args,
                                 splits=planned_splits(plan.datasets),
                                 claims=[claim for claim, _ in claims],
+                                columns=[c["name"] for s in schemas for c in s["columns"]],
                             )
                         finally:  # a refusal's counters too: a full disk survives a restart
                             await save()
@@ -887,6 +893,7 @@ class SmokeTestingStep:
         *,
         splits: Mapping[str, Sequence[str]],
         claims: Sequence[Claim] = (),
+        columns: Sequence[str] = (),
     ) -> str:
         script = args.script.removeprefix("workspace/")
         extra = check_user_args(args.args)
@@ -921,7 +928,7 @@ class SmokeTestingStep:
             raise ToolError(state.refused[1])
         await self._check_results(ctx, ws, state, claims)  # never in state.refused: it may ask once
         try:
-            await self._check_workspace(ctx, ws, bool(splits))
+            await self._check_workspace(ctx, ws, bool(splits), columns)
         except ToolError as err:
             state.refused = (sha, str(err))
             raise
@@ -1158,7 +1165,9 @@ class SmokeTestingStep:
                 "unchanged (no smoke run was spent)"
             )
 
-    async def _check_workspace(self, ctx: RunContext, ws: Workspace, datasets: bool) -> None:
+    async def _check_workspace(
+        self, ctx: RunContext, ws: Workspace, datasets: bool, columns: Sequence[str] = ()
+    ) -> None:
         """Mistakes refused before the sandbox: no smoke run is spent on them."""
         launched = await ctx.run_cpu(launches_processes, ws.files)
         if launched is not None:
@@ -1177,6 +1186,25 @@ class SmokeTestingStep:
                 "it for the split, the model's initialization and the data order. The runner "
                 "runs the script once per seed: never loop over seeds inside it (no smoke run "
                 "was spent)"
+            )
+        # A-104 (MC Dropout, 2027-01-02): 8 of its 10 smoke runs went on names
+        undefined = misspaced = None
+        with contextlib.suppress(TimeoutError):  # checks, never a reason to fail the run
+            undefined = await ctx.run_cpu(undefined_name, ws.files, timeout_s=10)
+            misspaced = await ctx.run_cpu(misspaced_column, ws.files, columns, timeout_s=10)
+        if undefined is not None:
+            raise ToolError(
+                f"workspace/{undefined[0]}:{undefined[1]} reads the name {undefined[2][:80]}, "
+                "which nothing in the file defines: define it, or use the name you meant. Look "
+                "for the same mistake in the rest of the script (no smoke run was spent)"
+            )
+        if misspaced is not None:
+            raise ToolError(
+                f"workspace/{misspaced[0]}:{misspaced[1]} names a column without all its spaces. "
+                f"Its name in the data is {misspaced[2]!r} (the quotes are not part of it). "
+                "Write it exactly so, or right after reading the data use df.columns = "
+                "[' '.join(c.split()) for c in df.columns] and names with single spaces (no "
+                "smoke run was spent)"
             )
         named = None
         if datasets:
@@ -2065,6 +2093,13 @@ def _folder_of(schema: Mapping[str, Any]) -> str:
     return "/".join(filter(None, (schema["name"], schema.get("split"))))
 
 
+def _column_name(name: str) -> str:
+    """As listed for the Coder: a space at an end, or two in a row, cannot be seen (A-104)."""
+    if name == " ".join(name.split()):
+        return name
+    return f"{name!r} (the spaces are part of the name, the quotes are not)"
+
+
 def _data_schemas(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
     """The planned datasets' columns, as untrusted text (they come from the files), then how to
     read them, written here (A-69). Production, 2026-12-29: Distillation spent its 8 smoke runs
@@ -2087,7 +2122,8 @@ def _data_schemas(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
             images = images or column["type"].startswith(_IMAGE_TYPE)
             values = column["smoke_values"]
             lines.append(
-                f"- {column['name']}: {column['type']}, for example {column['sample']}"
+                f"- {_column_name(column['name'])}: {column['type']}, "
+                f"for example {column['sample']}"
                 + (f"; {values} different values with --smoke" if values is not None else "")
             )
         if (more := schema["columns_total"] - len(schema["columns"])) > 0:

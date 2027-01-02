@@ -1038,6 +1038,17 @@ async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path)
             "datasets": ["org__a", "../x"],
             "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
         },
+        *(  # not the plan's datasets (here none): the runner would refuse each smoke run
+            {
+                "overlay_sha256": "a" * 64,
+                "repo_sha256": None,
+                "smoke": True,
+                "smoke_all": True,
+                "datasets": names,
+                "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+            }
+            for names in (["org__a", "org__a"], ["org__a"], ["org__a", "org__b"])
+        ),
     ],
     ids=[
         "repo-without-digest",
@@ -1048,6 +1059,9 @@ async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path)
         "dataset-number",
         "dataset-slash",
         "second-dataset-dotdot",
+        "every-twice",
+        "every-one",
+        "every-not-planned",
     ],
 )
 async def test_a_report_missing_a_digest_fails_closed(
@@ -1857,6 +1871,45 @@ async def test_a_debug_script_costs_no_smoke_run(store: Store, tmp_path: Path) -
     assert [argv[1] for _, argv, _ in smoke.runs] == ["train.py"]
     passed = _tool_results(models)[3]
     assert "smoke runs left: 13 of 14" in passed  # the refusal spent nothing
+
+
+async def test_a_column_without_its_last_space_costs_no_smoke_run(
+    store: Store, tmp_path: Path
+) -> None:
+    """MC Dropout (1506.02142, 2027-01-02) spent most of its smoke runs around such a name."""
+    name = {**MNIST_SCHEMA["columns"][1], "name": "Strength (MPa) "}
+    plain = {**name, "name": "age"}
+    table = {**MNIST_SCHEMA, "columns": [plain, name], "columns_total": 2}
+    report = {
+        "overlay_sha256": "a" * 64,
+        "repo_sha256": None,
+        "datasets": ["ylecun__mnist"],
+        "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+        "dataset_schemas": [table],
+    }
+    mnist = [DatasetReq(kind="hf", id="ylecun/mnist")]
+    ctx, artifacts = await _setup(store, tmp_path, datasets=mnist, report=report)
+    smoke = FakeSmokeExecutor([PASS])
+    step, models = _step("smoke_misspaced_column", artifacts, smoke, FakeRunStorage())
+    assert (await step.run(ctx)).next is StepName.EXECUTING
+    refused = _tool_results(models)[1]
+    assert refused.startswith("ERROR: workspace/train.py:7") and "'Strength (MPa) '" in refused
+    assert "no smoke run was spent" in refused
+    assert len(smoke.runs) == 1
+    task = str(models.requests[0][1][1].content)
+    assert "- 'Strength (MPa) ' (the spaces are part of the name, the quotes are not): " in task
+    assert "- age: int64" in task
+
+
+async def test_a_name_nothing_defines_costs_no_smoke_run(store: Store, tmp_path: Path) -> None:
+    ctx, artifacts = await _setup(store, tmp_path)
+    smoke = FakeSmokeExecutor([PASS])
+    step, models = _step("smoke_undefined_name", artifacts, smoke, FakeRunStorage())
+    assert (await step.run(ctx)).next is StepName.EXECUTING
+    refused = _tool_results(models)[1]
+    assert refused.startswith("ERROR: workspace/train.py:6 reads the name target")
+    assert "no smoke run was spent" in refused
+    assert len(smoke.runs) == 1
 
 
 async def test_reading_the_smoke_subset_costs_no_smoke_run(store: Store, tmp_path: Path) -> None:
