@@ -90,6 +90,7 @@ async def _setup(
     smoke_request: list[str] | None = None,
     official: bool = True,
     mode: PlanMode = PlanMode.REPO_FIRST,
+    datasets: list[DatasetReq] | None = None,
 ) -> tuple[RunContext, LocalArtifactStore]:
     artifacts = LocalArtifactStore(tmp_path)
     plan = Plan(
@@ -99,7 +100,7 @@ async def _setup(
         scale=Scale.REDUCED,
         seeds=[0, 1, 2],
         packages=[PackageReq(name=n) for n in packages],
-        datasets=[],
+        datasets=datasets or [],
         gpu_minutes_est=10,
     )
     artifacts.put_json(PLAN_KEY, {"plan": plan.model_dump(mode="json"), "est_cost_usd": 0.2})
@@ -870,6 +871,29 @@ async def test_the_repository_snapshot_digest_is_kept(store: Store, tmp_path: Pa
     result = await _step(store, artifacts, storage, FakeClock()).run(ctx)
     assert result.output_ref is not None
     assert artifacts.get_json(result.output_ref)["repo_files_sha256"] == "d" * 64
+
+
+@pytest.mark.parametrize("ids", [["org/a"], ["org/a", "org/b"]])
+async def test_a_subset_of_every_dataset_is_asked_for(
+    store: Store, tmp_path: Path, ids: list[str]
+) -> None:
+    """A-101: a provisioner from before it ignores `all` and cuts the first one's."""
+    datasets = [DatasetReq(kind="hf", id=i) for i in ids]
+    ctx, artifacts = await _setup(store, tmp_path, packages=[], datasets=datasets)
+    storage = FakeRunStorage()
+    jobs = FakeJobBackend(on_submit=_writes_report(storage, fetch=_archives_of(ids)))
+    ctx = RunContext(**{**ctx.__dict__, "jobs": jobs})
+    await _step(store, artifacts, storage, FakeClock()).run(ctx)
+    subset = _manifest(ctx, JobKind.FETCH)["smoke_subset"]
+    assert subset == {"dataset": "org/a", "rows": 512, **({"all": True} if len(ids) > 1 else {})}
+    stored = artifacts.get_json(f"runs/{RUN}/provision_report.json")
+    assert stored["smoke_all"] is (len(ids) > 1)
+
+
+def _archives_of(ids: list[str]) -> dict[str, Any]:
+    names = [i.replace("/", "__") for i in ids]
+    archives = [{"name": n, "sha256": "f" * 64} for n in [*names, "smoke"]]
+    return {"datasets": names, "data_archives": archives, "smoke_all": len(ids) > 1}
 
 
 async def test_archive_digests_are_kept_and_validated(store: Store, tmp_path: Path) -> None:

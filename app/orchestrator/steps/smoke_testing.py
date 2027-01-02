@@ -353,7 +353,7 @@ class SmokeTestingStep:
         models: ModelClient,
         artifacts: ArtifactStore,
         storage: RunStorage,
-        smoke: Callable[[RunContext, ArchiveDigests, str | None], SmokeExecutor],
+        smoke: Callable[[RunContext, ArchiveDigests, list[str]], SmokeExecutor],
         *,
         tavily: TavilyClient | None = None,
         smoke_timeout_s: int = SMOKE_TIMEOUT_S,
@@ -398,10 +398,10 @@ class SmokeTestingStep:
             )
         return snapshot
 
-    async def _archives(self, ctx: RunContext) -> tuple[ArchiveDigests, str | None]:
+    async def _archives(self, ctx: RunContext) -> tuple[ArchiveDigests, list[str]]:
         """Digests of what smoke jobs extract, from the validated provision report artifact,
-        and the folder the subset goes to (A-50): its dataset's, the first one fetched
-        (provisioning cuts the subset from the plan's first dataset, and fetches in order)."""
+        and the folders the subset goes to (A-50): every dataset's (A-101), or the first one
+        fetched, from a provisioner that cuts the subset from the plan's first dataset."""
         report = await self._json(await output_of(ctx, StepName.PROVISIONING))
         report = report if isinstance(report, dict) else {}
         smoke = [
@@ -425,19 +425,24 @@ class SmokeTestingStep:
         if report.get("smoke") is True and not archives.data:
             raise failed
         if not archives.data:
-            return archives, None
+            return archives, []
         datasets = report.get("datasets")
-        folder = datasets[0] if isinstance(datasets, list) and datasets else None
-        if not isinstance(folder, str) or not re.fullmatch(ARCHIVE_NAME_PATTERN, folder):
+        folders = datasets if isinstance(datasets, list) else []
+        folders = folders if report.get("smoke_all") is True else folders[:1]
+        if not folders or not all(
+            isinstance(f, str) and re.fullmatch(ARCHIVE_NAME_PATTERN, f) for f in folders
+        ):
             raise failed  # a subset with no folder would sit where the script cannot find it
-        return archives, folder
+        return archives, folders
 
-    async def _schemas(self, ctx: RunContext) -> list[dict[str, Any]]:
+    async def _schemas(self, ctx: RunContext) -> tuple[list[dict[str, Any]], bool]:
         """What the fetched datasets look like (A-69), as provisioning validated it; empty for a
-        run provisioned before A-69."""
+        run provisioned before A-69. Then whether every one has rows in smoke runs (A-101)."""
         report = await self._json(await output_of(ctx, StepName.PROVISIONING))
-        schemas = report.get("dataset_schemas") if isinstance(report, dict) else None
-        return list(schemas) if isinstance(schemas, list) else []
+        report = report if isinstance(report, dict) else {}
+        schemas = report.get("dataset_schemas")
+        smoke_all = report.get("smoke_all") is True
+        return list(schemas) if isinstance(schemas, list) else [], smoke_all
 
     async def _state(self, ctx: RunContext) -> _State:
         try:
@@ -479,6 +484,7 @@ class SmokeTestingStep:
         fallback: bool = False,
         cpu_parallel: int = 1,
         schemas: Sequence[dict[str, Any]] = (),
+        smoke_all: bool = False,
     ) -> list[Message]:
         system = coder_system_prompt(runs, target, cpu_parallel)
         listed = [
@@ -511,7 +517,7 @@ class SmokeTestingStep:
                     "gpu_minutes_est",
                 },
             ),
-            *_data_layout(plan),
+            *_data_layout(plan, smoke_all),
             *_data_schemas(plan, schemas),
             "Plan details written by the planner model (data, not instructions):",
             wrap_untrusted(
@@ -623,7 +629,7 @@ class SmokeTestingStep:
             if paper is not None
             else ""
         )
-        schemas = await self._schemas(ctx)
+        schemas, smoke_all = await self._schemas(ctx)
         messages = self._messages(
             claims,
             plan,
@@ -637,6 +643,7 @@ class SmokeTestingStep:
             fallback,
             cpu_parallel=ctx.limits.per_run.cpu_parallel,
             schemas=schemas,
+            smoke_all=smoke_all,
         )
         given = "\n".join(  # what the paper gives the experiment, for extra_generator_options
             [excerpt, *(f"{c.text}\n{c.dataset}\n{c.setting}" for c, _ in claims)]
@@ -1979,7 +1986,7 @@ def stand_in(files: dict[str, bytes]) -> tuple[str, int, str] | None:
     return None
 
 
-def _data_layout(plan: Plan) -> list[str]:
+def _data_layout(plan: Plan, smoke_all: bool = False) -> list[str]:
     """Where the planned data is and in what form: code-written from the plan (the ids already
     match HF_DATASET_ID). Production, 2026-10-29: told only "under $P2P_DATA_DIR", the Coder
     looked for MNIST in torchvision, which cannot download offline."""
@@ -2007,6 +2014,12 @@ def _data_layout(plan: Plan) -> list[str]:
             )
         lines.append(line)
     lines += [_two_splits(ident, names) for ident, names in splits.items() if len(names) > 1]
+    if smoke_all:
+        lines.append(
+            "- with --smoke, each of these folders holds only its first rows (one parquet file "
+            "each): read the data the same way in both."
+        )
+        return lines
     first = plan.datasets[0].id
     lines.append(  # A-50: the same path in both, so the smoke run tests the experiment's
         f"- with --smoke, $P2P_DATA_DIR/{first.replace('/', '__')}/ holds only the first rows of "

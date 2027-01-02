@@ -144,9 +144,9 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
     plan's notes say so.
   - A claim of the paper that was not selected may be tested in place of one without data. The
     plan's notes and a warning name both.
-  - For now a run uses **one dataset**: a smoke run has the rows of one only. The claims on the
-    others, and those that need two, are left out; a warning names them and the datasets
-    (`ONE_DATASET_PER_RUN`).
+  - Until both images in use put every dataset in a smoke run (`several_datasets` in
+    `config/runner_images.yaml`), a run uses **one dataset**. The claims on the others, and those
+    that need two, are left out; a warning names them and the datasets (`ONE_DATASET_PER_RUN`).
   - A plan has **at most two splits of a dataset**, usually the training and the test split,
     each fetched into its own folder. Validation rows come out of the training split. The
     Planner decides which splits to list. When it lists one and the paper evaluates on another,

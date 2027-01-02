@@ -134,9 +134,9 @@ def _step(
 ) -> tuple[SmokeTestingStep, FakeModelClient]:
     models = FakeModelClient(LLM_FIXTURES, case=case)
 
-    def factory(ctx: RunContext, archives: ArchiveDigests, folder: str | None) -> FakeSmokeExecutor:
+    def factory(ctx: RunContext, archives: ArchiveDigests, folders: list[str]) -> FakeSmokeExecutor:
         SEEN_ARCHIVES.append(archives)
-        SEEN_FOLDERS.append(folder)
+        SEEN_FOLDERS.append(folders)
         return smoke
 
     return SmokeTestingStep(models, artifacts, storage, factory), models
@@ -977,7 +977,28 @@ async def test_smoke_jobs_get_the_folder_of_the_subset_s_dataset(
     step, _ = _step("escape_then_request", artifacts, FakeSmokeExecutor([]), FakeRunStorage())
     SEEN_FOLDERS.clear()
     await step.run(ctx)
-    assert SEEN_FOLDERS == ["uoft-cs__cifar10"]
+    assert SEEN_FOLDERS == [["uoft-cs__cifar10"]]
+
+
+async def test_every_dataset_s_folder_when_each_has_a_subset(store: Store, tmp_path: Path) -> None:
+    """A-101: the Coder is told that both are there, not that the second is not mounted."""
+    report = {
+        "overlay_sha256": "a" * 64,
+        "repo_sha256": None,
+        "smoke": True,
+        "smoke_all": True,
+        "datasets": ["uoft-cs__cifar10", "ylecun__mnist"],
+        "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+    }
+    both = [DatasetReq(kind="hf", id=i) for i in ("uoft-cs/cifar10", "ylecun/mnist")]
+    ctx, artifacts = await _setup(store, tmp_path, report=report, datasets=both)
+    step, models = _step("escape_then_request", artifacts, FakeSmokeExecutor([]), FakeRunStorage())
+    SEEN_FOLDERS.clear()
+    await step.run(ctx)
+    assert SEEN_FOLDERS == [["uoft-cs__cifar10", "ylecun__mnist"]]
+    task = str(models.requests[0][1][1].content)
+    assert "with --smoke, each of these folders holds only its first rows" in task
+    assert "not mounted" not in task
 
 
 async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path) -> None:
@@ -985,7 +1006,7 @@ async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path)
     step, _ = _step("escape_then_request", artifacts, FakeSmokeExecutor([]), FakeRunStorage())
     SEEN_FOLDERS.clear()
     await step.run(ctx)
-    assert SEEN_FOLDERS == [None]
+    assert SEEN_FOLDERS == [[]]
 
 
 @pytest.mark.parametrize(
@@ -1009,6 +1030,14 @@ async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path)
             }
             for name in ("../x", ".x", 7, "a/b")
         ),
+        {
+            "overlay_sha256": "a" * 64,
+            "repo_sha256": None,
+            "smoke": True,
+            "smoke_all": True,
+            "datasets": ["org__a", "../x"],
+            "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+        },
     ],
     ids=[
         "repo-without-digest",
@@ -1018,6 +1047,7 @@ async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path)
         "dataset-hidden",
         "dataset-number",
         "dataset-slash",
+        "second-dataset-dotdot",
     ],
 )
 async def test_a_report_missing_a_digest_fails_closed(

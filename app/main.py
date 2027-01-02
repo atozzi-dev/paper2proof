@@ -44,6 +44,7 @@ from app.execution.backend import JobBackend
 from app.execution.config import (
     ExecutionConfig,
     has_seed_deadline,
+    has_several_datasets,
     has_smoke_folder,
     has_time_target,
 )
@@ -755,7 +756,11 @@ def build_runtime(
             package_check=package_check,
             dataset_check=HfDatasets(store, http).check,
             dataset_search=HfSearch(store, http).find,
-            one_dataset=True,  # until the images put several in a smoke run (A-101)
+            one_dataset=not has_several_datasets(  # A-101
+                config_dir / "runner_images.yaml",
+                execution.provisioner_image,
+                execution.runner_cpu_image,
+            ),
         ),
         StepName.AWAITING_APPROVAL: AwaitingApprovalStep(
             timeout=timedelta(minutes=limits.approval.approval_timeout_min)
@@ -767,14 +772,14 @@ def build_runtime(
             lm,
             artifacts,
             storage,
-            lambda ctx, archives, folder: build_smoke_executor(
+            lambda ctx, archives, folders: build_smoke_executor(
                 smoke_options,
                 ctx,
                 archives=archives,
                 storage=storage,
                 config=execution,
                 cloud=cloud,
-                smoke_folder=folder,
+                smoke_folders=folders,
             ),
             tavily=tavily,
             review=True,

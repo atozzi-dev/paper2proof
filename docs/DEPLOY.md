@@ -468,7 +468,9 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
    digests in `config/runner_images.yaml`. Never list a digest built before A-47 (an A-46
    runner takes the time target but refuses a GPU budget over 1800 s), and list a runner-cpu
    digest under `smoke_folder` only when it was built from A-50 or later, and under
-   `seed_deadline` only when it was built from A-65 or later.
+   `seed_deadline` only when it was built from A-65 or later. List the provisioner and the
+   runner-cpu digests under `several_datasets` only when both were built from A-101 part 2 or
+   later: a run may then use several datasets.
 5. In `/etc/p2p/p2p.env`, update `P2P_RUNNER_CPU_IMAGE` (and `P2P_RUNNER_IMAGE`). Deploy the
    code in the same restart (host step 4).
 6. Run one canary paper end to end.

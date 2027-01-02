@@ -34,6 +34,13 @@ def has_smoke_folder(path: Path, image: str) -> bool:
     return _listed(path, "smoke_folder", image)
 
 
+def has_several_datasets(path: Path, provisioner: str, runner_cpu: str) -> bool:
+    """Whether both images put every planned dataset in a smoke run (A-101): the provisioner cuts
+    a subset of each, runner-cpu gives each its folder (config/runner_images.yaml). Until both do,
+    a run uses one dataset."""
+    return all(_listed(path, "several_datasets", image) for image in (provisioner, runner_cpu))
+
+
 def has_seed_deadline(path: Path, image: str) -> bool:
     """Whether this runner-cpu image's digest is listed as built from A-65 or later: it accepts
     the manifest's seed_seconds (config/runner_images.yaml)."""

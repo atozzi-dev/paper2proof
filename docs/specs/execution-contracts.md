@@ -160,9 +160,13 @@ at 20 GiB, all of them together. Each dataset is one archive, `data/<name>.tar.z
 | One | the repository's parquet files, at the top |
 | Two | a folder per split, `<split>/`, with that split's parquet files |
 
-The smoke subset is cut from the first dataset only, so a script that reads two cannot pass a
-smoke run: until the images put every dataset there, PLANNING keeps the dataset that serves most
-of the selected claims and leaves the others' claims out (`ONE_DATASET_PER_RUN`, A-101).
+With several datasets `smoke_subset` has `"all": true` (A-101): the subset is cut from each, its
+`rows` are shared between them, its archive has a folder per dataset (`<name>/`), and the report
+says `smoke_all: true`. A provisioner from before A-101 ignores the key and cuts the first
+dataset's only, so a script that reads two cannot pass a smoke run. Unless the provisioner and
+runner-cpu images in use are both listed under `several_datasets` in `config/runner_images.yaml`,
+PLANNING keeps the dataset that serves most of the selected claims and leaves the others' claims
+out (`ONE_DATASET_PER_RUN`).
 
 The smoke subset has the same folders, with a `smoke.parquet` in each, and `rows` is shared
 between them (256 each of 512).
@@ -234,13 +238,15 @@ process: they are untrusted, like the rest of stderr. The exec job has no such h
 from before A-73 adds nothing.
 
 The smoke manifest (`/etc/p2p/smoke.json`, CPU smoke jobs): `{schema: "p2p.smoke/v1", run_id,
-iteration, argv, timeout_s (≤ 240), workspace_sha256, nonce, archives[, smoke_folder]}`. `smoke_folder`
+iteration, argv, timeout_s (≤ 240), workspace_sha256, nonce, archives[, smoke_folder | smoke_folders]}`. `smoke_folder`
 (A-50) is the folder of the dataset the smoke subset was cut from (the provision report's first
 `datasets` name, the same name as its archive): the runner extracts the subset there,
 `$P2P_DATA_DIR/<smoke_folder>/smoke.parquet`, so a smoke run reads its data through the same path
 as the exec job, which never has the subset. Without it (a manifest from before A-50) the subset
-goes to `$P2P_DATA_DIR/smoke`. The runner echoes the field as `data_folder` in `result.json`; when
-the control plane sent it and the echo is missing, the runner image predates A-50 (it put the subset
+goes to `$P2P_DATA_DIR/smoke`. With a subset of several datasets the manifest has `smoke_folders`
+instead (2 or 3 names, A-101): the archive holds those folders and is extracted at
+`$P2P_DATA_DIR`. The runner echoes the field as `data_folder` (`data_folders`) in `result.json`; when
+the control plane sent it and the echo is missing, the runner image predates A-50, or A-101 (it put the subset
 in `$P2P_DATA_DIR/smoke`, where no script looks) and the run stops with `INTERNAL_ERROR` instead of
 spending its smoke runs. `archives` (also in the exec
 manifest) lists the sha256 of the overlay, repo and data archives the runner may extract, taken from

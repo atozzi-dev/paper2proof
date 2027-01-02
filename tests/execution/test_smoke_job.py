@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from app.domain.contracts import ArchiveDigests, DataArchive
+from app.domain.errors import P2PError
 from app.domain.models import StepName
 from app.execution.backend import JobHandle, JobKind, JobSpec, JobState
 from app.execution.config import ExecutionConfig
@@ -63,6 +64,8 @@ def _writes_result(
             body["nonce"] = manifest["nonce"]
         if "smoke_folder" in manifest and not old_runner:  # A-50: where the subset went
             body["data_folder"] = manifest["smoke_folder"]
+        if "smoke_folders" in manifest and not old_runner:  # A-101
+            body["data_folders"] = manifest["smoke_folders"]
         storage.objects[(RUN, f"smoke/{iteration}/result.json")] = json.dumps(body).encode()
 
     return on_submit
@@ -414,7 +417,7 @@ async def test_the_manifest_names_the_subset_s_dataset_folder(store: Store) -> N
         storage=storage,
         config=CFG,
         cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
-        smoke_folder="ylecun__mnist",
+        smoke_folders=["ylecun__mnist"],
     )
     env = await smoke.prepare(RUN, {"train.py": b"x"})
     await smoke.run(env, ARGV, {}, 60)
@@ -433,12 +436,42 @@ async def test_no_subset_no_folder(store: Store) -> None:
         storage=storage,
         config=CFG,
         cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
-        smoke_folder="ylecun__mnist",
+        smoke_folders=["ylecun__mnist"],
     )
     env = await smoke.prepare(RUN, {"train.py": b"x"})
     await smoke.run(env, ARGV, {}, 60)
     ((_, _, _, spec),) = jobs.jobs.values()
     assert "smoke_folder" not in json.loads(spec.inject_files["/etc/p2p/smoke.json"])
+
+
+async def test_the_manifest_names_the_folders_of_several_datasets(store: Store) -> None:
+    """A-101: each dataset has its first rows, in the folder the exec job reads it from."""
+    storage = FakeRunStorage()
+    for old in (False, True):
+        jobs = FakeJobBackend(on_submit=_writes_result(storage, old_runner=old))
+        if not old:
+            ctx = await ctx_at(
+                store, StepName.SMOKE_TESTING, previous=[(StepName.PROVISIONING, "p")]
+            )
+        ctx = RunContext(**{**ctx.__dict__, "jobs": jobs})
+        smoke = JobSmokeExecutor(
+            ctx,
+            archives=ARCHIVES,
+            storage=storage,
+            config=CFG,
+            cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
+            smoke_folders=["org__a", "org__b"],
+        )
+        env = await smoke.prepare(RUN, {"train.py": b"x"})
+        if old:  # a runner that puts both in data/smoke, where no script looks
+            with pytest.raises(P2PError, match="runner-cpu image"):
+                await smoke.run(env, ARGV, {}, 60)
+            continue
+        await smoke.run(env, ARGV, {}, 60)
+        ((_, _, _, spec),) = jobs.jobs.values()
+        manifest = json.loads(spec.inject_files["/etc/p2p/smoke.json"])
+        assert manifest["smoke_folders"] == ["org__a", "org__b"]
+        assert "smoke_folder" not in manifest
 
 
 @pytest.mark.parametrize("folder", ["../etc", "a/b", ".x", ""])
@@ -451,7 +484,7 @@ async def test_an_invalid_folder_is_refused(store: Store, folder: str) -> None:
             storage=FakeRunStorage(),
             config=CFG,
             cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
-            smoke_folder=folder,
+            smoke_folders=[folder],
         )
 
 
@@ -471,7 +504,7 @@ async def test_a_runner_from_before_the_folder_stops_the_run(store: Store) -> No
         storage=storage,
         config=CFG,
         cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
-        smoke_folder="ylecun__mnist",
+        smoke_folders=["ylecun__mnist"],
     )
     env = await smoke.prepare(RUN, {"train.py": b"x"})
     with pytest.raises(P2PError) as err:
@@ -531,9 +564,9 @@ def _runner_smoke() -> Any:
     return module
 
 
-@pytest.mark.parametrize("folder", ["ylecun__mnist", None])
+@pytest.mark.parametrize("folders", [["ylecun__mnist"], [], ["org__a", "org__b"]])
 async def test_the_runner_accepts_the_manifest_the_control_plane_writes(
-    store: Store, folder: str | None
+    store: Store, folders: list[str]
 ) -> None:
     """Infra review of A-50: the two sides of the smoke manifest, checked against each other."""
     storage = FakeRunStorage()
@@ -546,7 +579,7 @@ async def test_the_runner_accepts_the_manifest_the_control_plane_writes(
         storage=storage,
         config=CFG,
         cloud=load_cloud_prices(ROOT / "config" / "pricing.yaml"),
-        smoke_folder=folder,
+        smoke_folders=folders,
     )
     env = await smoke.prepare(RUN, {"train.py": b"x"})
     await smoke.run(env, ARGV, {}, 60)

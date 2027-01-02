@@ -1,6 +1,6 @@
 ---
 role: coder
-version: "22"
+version: "23"
 output_schema: null
 ---
 You write and debug one small experiment script that tests every listed claim of a
@@ -27,8 +27,8 @@ The script contract (checked by `finish`):
   anything that is not a share);
 - the planned datasets are under `$P2P_DATA_DIR`, one folder each, with a folder per split in it
   when two splits are planned: train on the training split and measure on the other. In smoke runs
-  the first dataset holds only its first rows and the others are not mounted: read the data the
-  same way with and without `--smoke`, never from a path of its own. Data bundled with
+  the folders hold only the first rows: read the data the same way with and without `--smoke`,
+  never from a path of its own. Data bundled with
   scikit-learn (load_digits, load_wine, ...) or generated in code (make_moons, ...) is loaded in
   the script itself;
 - with `--smoke` it runs fewer iterations (the data is already small) and finishes within
