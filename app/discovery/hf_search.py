@@ -42,7 +42,11 @@ _WORD = re.compile(r"[^\W_]+")
 _GENERIC = frozenset({"uci", "dataset", "datasets", "data", "set", "benchmark", "the", "task"})
 # a part or an imitation of a dataset, by its own name
 _NOT_THE_DATA = frozenset({"fake", "synthetic", "sample", "subset", "demo", "mini", "tiny", "toy"})
-_ROWS = re.compile(r"(?<![A-Za-z0-9_])N ?= ?(\d{1,3}(?:,\d{3}){1,3}|\d{1,9})(?![\d.])")
+_COUNT = r"(\d{1,3}(?:,\d{3}){1,3}|\d{1,9})"
+_ROWS = re.compile(
+    rf"(?<![A-Za-z0-9_])N ?= ?{_COUNT}(?![\d.])"
+    rf"|(?<![\d.,]){_COUNT} (?:samples|examples|instances|observations|rows|data points)\b"
+)
 
 
 class Candidate(BaseModel):
@@ -70,9 +74,9 @@ def query_of(field: str) -> str | None:
 
 
 def rows_of(text: str) -> int | None:
-    """The data size a claim states as `N=1,030`."""
+    """The data size a claim states, as `N=1,030` or "1,030 samples"."""
     found = _ROWS.search(text[:4096])
-    rows = int(found[1].replace(",", "")) if found else 0
+    rows = int((found[1] or found[2]).replace(",", "")) if found else 0
     return rows if rows >= MIN_ROWS else None
 
 
