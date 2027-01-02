@@ -67,6 +67,7 @@ MAX_DATASET_BYTES = 20 * 2**30
 MAX_SPLITS_BYTES = 11 * 2**30  # two splits in one archive: a Sandbox takes inputs up to 12 GiB
 MAX_SMOKE_ROWS = 100_000
 MAX_SMOKE_BYTES = 50 * 2**20
+MIN_SMOKE_ROWS = 16  # a folder's rows are cut again, down to these, when they are too heavy
 MAX_REPO_BYTES = 2**30
 MAX_SCHEMA_COLUMNS = 40  # what the report says of a dataset (A-69), as the control plane reads it
 DESCRIBE_TIMEOUT_S = 60.0
@@ -932,8 +933,15 @@ def fetch_datasets(
             source = data / dataset_id.replace("/", "__")
             folders = _split_folders(planned[dataset_id])
             rows = max(1, manifest.smoke_rows // (len(subsets) * len(folders)))
-            for folder in folders:
-                smoke(source / folder, subset / folder, rows)
+            share = MAX_SMOKE_BYTES // len(subsets)
+            while True:
+                for folder in folders:
+                    smoke(source / folder, subset / folder, rows)
+                size = _size(subset)
+                if size <= share or rows <= MIN_SMOKE_ROWS:
+                    break
+                clock.timeout()  # large images (A-101): as many rows as fit, at most a few times
+                rows = max(MIN_SMOKE_ROWS, min(rows // 2, rows * share // size))
         if _size(dest) > MAX_SMOKE_BYTES:
             raise _fail("smoke subset over 50 MB: lower smoke_subset.rows")
         digest = _pack(dest, paths.staging / "data" / "smoke.tar.zst", runner, env, clock)
