@@ -63,6 +63,7 @@ from app.orchestrator.claim_data import (
     Found,
     PlanProposal,
     claims_without_data,
+    in_code,
     named_not_planned,
 )
 from app.orchestrator.context import RunContext
@@ -718,13 +719,17 @@ class PlanningStep:
         notes: list[str] = []
         without = missing(plan, report)
         failed: P2PError | None = None
-        if report.dropped or without:
-            spare, spare_found = await self._spare(ctx, inputs.spare if without else [])
+        # the first plan may leave out the claims without data by itself (A-97)
+        absent = [i for i in claims if i not in planned_first and _no_data(claims[i], said, found)]
+        first = plan, report
+        spare, spare_found = await self._spare(ctx, inputs.spare if without or absent else [])
+        offer = not (report.dropped or without)  # the first plan can run as it is
+        if not offer or (absent and spare):
             by_id = await self._searched_ids(ctx, [d.id for d in report.dropped])
             feedback = load_prompt("planner_dataset_feedback")
             shown = feedback.render(
                 problems=_problems(report.dropped) or "- none",
-                claims="\n".join(f"- {c}" for c in without) or "- none",
+                claims="\n".join(f"- {c}" for c in [*absent, *without]) or "- none",
                 found=_wrapped_found(by_id),
                 spare=_shown_spare(spare, spare_found),
             )
@@ -754,8 +759,18 @@ class PlanningStep:
                     **retried.claim_data,
                 }
                 # the data a claim had is still planned (_with_needed), whatever is said now
-                said |= {
-                    c: said_first[c] for c in stay if c in said_first and not _gives_up(said, c)
+                for c in stay:
+                    if offer:  # nothing was wrong with these claims: nothing changes (A-97)
+                        said[c] = "" if _gives_up(said_first, c) else said_first.get(c, "")
+                    elif c in said_first and not _gives_up(said, c):
+                        said[c] = said_first[c]
+                # a claim left out for lack of data comes back only with its source or its dataset
+                silence = {
+                    c: UNAVAILABLE
+                    for c in absent
+                    if not retried.claim_data.get(c, "").strip()
+                    and not any(known.ids & listed for known in named[c])
+                    and not listed.intersection(f.id.lower() for f in found.by_claim.get(c, ()))
                 }
                 # a dataset with a split missing is planned anew when its training split is listed
                 anew = {d.id.lower() for d in retried.datasets if _split(d) == DEFAULT_SPLIT}
@@ -768,7 +783,16 @@ class PlanningStep:
                     for c in spare
                 }
                 swaps = sorted(ready, key=lambda c: not ready[c])
-                chosen = _second_claims(retried, said, planned_first, stay, back, swaps)
+                places = len(planned_first) + len(absent)
+                chosen = _second_claims(
+                    retried,
+                    {**said, **silence},
+                    planned_first,
+                    stay,
+                    back,
+                    swaps,
+                    places=places,
+                )
                 if not chosen:
                     said = said_first
                 claims |= {c.id: c for c in spare}
@@ -782,7 +806,9 @@ class PlanningStep:
                             "claim_types": {
                                 i: claims[i].claim_type for i in chosen or planned_first
                             },
-                            "datasets": _with_needed(second.datasets, whole, said, stay),
+                            "datasets": _after(whole, second.datasets)
+                            if offer
+                            else _with_needed(second.datasets, whole, said, stay),
                         }
                     ),
                     selected={i: c.claim_type for i, c in claims.items()},
@@ -825,15 +851,22 @@ class PlanningStep:
                     },
                 )
             without = missing(plan, report)
+            if offer and not set(plan.claim_ids) - set(without):
+                (plan, report), without, said = first, [], said_first  # it could run all along
             plan = await self._with_data_only(
                 ctx,
                 plan,
                 without,
-                planned_first,
+                [*planned_first, *absent],
                 {c.id for c in inputs.claims},
                 {**said_first, **said},
                 found,
                 failed,
+            )
+        elif absent:  # no other claim has its data: the reader is told all the same
+            planned = [*planned_first, *absent]
+            plan = await self._with_data_only(
+                ctx, plan, [], planned, set(claims), said, found, None
             )
         if report.unchecked:
             notes.append(
@@ -938,15 +971,24 @@ def _second_claims(
     stay: Sequence[str],
     back: Sequence[str],
     spare: Sequence[str],
+    *,
+    places: int,
 ) -> list[str]:
     """The claims of the second plan: the first plan's, the selected ones it had left out
-    (`back`) and, for each one still lost, a claim that was not selected (`spare`, in order). So
+    (`back`) and, up to `places` in all, claims that were not selected (`spare`, in order). So
     the model never swaps a claim it could test for one it prefers."""
     wanted = {*retried.claim_ids}
     kept = [c for c in planned_first if (c in wanted or c in stay) and not _gives_up(said, c)]
     kept += [c for c in back if c in wanted and not _gives_up(said, c)]
-    places = max(0, len(planned_first) - len(kept))
-    return [*kept, *[c for c in spare if c in wanted][:places]]
+    others = [c for c in spare if c in wanted and not _gives_up(said, c)]
+    return [*kept, *others[: max(0, places - len(kept))]]
+
+
+def _after(planned: Sequence[DatasetReq], more: Sequence[DatasetReq]) -> list[DatasetReq]:
+    """The planned datasets as they are, then those with another id: one more split of a planned
+    one could go over the cap and take it away."""
+    have = {d.id.lower() for d in planned}
+    return [*planned, *(d for d in more if d.id.lower() not in have)]
 
 
 def _with_needed(
@@ -965,11 +1007,22 @@ def _with_needed(
     return [*needed, *(d for d in second if (d.id.lower(), _split(d)) not in have)]
 
 
+def _no_data(claim: Claim, said: Mapping[str, str], found: Found) -> bool:
+    """Whether a claim the first plan left out has no data: the Planner says so, or its name was
+    searched and nothing came up. Any other is left out by choice."""
+    if _gives_up(said, claim.id):
+        return True
+    nothing_found = claim.id in found.by_claim and not found.by_claim[claim.id]
+    return nothing_found and not said.get(claim.id, "").strip() and not in_code(claim)
+
+
 def _why_gone(source: str, claim_id: str, found: Found) -> str:
     """Why a claim is not tested; what only the Planner says is told as its word."""
+    copies = found.by_claim.get(claim_id, ())
+    if not source.strip() and claim_id in found.by_claim and not copies:
+        return "no dataset was found under its name on Hugging Face"
     if source.strip().lower() != UNAVAILABLE:
         return "its dataset cannot be fetched"
-    copies = found.by_claim.get(claim_id, ())
     seen = f" ({copies[0].id} was found under that name)" if copies else ""
     return f"the plan says its data is not available{seen}"
 

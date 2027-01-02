@@ -182,13 +182,16 @@ async def test_the_planner_sees_what_hugging_face_has_before_it_plans(
     search = _Search({"Concrete Strength": [CONCRETE]})
     models = _Planner(_answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]))
     plan, warnings = await _run(store, tmp_path, models, MC_DROPOUT, FIRST, search)
-    assert search.names == [
+    assert search.names[:3] == [
         ("Boston Housing", 506),
         ("Concrete Strength", 1030),
         ("Energy Efficiency", 768),
     ]
     assert CONCRETE.id in models.asked[0] and '"c1: Boston Housing": []' in models.asked[0]
-    assert len(models.asked) == 1 and not warnings
+    assert len(models.asked) == 1  # no other claim has its data: nothing to ask again
+    [warning] = warnings
+    assert warning.code == "CLAIM_WITHOUT_DATA"
+    assert "c1 is not tested" in warning.message and "c3 is not tested" in warning.message
     assert plan.claim_ids == ["c2"]
     [note] = [n for n in plan.notes if CONCRETE.id in n]
     assert "not linked by the paper" in note and "as many rows as the paper states" in note
@@ -592,3 +595,157 @@ async def test_a_search_that_breaks_does_not_end_the_run(store: Store, tmp_path:
     claims = [KIM[0], MC_DROPOUT[1]]
     plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
     assert plan.claim_ids == ["c2"] and CONCRETE.id in models.asked[0]
+
+
+async def test_claims_left_out_of_the_first_plan_free_their_places(
+    store: Store, tmp_path: Path
+) -> None:
+    """MC Dropout, 2027-01-02: the first plan left out Boston and Energy by itself, nobody
+    offered Wine, and one claim was tested instead of two."""
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    both = {"c2": CONCRETE.id, "c8": WINE.id}
+    models = _Planner(
+        _answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]),
+        _answer(both, [_hf(CONCRETE.id), _hf(WINE.id, "red")]),
+    )
+    plan, [warning] = await _run(store, tmp_path, models, MC_DROPOUT, FIRST, search)
+    assert len(models.asked) == 2 and "- c1" in models.asked[1] and "- c3" in models.asked[1]
+    assert plan.claim_ids == ["c2", "c8"]
+    assert "c8 is tested in place of a selected claim without data" in warning.message
+    assert "c1 is not tested" in warning.message
+
+
+async def test_a_claim_left_out_for_another_reason_is_the_planner_s_choice(
+    store: Store, tmp_path: Path
+) -> None:
+    search = _Search({n: [CONCRETE] for n in ("Boston Housing", "Concrete Strength")})
+    models = _Planner(_answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]))
+    claims = [MC_DROPOUT[0], MC_DROPOUT[1], _claim("c8", "MNIST")]
+    plan, warnings = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
+    assert len(models.asked) == 1 and plan.claim_ids == ["c2"] and not warnings
+
+
+async def test_no_second_answer_keeps_the_first_plan_when_places_were_free(
+    store: Store, tmp_path: Path
+) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    models = _Planner(_answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]), None)
+    plan, [warning] = await _run(store, tmp_path, models, MC_DROPOUT, FIRST, search)
+    assert plan.claim_ids == ["c2"] and "c3 is not tested" in warning.message
+
+
+async def test_a_claim_without_data_takes_no_free_place(store: Store, tmp_path: Path) -> None:
+    """Kim CNN, 2027-01-02: the second plan gave up the two claims on SST-2, and a third one on
+    SST-2, also "unavailable", was tested in their place."""
+    claims = [
+        _claim("c1", "MR"),
+        _claim("c2", "SST-2"),
+        _claim("c3", "SST-2"),
+        _claim("c5", "SST-2", kind="ABSOLUTE"),
+    ]
+    sst2 = "stanfordnlp/sst2"
+    gone = dict.fromkeys(("c2", "c3", "c5"), "unavailable")
+    models = _Planner(
+        _answer({"c1": "unavailable", "c2": sst2, "c3": sst2}, [SST2]),
+        _answer(gone, [], ["c5"]),
+    )
+    plan, [warning] = await _run(store, tmp_path, models, claims, FIRST, _Search({}))
+    assert plan.claim_ids == ["c2", "c3"]
+    assert "c1 is not tested" in warning.message and "c5" not in warning.message
+
+
+async def test_an_offer_never_costs_a_claim_that_had_its_data(store: Store, tmp_path: Path) -> None:
+    """Security review of A-97: the second answer gave up the claim the first plan could test,
+    for one whose data does not exist, and the run ended with NO_CLAIMS."""
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    models = _Planner(
+        _answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]),
+        _answer({"c2": "unavailable", "c8": "made/up"}, [_hf("made/up")], ["c8"]),
+    )
+    plan, warnings = await _run(store, tmp_path, models, MC_DROPOUT, FIRST, search)
+    assert plan.claim_ids == ["c2"] and [d.id for d in plan.datasets] == [CONCRETE.id]
+    assert any("c1 is not tested" in w.message for w in warnings)
+
+
+@pytest.mark.parametrize("first", [{}, {"c1": "unavailable"}])
+async def test_a_claim_without_data_does_not_come_back_in_silence(
+    store: Store, tmp_path: Path, first: dict[str, str]
+) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    both = {"c2": CONCRETE.id, "c8": WINE.id}
+    models = _Planner(
+        _answer({"c2": CONCRETE.id, **first}, [_hf(CONCRETE.id)], ["c2"]),
+        _answer(both, [_hf(CONCRETE.id), _hf(WINE.id, "red")], ["c1", "c2", "c8"]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, FIRST, search)
+    assert plan.claim_ids == ["c2", "c8"]
+
+
+async def test_data_made_in_code_is_not_missing(store: Store, tmp_path: Path) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    models = _Planner(_answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]))
+    claims = [_claim("c1", "toy regression function"), MC_DROPOUT[1], MC_DROPOUT[4]]
+    plan, warnings = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2"] and len(models.asked) == 1 and not warnings
+
+
+@pytest.mark.parametrize(
+    ("second", "said", "planned"),
+    [
+        (_claim("c2", "Concrete Strength"), None, CONCRETE.id),  # its search had no answer
+        (_claim("c2", "MNIST"), "unavailable", "ylecun/mnist"),  # known: planned all the same
+    ],
+)
+async def test_an_offer_leaves_the_first_plan_s_claims_as_they_were(
+    store: Store, tmp_path: Path, second: Claim, said: str | None, planned: str
+) -> None:
+    """Security review of A-97, second round."""
+    search = _Search({"Concrete Strength": None, "Wine Quality Red": [WINE]})
+    first = {"c2": said} if said else {}
+    models = _Planner(
+        _answer(first, [_hf(planned)], ["c2"]),
+        _answer({"c2": "made/up", "c8": WINE.id}, [_hf(WINE.id, "red")], ["c2", "c8"]),
+    )
+    claims = [MC_DROPOUT[0], second, MC_DROPOUT[4]]
+    plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2", "c8"] and planned in {d.id for d in plan.datasets}
+
+
+async def test_a_found_dataset_listed_without_a_word_brings_its_claim_back(
+    store: Store, tmp_path: Path
+) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE]})
+    models = _Planner(
+        _answer({"c1": "made/up", "c2": "unavailable"}, [_hf("made/up")], ["c1"]),
+        _answer({}, [_hf(CONCRETE.id)], ["c2"]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT[:2], {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2"]
+
+
+async def test_a_blank_source_is_silence(store: Store, tmp_path: Path) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    said = {"c1": " ", "c2": CONCRETE.id, "c8": WINE.id}
+    models = _Planner(
+        _answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]),
+        _answer(said, [_hf(CONCRETE.id), _hf(WINE.id, "red")]),
+    )
+    claims = [MC_DROPOUT[0], MC_DROPOUT[1], MC_DROPOUT[4]]
+    plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2", "c8"]
+
+
+async def test_an_offer_leaves_the_planned_datasets_as_they_were(
+    store: Store, tmp_path: Path
+) -> None:
+    """Random trial of A-97: two more splits went over the cap and took the planned one away."""
+    search = _Search({"Concrete Strength": [CONCRETE]})
+    more = [_hf(CONCRETE.id), _hf(WINE.id, "test"), _hf(WINE.id)]
+    models = _Planner(
+        _answer({}, [_hf(WINE.id, "red")], ["c8"]),
+        _answer({"c2": CONCRETE.id}, more),
+    )
+    claims = [MC_DROPOUT[0], MC_DROPOUT[1], MC_DROPOUT[4]]
+    plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c8"}, search)
+    assert plan.claim_ids == ["c8", "c2"]
+    assert [(d.id, d.split) for d in plan.datasets] == [(WINE.id, "red"), (CONCRETE.id, "train")]

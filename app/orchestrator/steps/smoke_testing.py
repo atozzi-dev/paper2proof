@@ -23,7 +23,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from app.discovery.tavily import TavilyClient, TavilyUnavailable
-from app.domain.contracts import ARCHIVE_NAME_PATTERN, ArchiveDigests
+from app.domain.contracts import ARCHIVE_NAME_PATTERN, METRIC_KEY_PATTERN, ArchiveDigests
 from app.domain.discovery import DEFAULT_SPLIT, data_folders, dataset_folder, planned_splits
 from app.domain.errors import P2PError
 from app.domain.events import EventType
@@ -108,6 +108,7 @@ from app.orchestrator.setup_check import (
     unused_doubt,
     unused_numbers,
 )
+from app.orchestrator.shape_check import metric_on_two_shapes
 from app.orchestrator.steps.common import (
     PAPER_EXCERPT_CHARS,
     active_plan,
@@ -142,6 +143,8 @@ DETERMINISTIC = frozenset({"apply_patch", "write_file", "read_file"})
 # finished: the call is forced, and a finish that is refused leaves the Coder free to fix it.
 FINISH_NOW: ToolChoice = {"type": "function", "function": {"name": "finish"}}
 PASSES_BEFORE_FINISH = 3  # since the last finish
+SAME_REFUSALS = 6  # one call refused with one answer this many times in a row ends the loop (A-98)
+SHOWN_KEYS = 12  # of metrics.json, in the example a refused finish gets
 DEADLINE_HINTS = 3  # scripts told that their trainings share one deadline (A-88)
 FINISH_BELOW = 0.2  # of the run's token or inference cap: also what the later steps need
 _MODEL_KINDS = (SpendKind.TOKENS_IN, SpendKind.TOKENS_OUT, SpendKind.INFERENCE_USD)
@@ -226,6 +229,7 @@ class _State:
         self.gradients_warned = False  # this attempt only: a hint, not a rule
         # The same, for trainings that share one deadline (A-88): the workspaces told so far
         self.softmax_warned = False  # the same, for probabilities softened again (A-91)
+        self.shapes_warned = False  # the same, for a metric on two shapes (A-98)
         self.deadline_told: list[str] = []
         self.deadline_accepted = False  # sent again unchanged
         # The same, for two splits read as one (A-75): the workspace last told, and the datasets
@@ -664,6 +668,7 @@ class SmokeTestingStep:
         late = 0  # turns under the budget's floor with a fix that passed (A-78)
         reads = 0  # read_file calls since the last change or smoke run
         failed: tuple[str, str] | None = None  # the last call, if it failed
+        refusal, times = ("", "", ""), 0  # the last refused call and its answer, in a row
         usual: ToolChoice = "auto"
         forced: ToolChoice | None = None  # for the next turn only
         # No forced finish until the next smoke run: after a refused one the Coder may have to fix
@@ -703,6 +708,7 @@ class SmokeTestingStep:
                 usual = "required"
                 continue
             messages.append(Message.tool_request(completion.content, completion.tool_calls))
+            told = False  # equal calls sent together count once: none has seen an answer
             for call in completion.tool_calls:
                 signature = (call.name, call.arguments)
                 try:
@@ -819,9 +825,18 @@ class SmokeTestingStep:
                         )
                     else:  # pragma: no cover - parse_args only returns the types above
                         raise ToolError(f"unsupported tool {call.name}")
-                    failed = None
+                    failed, times = None, 0
                 except ToolError as err:
                     result = f"ERROR: {err}"
+                    if refusal != (*signature, result):
+                        refusal, times = (*signature, result), 0
+                    times, told = times + (not told), True
+                    # an outage answers these the same way each time, and may end
+                    if times >= SAME_REFUSALS and call.name not in ("run_smoke", "search_docs"):
+                        raise P2PError(
+                            ErrorCode.SMOKE_EXHAUSTED,
+                            f"the Coder sent the same refused call {times} times in a row",
+                        ) from None
                     refused = refused or call.name == "finish"
                     failed = signature if call.name in DETERMINISTIC else None
                 messages.append(Message(role="tool", tool_call_id=call.id, content=result))
@@ -932,6 +947,22 @@ class SmokeTestingStep:
                 "little. Keep the logits and apply softmax(logits / T) once. If the method "
                 "itself does this, or the script does not do it, call run_smoke again unchanged "
                 "(no smoke run was spent)"
+            )
+        shapes = None
+        if not state.shapes_warned and await _budget_left(ctx) >= FINISH_BELOW:
+            try:
+                shapes = await ctx.run_cpu(metric_on_two_shapes, ws.files, timeout_s=10)
+            except Exception as exc:  # a hint, never a reason to fail the run
+                logger.warning("two_shapes_check_failed: %s", type(exc).__name__)
+                state.shapes_warned = True  # nor to hold a worker again
+        if shapes is not None:  # A-98: MC Dropout's RMSE was 23.0 where the paper has 5.23
+            state.shapes_warned = True
+            raise ToolError(
+                f"workspace/{shapes} seems to take the mean or the sum over an array of shape "
+                "(n, 1) minus, or compared with, one of shape (n,): that pairs every value with "
+                "every other and the metric is wrong. Give both the same shape, for example with "
+                ".ravel() on both. If every pair is meant, or the script does not do it, call "
+                "run_smoke again unchanged (no smoke run was spent)"
             )
         if state.deadline_told and state.deadline_told[-1] == sha:  # the Coder's choice
             state.deadline_accepted = True
@@ -1340,7 +1371,8 @@ class SmokeTestingStep:
         quoted: PlanSchedule | None = None,
     ) -> StepResult:
         if not args.measures:  # the Coder says nothing can be tested faithfully here
-            _check_measures(claims, args, {}, state.difference_warned)  # each claim, once
+            written = (state.last_smoke or {}).get("metrics") or {}
+            _check_measures(claims, args, written, state.difference_warned)  # each claim, once
             if not state.tried():
                 raise ToolError(
                     "write the experiment and call run_smoke first: declare claims unmeasured "
@@ -2241,6 +2273,19 @@ def looks_swapped(key: str, baseline_key: str, baseline_name: str | None) -> boo
     return _likeness(only_key, baseline_name) > 0 == _likeness(only_baseline, baseline_name)
 
 
+def _measures_example(claim_id: str, kind: ClaimType, metrics: Mapping[str, Any]) -> str:
+    """What a finish without `measures` lacks, with the keys the smoke run wrote: told only that
+    a claim was missing, Super VL sent the same bare call 20 times (A-98)."""
+    keys = [k for k in metrics if re.fullmatch(METRIC_KEY_PATTERN, k) and k != SCHEDULE_KEY]
+    if not keys:
+        return ""
+    measure = {"claim_id": claim_id, "key": "<key>"}
+    if kind is ClaimType.RELATIVE:
+        measure["baseline_key"] = "<key of its baseline>"
+    example = json.dumps({"measures": [{**measure, "unit": "fraction, percent or raw"}]})
+    return f". Add to finish: {example}; the keys of metrics.json: {', '.join(keys[:SHOWN_KEYS])}"
+
+
 def _check_measures(
     claims: list[tuple[Claim, ClaimType]],
     args: Finish,
@@ -2263,6 +2308,7 @@ def _check_measures(
     if forgotten:
         raise ToolError(
             f"{', '.join(forgotten)}: measure it (measures) or say why you cannot (unmeasured)"
+            f"{_measures_example(forgotten[0], kinds[forgotten[0]], metrics)}"
         )
     for measure in args.measures:
         relative = kinds[measure.claim_id] is ClaimType.RELATIVE
