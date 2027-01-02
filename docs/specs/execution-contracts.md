@@ -548,7 +548,7 @@ With 1, everything below is as in §5-7: one job, the same names and files.
   experiment, budget, capacity, completed) and `wall_clock_s` the longest. The joined
   `p2p.results/v2` document is kept as `runs/<run_id>/merged_results_<attempt>.json`.
 - **Money.** Every job reserves its own watchdog in `cloud_usd` and `cpu_instance_minutes`
-  before it is created (two jobs of 45 minutes: 90), and pays what it ran.
+  before it is created (three jobs of 50 minutes: 150), and pays what it ran.
   `cpu_parallel × cpu_minutes` over `cpu_instance_minutes` is refused at startup. A run whose
   jobs are re-attached after more than one restart may count minutes twice and reach the cap:
   the budget errs high, as for a single job.

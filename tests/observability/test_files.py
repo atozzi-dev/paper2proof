@@ -9,6 +9,7 @@ from opentelemetry.sdk.metrics import MeterProvider
 
 from app.observability.metrics import Instruments
 from app.orchestrator.budget import load_budget_limits
+from app.orchestrator.reaper import JOB_GRACE
 
 ROOT = Path(__file__).resolve().parents[2]
 FOLDER = ROOT / "infra" / "observability"
@@ -44,3 +45,14 @@ def test_the_alerts_query_registered_metrics_and_the_configured_cap() -> None:
     cap = load_budget_limits(ROOT / "config" / "budgets.yaml").global_.cloud_usd_per_day
     spend = next(e for e in expressions if 'kind="cloud"' in e)
     assert f"0.80 * {cap:.2f}" in spend
+
+
+def test_a_job_within_its_time_never_alerts() -> None:
+    """A-105: a CPU job lasts up to 50 minutes, and the reaper stops it 10 minutes later, at its
+    next pass (every 5)."""
+    rules = yaml.safe_load((FOLDER / "alerts.yaml").read_text(encoding="utf-8"))
+    [rule] = [
+        r for g in rules["groups"] for r in g["rules"] if r.get("alert") == "P2PExecJobOverrun"
+    ]
+    minutes = load_budget_limits(ROOT / "config" / "budgets.yaml").per_run.cpu_minutes
+    assert float(rule["expr"].split(">")[1]) >= minutes * 60 + JOB_GRACE.total_seconds() + 300

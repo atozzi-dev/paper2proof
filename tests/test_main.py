@@ -335,6 +335,10 @@ def test_prod_refuses_a_runner_that_takes_half_an_hour_only(
     path.write_text(text[: text.index("long_target:")], encoding="utf-8")
     with pytest.raises(main.ConfigError, match=r"P2P_RUNNER\w*_IMAGE sha256:\w{64} .*A-105"):
         main.prod_adapters(settings)
+    budgets = settings.config_dir / "budgets.yaml"  # the rollback of docs/DEPLOY.md
+    limits = budgets.read_text(encoding="utf-8").replace("target_s: 2700", "target_s: 1500")
+    budgets.write_text(limits, encoding="utf-8")
+    main._check_runner(settings)
 
 
 def test_no_runner_from_before_the_time_target_is_listed() -> None:

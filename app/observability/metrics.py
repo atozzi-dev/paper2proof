@@ -112,7 +112,7 @@ def reaper_action(action: str) -> None:
 
 
 def jobs_running(oldest: dict[str, float]) -> None:
-    """The reaper's view of running jobs, every pass: a p2p-exec-* job past 45 min alerts."""
+    """The reaper's view of running jobs, every pass: a p2p-exec-* job past 65 min alerts."""
     for kind in JOB_KINDS:
         instruments().job_oldest_running.set(oldest.get(kind, 0.0), {"kind": kind})
 

@@ -317,7 +317,8 @@ def _check_runner(settings: Settings) -> None:
                 "it from this commit and list its digest under seed_deadline in "
                 "config/runner_images.yaml (docs/DEPLOY.md)"
             )
-    for image, variable in images:
+    limits = load_budget_limits(settings.config_dir / "budgets.yaml").per_run
+    for image, variable in images if limits.seed_target_s > 1800 else []:
         if not has_long_target(settings.config_dir / "runner_images.yaml", image):
             digest = image.rsplit("@", 1)[-1]
             raise ConfigError(  # it refuses a target_seconds over half an hour

@@ -169,6 +169,25 @@ async def test_the_watchdog_counts_from_the_end_of_the_queue(store: Store) -> No
     assert record is not None and record.deadline == NOW + timedelta(seconds=270 + 1500)
 
 
+async def test_a_sandbox_s_watchdog_starts_after_its_inputs_are_uploaded(store: Store) -> None:
+    """Review of A-105: submit() uploads gigabytes first. Counted in, they took their minutes
+    from a job that uses its whole budget, which then lost every seed."""
+    clock = Clock()
+
+    class SlowUpload(ScriptedBackend):
+        async def submit(self, spec: JobSpec) -> JobHandle:
+            clock.t += 240
+            return await super().submit(spec)
+
+    backend = SlowUpload([R])
+    ctx = await _ctx(store, backend)
+    spec = _spec().model_copy(update={"platform": "sandbox", "preset": "4vcpu-4gb"})
+    outcome = await run_job(ctx, spec, usd_per_hour=1.0, poll_s=30, clock=clock, sleep=clock.sleep)
+    assert outcome.timed_out and clock.t == 240 + 1500
+    record = await store.get_job(NAME)
+    assert record is not None and record.deadline == NOW + timedelta(seconds=240 + 1500)
+
+
 async def test_a_job_stuck_in_the_queue_is_cancelled_at_the_queue_cap(store: Store) -> None:
     outcome, ctx, backend, clock = await _watch(store, [P])
     assert outcome.queue_timed_out and not outcome.timed_out

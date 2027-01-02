@@ -28,13 +28,15 @@ groups:
           summary: "More than 30% of runs failed in the last hour"
 
       - alert: P2PExecJobOverrun
-        # a p2p-exec-* job running for more than 45 minutes: the reaper should have stopped it
+        # a p2p-exec-* job running for more than 65 minutes: the reaper should have stopped it
+        # (A-105: 50 minutes, 10 of grace, a pass every 5). With GPU jobs on, raise it to 5700:
+        # 65 minutes of watchdog after up to 20 in the queue
         # (the gauge is refreshed by every reaper pass)
-        expr: max(p2p_job_oldest_running_seconds{kind="exec"}) > 2700
+        expr: max(p2p_job_oldest_running_seconds{kind="exec"}) > 3900
         labels:
           severity: critical
         annotations:
-          summary: "A p2p-exec-* job has been running for more than 45 minutes"
+          summary: "A p2p-exec-* job has been running for more than 65 minutes"
 
       - alert: P2PReaperCancelledAJob
         # the reaper cancels only jobs nobody watches or past their deadline: the orchestrator

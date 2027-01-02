@@ -463,7 +463,8 @@ Let the runs in SMOKE_TESTING finish before the switch: a resumed run whose scri
 Every exec manifest carries `seed_seconds` (each seed's share of the budget; A-65, on GPUs since
 A-70), which a runner from before A-65 refuses (exit 30). `P2P_ENV=prod` refuses to start unless
 `P2P_RUNNER_CPU_IMAGE`, and `P2P_RUNNER_IMAGE` when GPU jobs may run, are also listed under
-`seed_deadline` in `config/runner_images.yaml`. A run still in EXECUTING keeps the manifest it was given, without the key.
+`seed_deadline` in `config/runner_images.yaml`, and under `long_target` while `seed_target_s` is
+over 1800 (A-105). A run still in EXECUTING keeps the manifest it was given, without the key.
 
 Do these steps in order. Each one that changes the cloud or spends money is the human's.
 
@@ -497,8 +498,13 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
 - A `plan.json` with `schedule` (A-86: the paper's sentences on its training schedule, also when
   none was kept) cannot be read by an API from before A-86. Let in-flight runs finish before you roll back that far;
   finished runs planned since then show no conditions panel until you roll forward.
-- With a runner from before A-105, put `cpu_minutes` back to 30 and `seed_target_s` to 1500 too:
-  it refuses a `target_seconds` over 1800. The code from before A-105 has them already.
+- A runner from before A-105 refuses a `target_seconds` over 1800. To keep the new code with one,
+  put `cpu_minutes` back to 30 and `seed_target_s` to 1500 in the commit to deploy: the start is
+  refused otherwise. The code from before A-105 has them already, but it lists no later runner:
+  roll the code and both digests back in one restart.
+- Code from before A-105 cannot read a manifest with a `target_seconds` over 1800. Let in-flight
+  runs finish before you roll back that far; finished runs then show no conditions panel
+  (invariant 10), so do it only in an emergency and roll forward as soon as you can.
 - A plan with several datasets (A-101) needs the code and both images that know them. Before you
   roll any of them back, empty `several_datasets`, deploy, and let every run with such a plan
   finish, also those waiting for an approval. Without that, those runs fail.
