@@ -158,7 +158,8 @@ def beyond_one_dataset(
             uses[claim_id] = set.intersection(*map(set, known))
             continue
         in_text = {i for of in named_in(claim.text[:4096], "") for i in of.ids} if claim else set()
-        for its in ({source}, in_text, set().union(*known), copies):
+        of_claim = set[str]().union(*known)
+        for its in ({source}, of_claim & in_text, of_claim, copies):  # the text only narrows
             if its & planned.keys():
                 uses[claim_id] = {*its} & planned.keys()
                 break

@@ -153,6 +153,24 @@ def test_a_call_given_up_in_line_ends_nobody(tmp_path: Path) -> None:
         made.shutdown(wait=False, cancel_futures=True)
 
 
+def test_a_call_refused_for_lack_of_threads_leaves_nothing_behind(
+    pool: CpuPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*_: object) -> None:
+        raise RuntimeError("can't start new thread")
+
+    assert pool.submit(double, 1).result(30) == 2
+    with monkeypatch.context() as patched:
+        patched.setattr("app.orchestrator.cpu_pool.threading.Timer.start", refused)
+        with pytest.raises(RuntimeError, match="new thread"):
+            pool.submit(double, 1)
+    assert pool.submit(double, 2).result(30) == 4
+    end = time.monotonic() + 10
+    while pool._at_work and time.monotonic() < end:
+        time.sleep(0.02)
+    assert not pool._at_work
+
+
 def test_no_thread_left_for_the_second_try_is_an_error(
     pool: CpuPool, monkeypatch: pytest.MonkeyPatch
 ) -> None:

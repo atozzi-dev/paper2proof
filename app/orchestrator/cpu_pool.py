@@ -119,8 +119,8 @@ class CpuPool(Executor):
             if given_up.cancelled() and not inner.cancel() and not inner.done():
                 threading.Thread(target=unwanted, daemon=True).start()
 
+        inner.add_done_callback(done)  # first: it clears up even when no thread is left
         limit.start()
-        inner.add_done_callback(done)
         outer.add_done_callback(dropped)
 
     def _started(self, inner: Future[Any]) -> bool:

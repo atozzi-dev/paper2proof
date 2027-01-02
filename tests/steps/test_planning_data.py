@@ -823,6 +823,16 @@ def test_two_splits_are_one_dataset() -> None:
     assert beyond_one_dataset(plan, {"c8": WINE.id}, {}, Found(), CLAIMS, {"c8"}) is None
 
 
+def test_the_text_of_a_claim_never_gives_it_another_dataset() -> None:
+    """Third review: c1, on MNIST, stayed in a plan that kept SST-2 only."""
+    c1 = _claim("c1", "MNIST").model_copy(update={"text": "Better on MNIST and SST-2"})
+    claims = {"c1": c1, "c2": _claim("c2", "SST-2")}
+    named = {i: named_in(c.dataset, c.text) for i, c in claims.items()}
+    plan = _planned(["c1", "c2"], ("stanfordnlp/sst2", "train"), ("ylecun/mnist", "train"))
+    got = beyond_one_dataset(plan, {}, named, Found(), claims, {"c1", "c2"})
+    assert got == ("stanfordnlp/sst2", ["c1"])
+
+
 async def test_a_claim_that_needs_two_datasets_ends_at_planning_when_alone(
     store: Store, tmp_path: Path
 ) -> None:
