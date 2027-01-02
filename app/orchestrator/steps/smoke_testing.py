@@ -93,9 +93,11 @@ from app.orchestrator.script_checks import (
     hand_written_gradients,
     misspaced_column,
     object_dtype_tests,
+    read_before_set,
     shared_deadline,
     softmax_twice,
     splits_not_apart,
+    syntax_mistake,
     undefined_name,
 )
 from app.orchestrator.setup_check import (
@@ -1113,6 +1115,7 @@ class SmokeTestingStep:
                 *([broadcast] if broadcast else []),
                 *repeated,
                 *_smoke_hint(outcome, state.passes),
+                *_too_large(outcome, len(claims)),
                 "stdout (tail):",
                 wrap_untrusted(outcome.stdout[-4000:], source="smoke", max_chars=4000),
                 "stderr (tail):",
@@ -1232,6 +1235,23 @@ class SmokeTestingStep:
                 "it for the split, the model's initialization and the data order. The runner "
                 "runs the script once per seed: never loop over seeds inside it (no smoke run "
                 "was spent)"
+            )
+        # A-108: 11 tries of the 47 runs since 2026-12-28 ended in one of these two
+        mistake = early = None
+        with contextlib.suppress(TimeoutError):  # a check, never a reason to fail the run
+            mistake = await ctx.run_cpu(syntax_mistake, ws.files, timeout_s=10)
+        if mistake is not None:
+            raise ToolError(
+                f"workspace/{mistake[0]}:{mistake[1]}: Python cannot read this file: {mistake[2]}. "
+                "Read those lines and fix them (no smoke run was spent)"
+            )
+        with contextlib.suppress(TimeoutError):  # the same
+            early = await ctx.run_cpu(read_before_set, ws.files, timeout_s=10)
+        if early is not None:
+            raise ToolError(
+                f"workspace/{early[0]}:{early[1]} reads {early[2][:80]} before this function sets "
+                "it, which is an UnboundLocalError: set it first, or use the name you meant (no "
+                "smoke run was spent)"
             )
         # A-104 (MC Dropout, 2027-01-02): 8 of its 10 smoke runs went on names
         undefined = None
@@ -2341,6 +2361,22 @@ def _circle(old: dict[str, Any]) -> str:
 def _fix_dropped(why: str) -> P2PError:
     """Ends the loop: `run` hands over the script that had passed before the hint."""
     return P2PError(ErrorCode.SMOKE_EXHAUSTED, f"the reviewed script runs as it was: {why}")
+
+
+def _too_large(outcome: SmokeResult, claims: int) -> list[str]:
+    """A-108: Mixup lost its 14 smoke runs to a network too large for the sandbox, while the
+    other claims' network had run."""
+    killed = outcome.exit_code in (137, -9)
+    late = outcome.exit_code == -1 and "timed out after" in outcome.stderr[-200:]
+    if claims < 2 or not (killed or late):
+        return []
+    return [
+        f"note: the script ran out of {'memory' if killed else 'time'}, and this machine gets no "
+        "larger. First make --smoke lighter (fewer batches, fewer rows). If one claim's model is "
+        "still too large to train here, do not let it cost the others: remove it from the script, "
+        "measure the claims whose models fit, and list that one in `unmeasured` with the reason "
+        "when you call finish"
+    ]
 
 
 def _smoke_hint(outcome: SmokeResult, passes: int) -> list[str]:

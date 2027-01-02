@@ -10,7 +10,9 @@ from app.orchestrator.script_checks import (
     hand_written_gradients,
     misspaced_column,
     object_dtype_tests,
+    read_before_set,
     shared_deadline,
+    syntax_mistake,
     undefined_name,
 )
 
@@ -433,3 +435,41 @@ def test_a_name_set_from_another_file_is_defined() -> None:
     files = {"a.py": b"import model\nmodel.DEVICE = 'cpu'\n", "model.py": b"print(DEVICE)\n"}
     assert undefined_name(files) is None
     assert undefined_name({"model.py": files["model.py"]}) == ("model.py", 1, "DEVICE")
+
+
+def test_a_local_name_read_before_it_is_set_is_found() -> None:
+    """A-108. Mixup, 2027-01-02: `work = epochs * n_train` stood above `n_train = ...`."""
+    code = b"n = 1\ndef main():\n    work = 3 * n\n    n = 5\n    return work\n"
+    assert read_before_set({"a.py": code}) == ("a.py", 3, "n")
+    later = b"def main():\n    if 1:\n        print(np)\n    import numpy as np\n"
+    assert read_before_set({"a.py": later}) == ("a.py", 3, "np")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def f():\n    n = 1\n    return n",
+        "def f(n):\n    print(n)\n    n = 2",
+        "def f():\n    global n\n    print(n)\n    n = 2",
+        "def f():\n  for i in range(3):\n    if i:\n      print(last)\n    last = i",
+        "def f():\n    while True:\n        if go():\n            print(x)\n        x = 1",
+        "def f(xs):\n    a = [\n        x\n        for x in xs\n    ]\n    x = 1\n    return a, x",
+        "def f():\n    g = lambda: n\n    n = 1\n    return g()",
+        "def f():\n    def g():\n        return n\n    n = 1\n    return g()",
+        "def f():\n    try:\n        print(n)\n    except NameError:\n        n = 1",
+        "def f():\n    try:\n        print(n)\n    except Exception:\n        pass\n    n = 1",
+        "def f():\n    n = n0 = 1\n    return (\n        n\n    )",
+        "def f(v):\n  match v:\n    case [n, *rest]:\n      print(n, rest)\n  n = 1\n  rest = 2",
+        "def f():\n    with open('x') as n:\n        print(n)\n    n = 1",
+        "def f():\n    print(\n        (n if (n := 1)\n         else 0))",
+        "x = (",
+    ],
+)
+def test_a_local_name_that_may_be_set_is_not(code: str) -> None:
+    assert read_before_set({"a.py": code.encode()}) is None
+
+
+def test_a_script_python_cannot_read_is_found() -> None:
+    broken = b"x = 1\n    y = 2\n"
+    assert syntax_mistake({"a.py": broken, "notes.md": b"x ="}) == ("a.py", 2, "unexpected indent")
+    assert syntax_mistake({"a.py": b"print('\\d')\n"}) is None

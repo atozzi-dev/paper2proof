@@ -329,6 +329,12 @@ spaces (a name may end with one). The Coder is told the line and the name. Colum
 it in quotes. A script that reads names in ways the code cannot follow (`globals()`, `import *`),
 or that cleans the names it reads, is left alone.
 
+**Python's own errors, and a claim too large (A-108).** `run_smoke` is also refused, at no cost, on
+a file Python cannot read and on a function that reads a local name on a line above every line
+that sets it (never in a loop that sets it, nor where the error is caught). When a smoke run of
+several claims ends on memory or on its time limit, the Coder is told to make `--smoke` lighter
+and, if one claim's model cannot train here, to measure the others and put that one in `unmeasured`.
+
 **No circles (A-78).** `run_smoke` is refused, and no smoke run is spent, on a workspace that
 already failed with the same script and arguments, at any earlier smoke run and not only the last;
 the edit that brings it back says so too. A failure with the error (numbers aside) and the line of
