@@ -53,6 +53,34 @@ async def test_one_of_them_is_asked_about_once(store: Store, tmp_path: Path) -> 
     assert sum("is a result the claims report" in r for r in told) == 1 and calls == 1
 
 
+COPIED = PASS.model_copy(
+    update={"metrics": {**(PASS.metrics or {}), "baseline/top1_accuracy": 0.846}}
+)
+
+
+@pytest.mark.usefixtures("results")
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_baseline_copied_from_the_paper_is_refused_at_finish(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    """A-106. MC Dropout, 2027-01-02: asked once about the number, the Coder kept it, and the
+    paper's own value went to the verdict as the measured baseline."""
+    if fails:
+        monkeypatch.setattr(smoke_testing, "copied_measures", _raises(MemoryError))
+    turns = [_with("1", "pbp = 0.846"), SMOKE, SMOKE, DONE, DONE, _with("2", ""), SMOKE, DONE]
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    models = _models(tmp_path / "m", turns, [], [], [])
+    smoke = FakeSmokeExecutor([COPIED, PASS])
+    step = SmokeTestingStep(models, artifacts, FakeRunStorage(), lambda c, a, f: smoke)
+    assert (await step.run(ctx)).next is StepName.EXECUTING
+    told = [str(m[-1].content) for _, m in models.requests if m[-1].role == "tool"]
+    refused = [r for r in told if "is the paper's own number" in r]
+    assert len(refused) == (0 if fails else 2) and smoke.calls == (1 if fails else 2)
+    if refused:
+        assert "baseline/top1_accuracy" in refused[0] and "workspace/train.py:" in refused[0]
+        assert "`unmeasured`" in refused[0] and "0.846" not in refused[0]
+
+
 @pytest.mark.usefixtures("results")
 @pytest.mark.parametrize("error", [TimeoutError, MemoryError, BrokenProcessPool])
 async def test_a_check_that_fails_never_stops_the_run(

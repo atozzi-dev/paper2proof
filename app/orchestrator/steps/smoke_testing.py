@@ -88,7 +88,7 @@ from app.orchestrator.experiment_review import (
 )
 from app.orchestrator.fallback import package_requests
 from app.orchestrator.fsm import StepResult
-from app.orchestrator.paper_numbers import results_in_code
+from app.orchestrator.paper_numbers import copied_measures, results_in_code
 from app.orchestrator.script_checks import (
     hand_written_gradients,
     misspaced_column,
@@ -126,6 +126,7 @@ from app.orchestrator.steps.common import (
 from app.orchestrator.steps.executing import printable
 from app.storage.artifacts import ArtifactStore
 from app.verdict.calibration import SCHEDULE_PARTS
+from app.verdict.engine import paper_baseline
 from app.verdict.limitations import review_line, setup_line
 from app.verdict.scale import at_most_one, unit_mismatch
 
@@ -1180,6 +1181,36 @@ class SmokeTestingStep:
                 "unchanged (no smoke run was spent)"
             )
 
+    async def _check_copied(
+        self,
+        ctx: RunContext,
+        ws: Workspace,
+        claims: Sequence[tuple[Claim, ClaimType]],
+        args: Finish,
+        metrics: dict[str, Any],
+    ) -> None:
+        """A value of the paper written in the script and declared as measured (A-106): always
+        refused, whatever the Coder answered when it was asked about the number."""
+        known = {claim.id: claim for claim, _ in claims}
+        measures = []
+        for m in args.measures:
+            claim = known[m.claim_id]
+            measures.append((m.claim_id, m.key, float(metrics[m.key]), claim.reported_value))
+            if m.baseline_key is not None:
+                value = float(metrics[m.baseline_key])
+                measures.append((m.claim_id, m.baseline_key, value, paper_baseline(claim)))
+        copied: list[tuple[str, str, str]] = []
+        with contextlib.suppress(Exception):  # a check, never a reason to fail the run
+            copied = await ctx.run_cpu(copied_measures, ws.files, measures, timeout_s=10)
+        if copied:
+            claim_id, key, place = copied[0]
+            raise ToolError(
+                f"{claim_id}: {key} is the paper's own number, written at workspace/{place}: "
+                "nothing measured it. Run that model or method in the script, under the same "
+                "conditions, and write what it gives; then run_smoke again. If it cannot run "
+                "here, remove the number and put the claim in `unmeasured` with the reason"
+            )
+
     async def _check_workspace(self, ctx: RunContext, ws: Workspace, datasets: bool) -> None:
         """Mistakes refused before the sandbox: no smoke run is spent on them."""
         launched = await ctx.run_cpu(launches_processes, ws.files)
@@ -1541,6 +1572,7 @@ class SmokeTestingStep:
             raise ToolError("finish args must match the last passing smoke run's args")
         metrics = last.get("metrics") or {}
         _check_measures(claims, args, metrics, state.difference_warned, state.swap_hints)
+        await self._check_copied(ctx, ws, claims, args, metrics)
         if SCHEDULE_KEY not in metrics:  # without it the runner counts every seed as reduced
             raise ToolError(
                 f"metrics.json lacks `{SCHEDULE_KEY}`: the share of the full run's schedule that "

@@ -450,6 +450,12 @@ setting is likely to equal (three significant digits, or 100,000 and more; not 0
 or the usual means of image datasets) are refused until they are gone; any other match is asked
 about once. No smoke run is spent.
 
+**At finish, a measure copied from the paper (A-106).** `paper_numbers.copied_measures` refuses,
+every time, a declared value that in the smoke run is exactly the paper's (the method's for `key`,
+the baseline's for `baseline_key`) and is written as a number in the script: the Coder measures it
+or puts the claim in `unmeasured`. In production a baseline was `pbp_rmse = 5.67`, and §6.1 then
+read it as a baseline that reaches the paper's value.
+
 **Before the smoke run, a softmax of probabilities (A-91).** `script_checks.softmax_twice` follows
 the output of a softmax through the names, calls and returns of one file. When it reaches a softmax
 again (divided by a temperature or not), `run_smoke` says so once, and no smoke run is spent: in

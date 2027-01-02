@@ -66,15 +66,12 @@ def _results(claims: Sequence[Claim]) -> list[float]:
     return [v for v in dict.fromkeys(usable) if v and _digits(v) >= MIN_DIGITS]
 
 
-def results_in_code(files: dict[str, bytes], claims: Sequence[Claim]) -> Found | None:
-    """Where the numbers of the scripts are the results the claims report, as a fraction or in
-    percent. Comments and texts do not count."""
-    results = _results(claims)
+def _numbers(files: dict[str, bytes]) -> list[tuple[str, float]]:
+    """The numbers of the scripts, each with its "<path>:<line>"."""
     scripts = {path: data for path, data in sorted(files.items()) if path.endswith(".py")}
-    if not results or sum(map(len, scripts.values())) > MAX_PARSED_CHARS:
-        return None
-    found: dict[float, str] = {}
-    telling: set[float] = set()
+    if sum(map(len, scripts.values())) > MAX_PARSED_CHARS:
+        return []
+    numbers = []
     for path, data in scripts.items():
         tree = parsed(data.decode("utf-8", "replace"))
         for node in ast.walk(tree) if tree is not None else ():
@@ -85,11 +82,45 @@ def results_in_code(files: dict[str, bytes], claims: Sequence[Claim]) -> Found |
                 continue
             if isinstance(value, int) and value.bit_length() > 64:
                 continue
-            for result in results:
-                if _same(float(value), result):
-                    found.setdefault(result, f"{path}:{node.lineno}")
-                    if _telling(result, float(value)):
-                        telling.add(result)
+            numbers.append((f"{path}:{node.lineno}", float(value)))
+    return numbers
+
+
+def results_in_code(files: dict[str, bytes], claims: Sequence[Claim]) -> Found | None:
+    """Where the numbers of the scripts are the results the claims report, as a fraction or in
+    percent. Comments and texts do not count."""
+    results = _results(claims)
+    if not results:
+        return None
+    found: dict[float, str] = {}
+    telling: set[float] = set()
+    for place, written in _numbers(files):
+        for result in results:
+            if _same(written, result):
+                found.setdefault(result, place)
+                if _telling(result, written):
+                    telling.add(result)
     if not found:
         return None
     return Found(list(dict.fromkeys(found.values())), len(telling) >= 2)
+
+
+def copied_measures(
+    files: dict[str, bytes], measures: Sequence[tuple[str, str, float, float | None]]
+) -> list[tuple[str, str, str]]:
+    """The measures that are the paper's own number, written in the script: claim, key and place
+    (A-106). `measures`: claim, key, the smoke run's value, the paper's. MC Dropout, 2027-01-02:
+    the baseline was `pbp_rmse = 5.67`, and nothing measured it."""
+    copied = []
+    numbers: list[tuple[str, float]] | None = None
+    for claim_id, key, value, paper in measures:
+        if paper is None or not math.isfinite(paper):
+            continue
+        result = round(abs(paper), 10)
+        if _digits(result) < MIN_DIGITS or _usual(result) or not _same(abs(value), result):
+            continue
+        numbers = _numbers(files) if numbers is None else numbers
+        place = next((where for where, written in numbers if _same(written, result)), None)
+        if place is not None:
+            copied.append((claim_id, key, place))
+    return copied
