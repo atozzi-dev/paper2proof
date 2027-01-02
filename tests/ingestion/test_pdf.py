@@ -1,5 +1,6 @@
 import io
 
+import pytest
 from PIL import Image
 
 from app.ingestion.pdf import pages_with_tables_or_figures, parse_pdf
@@ -29,6 +30,22 @@ def test_rasterize_returns_150_dpi_pngs() -> None:
     png = Image.open(io.BytesIO(images[0].png))
     assert png.format == "PNG"
     assert abs(png.size[0] - 1275) <= 1 and abs(png.size[1] - 1650) <= 1  # 8.5x11 in, 150 dpi
+
+
+def test_a_huge_page_is_drawn_smaller() -> None:
+    """Review of A-103: a page of 200 inches at 150 dpi would take 3 GB."""
+    huge = PDF.replace(b"[0 0 612 792]", b"[0 0 14400 14400]")
+    assert huge != PDF
+    [page] = rasterize_pages(huge, [2])
+    width, height = Image.open(io.BytesIO(page.png)).size
+    assert 3900 <= width <= 4001 and 3900 <= height <= 4001
+
+
+def test_a_broken_pdf_is_a_value_error() -> None:
+    """What the ingestion step turns into INGEST_FAILED: pypdf has errors of its own."""
+    for broken in (b"%PDF-1.4\nnothing", b""):
+        with pytest.raises(ValueError, match="unreadable PDF"):
+            parse_pdf(broken, arxiv_id="0000.00001", title="T")
 
 
 def test_rasterize_caps_the_page_count() -> None:

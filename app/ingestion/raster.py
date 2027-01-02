@@ -1,12 +1,14 @@
 """Rasterize selected PDF pages for the Vision role (pypdfium2, Apache-2.0/BSD)."""
 
 import io
+import math
 from dataclasses import dataclass
 
 import pypdfium2 as pdfium
 
 MAX_PAGES = 20
 DPI = 150
+MAX_PIXELS = 16_000_000  # a page of 200 inches would take 3 GB; letter size has 2 million
 
 
 @dataclass(frozen=True)
@@ -22,7 +24,10 @@ def rasterize_pages(pdf: bytes, pages: list[int], dpi: int = DPI) -> list[Render
         for number in sorted(set(pages))[:MAX_PAGES]:
             if not 1 <= number <= len(document):
                 continue
-            image = document[number - 1].render(scale=dpi / 72).to_pil()
+            page = document[number - 1]
+            width, height = page.get_size()
+            scale = min(dpi / 72, math.sqrt(MAX_PIXELS / max(width * height, 1)))
+            image = page.render(scale=scale).to_pil()
             buffer = io.BytesIO()
             image.save(buffer, format="PNG")
             rendered.append(RenderedPage(page=number, png=buffer.getvalue()))
