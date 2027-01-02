@@ -718,13 +718,15 @@ class PlanningStep:
         notes: list[str] = []
         without = missing(plan, report)
         failed: P2PError | None = None
-        if report.dropped or without:
-            spare, spare_found = await self._spare(ctx, inputs.spare if without else [])
+        # the first plan may leave out the claims without data by itself (A-97)
+        absent = [i for i in claims if i not in planned_first and _no_data(i, said, found)]
+        spare, spare_found = await self._spare(ctx, inputs.spare if without or absent else [])
+        if report.dropped or without or (absent and spare):
             by_id = await self._searched_ids(ctx, [d.id for d in report.dropped])
             feedback = load_prompt("planner_dataset_feedback")
             shown = feedback.render(
                 problems=_problems(report.dropped) or "- none",
-                claims="\n".join(f"- {c}" for c in without) or "- none",
+                claims="\n".join(f"- {c}" for c in [*absent, *without]) or "- none",
                 found=_wrapped_found(by_id),
                 spare=_shown_spare(spare, spare_found),
             )
@@ -768,7 +770,10 @@ class PlanningStep:
                     for c in spare
                 }
                 swaps = sorted(ready, key=lambda c: not ready[c])
-                chosen = _second_claims(retried, said, planned_first, stay, back, swaps)
+                places = len(planned_first) + len(absent)
+                chosen = _second_claims(
+                    retried, said, planned_first, stay, back, swaps, places=places
+                )
                 if not chosen:
                     said = said_first
                 claims |= {c.id: c for c in spare}
@@ -829,11 +834,16 @@ class PlanningStep:
                 ctx,
                 plan,
                 without,
-                planned_first,
+                [*planned_first, *absent],
                 {c.id for c in inputs.claims},
                 {**said_first, **said},
                 found,
                 failed,
+            )
+        elif absent:  # no other claim has its data: the reader is told all the same
+            planned = [*planned_first, *absent]
+            plan = await self._with_data_only(
+                ctx, plan, [], planned, set(claims), said, found, None
             )
         if report.unchecked:
             notes.append(
@@ -938,15 +948,17 @@ def _second_claims(
     stay: Sequence[str],
     back: Sequence[str],
     spare: Sequence[str],
+    *,
+    places: int,
 ) -> list[str]:
     """The claims of the second plan: the first plan's, the selected ones it had left out
-    (`back`) and, for each one still lost, a claim that was not selected (`spare`, in order). So
+    (`back`) and, up to `places` in all, claims that were not selected (`spare`, in order). So
     the model never swaps a claim it could test for one it prefers."""
     wanted = {*retried.claim_ids}
     kept = [c for c in planned_first if (c in wanted or c in stay) and not _gives_up(said, c)]
     kept += [c for c in back if c in wanted and not _gives_up(said, c)]
-    places = max(0, len(planned_first) - len(kept))
-    return [*kept, *[c for c in spare if c in wanted][:places]]
+    others = [c for c in spare if c in wanted and not _gives_up(said, c)]
+    return [*kept, *others[: max(0, places - len(kept))]]
 
 
 def _with_needed(
@@ -965,11 +977,20 @@ def _with_needed(
     return [*needed, *(d for d in second if (d.id.lower(), _split(d)) not in have)]
 
 
+def _no_data(claim_id: str, said: Mapping[str, str], found: Found) -> bool:
+    """Whether a claim the first plan left out has no data: the Planner says so, or its name was
+    searched and nothing came up. Any other is left out by choice."""
+    searched = claim_id in found.by_claim and not found.by_claim[claim_id]
+    return _gives_up(said, claim_id) or (searched and not said.get(claim_id, "").strip())
+
+
 def _why_gone(source: str, claim_id: str, found: Found) -> str:
     """Why a claim is not tested; what only the Planner says is told as its word."""
+    copies = found.by_claim.get(claim_id, ())
+    if not source.strip() and claim_id in found.by_claim and not copies:
+        return "no dataset was found under its name on Hugging Face"
     if source.strip().lower() != UNAVAILABLE:
         return "its dataset cannot be fetched"
-    copies = found.by_claim.get(claim_id, ())
     seen = f" ({copies[0].id} was found under that name)" if copies else ""
     return f"the plan says its data is not available{seen}"
 
