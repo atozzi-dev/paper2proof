@@ -733,3 +733,19 @@ async def test_a_blank_source_is_silence(store: Store, tmp_path: Path) -> None:
     claims = [MC_DROPOUT[0], MC_DROPOUT[1], MC_DROPOUT[4]]
     plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
     assert plan.claim_ids == ["c2", "c8"]
+
+
+async def test_an_offer_leaves_the_planned_datasets_as_they_were(
+    store: Store, tmp_path: Path
+) -> None:
+    """Random trial of A-97: two more splits went over the cap and took the planned one away."""
+    search = _Search({"Concrete Strength": [CONCRETE]})
+    more = [_hf(CONCRETE.id), _hf(WINE.id, "test"), _hf(WINE.id)]
+    models = _Planner(
+        _answer({}, [_hf(WINE.id, "red")], ["c8"]),
+        _answer({"c2": CONCRETE.id}, more),
+    )
+    claims = [MC_DROPOUT[0], MC_DROPOUT[1], MC_DROPOUT[4]]
+    plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c8"}, search)
+    assert plan.claim_ids == ["c8", "c2"]
+    assert [(d.id, d.split) for d in plan.datasets] == [(WINE.id, "red"), (CONCRETE.id, "train")]

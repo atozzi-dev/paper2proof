@@ -806,7 +806,9 @@ class PlanningStep:
                             "claim_types": {
                                 i: claims[i].claim_type for i in chosen or planned_first
                             },
-                            "datasets": _with_needed(second.datasets, whole, said, stay),
+                            "datasets": _after(whole, second.datasets)
+                            if offer
+                            else _with_needed(second.datasets, whole, said, stay),
                         }
                     ),
                     selected={i: c.claim_type for i, c in claims.items()},
@@ -980,6 +982,13 @@ def _second_claims(
     kept += [c for c in back if c in wanted and not _gives_up(said, c)]
     others = [c for c in spare if c in wanted and not _gives_up(said, c)]
     return [*kept, *others[: max(0, places - len(kept))]]
+
+
+def _after(planned: Sequence[DatasetReq], more: Sequence[DatasetReq]) -> list[DatasetReq]:
+    """The planned datasets as they are, then those with another id: one more split of a planned
+    one could go over the cap and take it away."""
+    have = {d.id.lower() for d in planned}
+    return [*planned, *(d for d in more if d.id.lower() not in have)]
 
 
 def _with_needed(
