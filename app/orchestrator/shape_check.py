@@ -12,10 +12,11 @@ from app.orchestrator.script_checks import parsed
 COLUMN, FLAT = "column", "flat"
 FRAME = "frame"  # df[["y"]]: a column once it is an array
 PAIRS = "pairs"  # a column minus a flat array: every pair
-Kind = str | tuple["Kind", ...] | None
+Kind = str | tuple[str | None, ...] | None  # a tuple in a tuple is not followed
 Env = dict[str, Kind]
 
 MAX_STEPS = 50_000
+MAX_TOGETHER = 16  # values returned or assigned together
 MAX_CALLS = 12  # functions inside functions
 _MODULES = frozenset({"np", "numpy", "torch", "jnp"})
 _KEEP = frozenset(
@@ -61,11 +62,13 @@ class _TooLong(Exception):
 
 
 def _number(node: ast.expr | None) -> int | None:
-    try:
-        value = ast.literal_eval(node) if node is not None else None
-    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-        return None
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    match node:
+        case ast.Constant(value=int() as value) if not isinstance(value, bool):
+            return value
+        case ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=int() as value)):
+            return -value
+        case _:
+            return None
 
 
 def _axis(call: ast.Call, place: int) -> ast.expr | None:
@@ -89,7 +92,7 @@ def _merged(one: Env, other: Env) -> Env:
 
 
 class _Reading:
-    def __init__(self, tree: ast.Module) -> None:
+    def __init__(self, tree: ast.Module, steps: int) -> None:
         self.functions: dict[str, _Function] = {}
         twice = set()
         for node in ast.walk(tree):
@@ -102,13 +105,20 @@ class _Reading:
         self.found: tuple[int, int | None] | None = None
         self.calls: list[int] = []  # the lines of the calls being read
         self.read: dict[tuple[str, tuple[tuple[str, Kind], ...]], Kind] = {}
-        self.steps = 0
+        self.steps = steps  # one allowance for all the files
 
     def block(self, body: Sequence[ast.stmt], env: Env, returns: list[Kind]) -> None:
         for stmt in body:
+            self.step()
             self.statement(stmt, env, returns)
 
+    def step(self, size: int = 1) -> None:
+        self.steps += size
+        if self.steps > MAX_STEPS:
+            raise _TooLong
+
     def branch(self, body: Sequence[ast.stmt], env: Env, returns: list[Kind]) -> Env:
+        self.step(len(env))  # copied here and compared after
         inner = dict(env)
         self.block(body, inner, returns)
         return inner
@@ -164,22 +174,23 @@ class _Reading:
 
     @staticmethod
     def both(left: Kind, right: Kind, pairwise: bool) -> Kind:
-        if PAIRS in (left, right):
+        kinds = [k for k in (left, right) if isinstance(k, str)]
+        if PAIRS in kinds:
             return PAIRS
-        if {left, right} == {COLUMN, FLAT}:
+        if COLUMN in kinds and FLAT in kinds:
             return PAIRS if pairwise else None
-        known = [k for k in (left, right) if k in (COLUMN, FLAT)]
+        known = [k for k in kinds if k in (COLUMN, FLAT)]
         return known[0] if known else None  # the other is taken for a number
 
     def kind(self, node: ast.expr, env: Env) -> Kind:
-        self.steps += 1
-        if self.steps > MAX_STEPS:
-            raise _TooLong
+        self.step()
         match node:
             case ast.Name(id=name):
                 return env.get(name)
             case ast.Tuple(elts=elts):
-                return tuple(self.kind(e, env) for e in elts)
+                kinds = [self.kind(e, env) for e in elts]
+                single = tuple(None if isinstance(k, tuple) else k for k in kinds)
+                return single if len(single) <= MAX_TOGETHER else None
             case ast.BinOp(left=left, op=op, right=right):
                 one, other = self.kind(left, env), self.kind(right, env)
                 if isinstance(op, ast.MatMult):
@@ -285,6 +296,7 @@ class _Reading:
         names = [a.arg for a in (*function.args.posonlyargs, *function.args.args)]
         given: Env = dict(zip(names, args, strict=False))
         given |= {k: v for k, v in named.items() if k is not None}
+        self.step(len(given))
         key = name, tuple(sorted(given.items(), key=lambda item: item[0]))
         if key in self.read:
             return self.read[key]
@@ -303,15 +315,17 @@ class _Reading:
 def metric_on_two_shapes(files: dict[str, bytes]) -> str | None:
     """Where (`path:line`) a whole mean or sum is taken over a column minus (or compared with) a
     flat array, with the line of the call when it is in a function."""
+    steps = 0
     for path in sorted(files):
         if not path.endswith(".py"):
             continue
         tree = parsed(files[path].decode("utf-8", "replace"))
         if tree is None:
             continue
-        reading = _Reading(tree)
+        reading = _Reading(tree, steps)
         with contextlib.suppress(_TooLong, RecursionError):  # what was found before still counts
             reading.block(tree.body, {}, [])
+        steps = reading.steps
         if reading.found is not None:
             line, caller = reading.found
             return f"{path}:{line}" + (f" (called at line {caller})" if caller else "")

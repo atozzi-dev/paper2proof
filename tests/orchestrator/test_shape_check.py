@@ -1,5 +1,7 @@
 """A metric computed on a column and a flat array is found before the smoke run (A-98)."""
 
+import time
+
 import pytest
 
 from app.orchestrator.shape_check import metric_on_two_shapes
@@ -92,3 +94,27 @@ def test_hostile_code_ends() -> None:
     assert _at("x = a" + " - a" * 20_000) is None
     calls = "".join(f"def f{i}(x):\n    f{i + 1}(x)\n    f{i + 1}(x.ravel())\n" for i in range(300))
     assert _at(calls + "f0(a)") is None
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x = ()\n" + "x = (x, x)\n" * 60 + "z = x - 1\nf = g(x)",
+        "x = ()\n" + ("x = " + "(" * 90 + "x" + ",)" * 90 + "\n") * 300 + "z = x - 1",
+        "def f(a):\n"
+        + "    pass\n" * 5_000
+        + "".join(f"f(q{i}=b.ravel())\n" for i in range(2_000)),
+        "".join(f"v{i} = a.ravel()\n" for i in range(8_000)) + "if c:\n    pass\n" * 8_000,
+    ],
+    ids=["shared", "deep", "statements", "names"],
+)
+def test_a_script_made_to_last_ends_soon(code: str) -> None:
+    """Security review of A-98: each of these held one of the two CPU workers, or killed it."""
+    start = time.perf_counter()
+    assert metric_on_two_shapes({f"{n}.py": code.encode() for n in "abc"}) is None
+    assert time.perf_counter() - start < 3
+
+
+def test_two_values_returned_together_are_known() -> None:
+    code = "def f():\n    return a.reshape(-1, 1), b.ravel()\ny, p = f()\nm = np.mean((y - p) ** 2)"
+    assert _at(code) == "train.py:4"

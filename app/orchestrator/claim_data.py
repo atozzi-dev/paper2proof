@@ -80,7 +80,7 @@ def named_not_planned(
     added: list[DatasetReq] = []
     for claim_id in plan.claim_ids:
         source, claim = said.get(claim_id, "").strip(), claims.get(claim_id)
-        if claim is None or not is_dataset_id(source) or source.lower() in have or _in_code(claim):
+        if claim is None or not is_dataset_id(source) or source.lower() in have or in_code(claim):
             continue
         split = _split_of(source, claim, found)
         if split is None:
@@ -115,10 +115,10 @@ def claims_without_data(
             continue
         claim = claims.get(claim_id)
         if source:
-            an_id = is_dataset_id(source) and claim is not None and not _in_code(claim)
+            an_id = is_dataset_id(source) and claim is not None and not in_code(claim)
             without = source == UNAVAILABLE or source in gone or an_id
         else:
-            without = bool(gone) and not have and claim is not None and not _in_code(claim)
+            without = bool(gone) and not have and claim is not None and not in_code(claim)
         if without:
             missing.append(claim_id)
     return missing
@@ -131,6 +131,6 @@ _PERHAPS_IN_CODE = re.compile(  # as papers call the data of scikit-learn or of 
 )
 
 
-def _in_code(claim: Claim) -> bool:
+def in_code(claim: Claim) -> bool:
     text = claim.dataset[:4096]
     return comes_with_code(text) or _PERHAPS_IN_CODE.search(text) is not None

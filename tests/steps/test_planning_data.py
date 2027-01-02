@@ -652,3 +652,38 @@ async def test_a_claim_without_data_takes_no_free_place(store: Store, tmp_path: 
     plan, [warning] = await _run(store, tmp_path, models, claims, FIRST, _Search({}))
     assert plan.claim_ids == ["c2", "c3"]
     assert "c1 is not tested" in warning.message and "c5" not in warning.message
+
+
+async def test_an_offer_never_costs_a_claim_that_had_its_data(store: Store, tmp_path: Path) -> None:
+    """Security review of A-97: the second answer gave up the claim the first plan could test,
+    for one whose data does not exist, and the run ended with NO_CLAIMS."""
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    models = _Planner(
+        _answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]),
+        _answer({"c2": "unavailable", "c8": "made/up"}, [_hf("made/up")], ["c8"]),
+    )
+    plan, warnings = await _run(store, tmp_path, models, MC_DROPOUT, FIRST, search)
+    assert plan.claim_ids == ["c2"] and [d.id for d in plan.datasets] == [CONCRETE.id]
+    assert any("c1 is not tested" in w.message for w in warnings)
+
+
+@pytest.mark.parametrize("first", [{}, {"c1": "unavailable"}])
+async def test_a_claim_without_data_does_not_come_back_in_silence(
+    store: Store, tmp_path: Path, first: dict[str, str]
+) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    both = {"c2": CONCRETE.id, "c8": WINE.id}
+    models = _Planner(
+        _answer({"c2": CONCRETE.id, **first}, [_hf(CONCRETE.id)], ["c2"]),
+        _answer(both, [_hf(CONCRETE.id), _hf(WINE.id, "red")], ["c1", "c2", "c8"]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, FIRST, search)
+    assert plan.claim_ids == ["c2", "c8"]
+
+
+async def test_data_made_in_code_is_not_missing(store: Store, tmp_path: Path) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    models = _Planner(_answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]))
+    claims = [_claim("c1", "toy regression function"), MC_DROPOUT[1], MC_DROPOUT[4]]
+    plan, warnings = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2"] and len(models.asked) == 1 and not warnings

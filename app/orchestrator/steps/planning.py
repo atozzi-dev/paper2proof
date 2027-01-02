@@ -63,6 +63,7 @@ from app.orchestrator.claim_data import (
     Found,
     PlanProposal,
     claims_without_data,
+    in_code,
     named_not_planned,
 )
 from app.orchestrator.context import RunContext
@@ -719,9 +720,11 @@ class PlanningStep:
         without = missing(plan, report)
         failed: P2PError | None = None
         # the first plan may leave out the claims without data by itself (A-97)
-        absent = [i for i in claims if i not in planned_first and _no_data(i, said, found)]
+        absent = [i for i in claims if i not in planned_first and _no_data(claims[i], said, found)]
+        first = plan, report
         spare, spare_found = await self._spare(ctx, inputs.spare if without or absent else [])
-        if report.dropped or without or (absent and spare):
+        offer = not (report.dropped or without)  # the first plan can run as it is
+        if not offer or (absent and spare):
             by_id = await self._searched_ids(ctx, [d.id for d in report.dropped])
             feedback = load_prompt("planner_dataset_feedback")
             shown = feedback.render(
@@ -756,9 +759,14 @@ class PlanningStep:
                     **retried.claim_data,
                 }
                 # the data a claim had is still planned (_with_needed), whatever is said now
-                said |= {
-                    c: said_first[c] for c in stay if c in said_first and not _gives_up(said, c)
-                }
+                # (an offer is no reason to give up a claim that has its data: A-97)
+                for c in stay:
+                    if c in said_first and (offer or not _gives_up(said, c)):
+                        said[c] = said_first[c]
+                    elif offer and _gives_up(said, c):
+                        del said[c]
+                # a claim left out for lack of data comes back only with its source
+                silence = {c: UNAVAILABLE for c in absent if c not in retried.claim_data}
                 # a dataset with a split missing is planned anew when its training split is listed
                 anew = {d.id.lower() for d in retried.datasets if _split(d) == DEFAULT_SPLIT}
                 broken = {d.id.lower() for d in before} & anew
@@ -772,7 +780,13 @@ class PlanningStep:
                 swaps = sorted(ready, key=lambda c: not ready[c])
                 places = len(planned_first) + len(absent)
                 chosen = _second_claims(
-                    retried, said, planned_first, stay, back, swaps, places=places
+                    retried,
+                    {**said, **silence},
+                    planned_first,
+                    stay,
+                    back,
+                    swaps,
+                    places=places,
                 )
                 if not chosen:
                     said = said_first
@@ -830,6 +844,8 @@ class PlanningStep:
                     },
                 )
             without = missing(plan, report)
+            if offer and not set(plan.claim_ids) - set(without):
+                (plan, report), without, said = first, [], said_first  # it could run all along
             plan = await self._with_data_only(
                 ctx,
                 plan,
@@ -977,11 +993,13 @@ def _with_needed(
     return [*needed, *(d for d in second if (d.id.lower(), _split(d)) not in have)]
 
 
-def _no_data(claim_id: str, said: Mapping[str, str], found: Found) -> bool:
+def _no_data(claim: Claim, said: Mapping[str, str], found: Found) -> bool:
     """Whether a claim the first plan left out has no data: the Planner says so, or its name was
     searched and nothing came up. Any other is left out by choice."""
-    searched = claim_id in found.by_claim and not found.by_claim[claim_id]
-    return _gives_up(said, claim_id) or (searched and not said.get(claim_id, "").strip())
+    if _gives_up(said, claim.id):
+        return True
+    nothing_found = claim.id in found.by_claim and not found.by_claim[claim.id]
+    return nothing_found and not said.get(claim.id, "").strip() and not in_code(claim)
 
 
 def _why_gone(source: str, claim_id: str, found: Found) -> str:

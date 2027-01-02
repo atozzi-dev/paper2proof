@@ -708,6 +708,7 @@ class SmokeTestingStep:
                 usual = "required"
                 continue
             messages.append(Message.tool_request(completion.content, completion.tool_calls))
+            told = False  # equal calls sent together count once: none has seen an answer
             for call in completion.tool_calls:
                 signature = (call.name, call.arguments)
                 try:
@@ -827,10 +828,11 @@ class SmokeTestingStep:
                     failed, times = None, 0
                 except ToolError as err:
                     result = f"ERROR: {err}"
-                    times = times + 1 if refusal == (*signature, result) else 1
-                    refusal = (*signature, result)
-                    # an outage answers run_smoke the same way each time, and may end
-                    if times >= SAME_REFUSALS and call.name != "run_smoke":
+                    if refusal != (*signature, result):
+                        refusal, times = (*signature, result), 0
+                    times, told = times + (not told), True
+                    # an outage answers these the same way each time, and may end
+                    if times >= SAME_REFUSALS and call.name not in ("run_smoke", "search_docs"):
                         raise P2PError(
                             ErrorCode.SMOKE_EXHAUSTED,
                             f"the Coder sent the same refused call {times} times in a row",

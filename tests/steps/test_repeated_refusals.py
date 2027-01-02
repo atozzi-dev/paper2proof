@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 
 from app.domain.errors import P2PError
-from app.domain.models import ErrorCode
+from app.domain.models import ErrorCode, StepName
+from app.models.client import Completion
 from app.orchestrator.steps import smoke_testing
 from app.orchestrator.steps.smoke_testing import SmokeTestingStep
 from app.storage.store import Store
@@ -72,3 +73,31 @@ async def test_a_shape_check_that_fails_never_stops_the_run(
     monkeypatch.setattr(smoke_testing, "metric_on_two_shapes", _broken)
     results, calls = await _results(store, tmp_path, [_script("1", "b.ravel()"), SMOKE, DONE])
     assert not any("(n, 1)" in r for r in results) and calls == 1
+
+
+async def test_one_answer_with_many_equal_calls_counts_once(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security review of A-98: the model has not seen the first refusal yet."""
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    models = _models(tmp_path / "m", [_write("1"), SMOKE, BARE, BARE, DONE], [], [], [])
+    one = models.complete
+
+    async def many(*args: Any, **kwargs: Any) -> Completion:
+        answer = await one(*args, **kwargs)
+        [call] = answer.tool_calls
+        bare = call.name == "finish" and "measures" not in call.arguments
+        calls = [call.model_copy(update={"id": f"{call.id}-{n}"}) for n in range(8 if bare else 1)]
+        return answer.model_copy(update={"tool_calls": calls})
+
+    monkeypatch.setattr(models, "complete", many)
+    smoke = FakeSmokeExecutor([PASS])
+    step = SmokeTestingStep(models, artifacts, FakeRunStorage(), lambda c, a, f: smoke)
+    assert (await step.run(ctx)).next is StepName.EXECUTING
+
+
+async def test_an_outage_of_the_search_does_not_end_the_loop(store: Store, tmp_path: Path) -> None:
+    look: Turn = ("search_docs", {"query": "pandas read_parquet"})
+    turns = [_write("1"), *[look] * (smoke_testing.SAME_REFUSALS + 2), SMOKE, DONE]
+    results, calls = await _results(store, tmp_path, turns)
+    assert calls == 1 and sum(r.startswith("ERROR") for r in results) > smoke_testing.SAME_REFUSALS
