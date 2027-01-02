@@ -431,7 +431,7 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
 **Before the smoke run, the paper's results (A-100).** `paper_numbers.results_in_code` looks for
 the values the claims report (the method's and the baseline's, as a fraction or in percent, with
 two significant digits or more) among the numbers of the workspace's Python. Two of them that no
-setting is likely to equal (three significant digits, or 100,000 and more; not 0.99, powers of two
+setting is likely to equal (three significant digits, or 100,000 and more; not 0.99, multiples of 32
 or the usual means of image datasets) are refused until they are gone; any other match is asked
 about once. No smoke run is spent.
 

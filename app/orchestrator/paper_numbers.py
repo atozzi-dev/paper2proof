@@ -41,9 +41,12 @@ def _usual(value: float) -> bool:
     return value >= 1 and value == int(value) and int(value).bit_count() == 1  # 32, 64, 128
 
 
-def _telling(value: float) -> bool:
-    """A value no setting is likely to have: 12 epochs, 0.15 or 1200 units are not."""
+def _telling(value: float, written: float) -> bool:
+    """A value no setting is likely to have: 12 epochs, 0.15 or 1200 units are not, nor are
+    768 units for a result of 7.68."""
     if _usual(value) or _usual(round(value / 100, 10)):
+        return False
+    if 32 <= written < 100_000 and written % 32 == 0:
         return False
     return _digits(value) >= 3 or value >= 100_000
 
@@ -71,6 +74,7 @@ def results_in_code(files: dict[str, bytes], claims: Sequence[Claim]) -> Found |
     if not results or sum(map(len, scripts.values())) > MAX_PARSED_CHARS:
         return None
     found: dict[float, str] = {}
+    telling: set[float] = set()
     for path, data in scripts.items():
         tree = parsed(data.decode("utf-8", "replace"))
         for node in ast.walk(tree) if tree is not None else ():
@@ -82,8 +86,10 @@ def results_in_code(files: dict[str, bytes], claims: Sequence[Claim]) -> Found |
             if isinstance(value, int) and value.bit_length() > 64:
                 continue
             for result in results:
-                if result not in found and _same(float(value), result):
-                    found[result] = f"{path}:{node.lineno}"
+                if _same(float(value), result):
+                    found.setdefault(result, f"{path}:{node.lineno}")
+                    if _telling(result, float(value)):
+                        telling.add(result)
     if not found:
         return None
-    return Found(list(dict.fromkeys(found.values())), sum(map(_telling, found)) >= 2)
+    return Found(list(dict.fromkeys(found.values())), len(telling) >= 2)

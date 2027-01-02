@@ -48,6 +48,8 @@ def test_the_script_that_invented_naus_results_is_found() -> None:
         ("batch, width = 128, 256", [_claim(128), _claim(256)], False),
         ("x = x.view(-1, 28 * 28)\nepochs = 12", [_claim(28.0), _claim(12.0)], False),
         ("epochs, hidden = 15, 1200", [_claim(15.0), _claim(12.0)], False),
+        ("hidden, seq = 768, 384", [_claim(7.68), _claim(3.84)], False),
+        ("hidden, seq, a, b = 768, 384, 7.68, 3.84", [_claim(7.68), _claim(3.84)], True),
         ("mean = (0.485, 0.456, 0.406)", [_claim(48.5), _claim(45.6)], False),
     ],
 )

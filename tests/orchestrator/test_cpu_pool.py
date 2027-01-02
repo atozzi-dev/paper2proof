@@ -37,6 +37,14 @@ def slow_double(x: int, started: str, go: str) -> int:
     return 2 * x
 
 
+def count_starts(mark: str, go: str) -> int:
+    with Path(mark).open("a") as file:
+        file.write("x")
+    while not Path(go).exists():
+        time.sleep(0.02)
+    return len(Path(mark).read_text())
+
+
 def refuse() -> None:
     raise ValueError("no")
 
@@ -125,6 +133,22 @@ def test_work_nobody_waits_for_does_not_hold_the_pool(tmp_path: Path) -> None:
             time.sleep(0.02)
         assert all(call.cancel() for call in given_up)
         assert made.submit(double, 4).result(30) == 8  # LIMIT_S, 15 minutes, before
+    finally:
+        made.shutdown(wait=False, cancel_futures=True)
+
+
+def test_a_call_given_up_in_line_ends_nobody(tmp_path: Path) -> None:
+    """A pool says "running" of a call in line too: the two before it would be killed."""
+    made = CpuPool(_workers, size=2, grace_s=0.3)
+    try:
+        go, marks = str(tmp_path / "go"), [tmp_path / "h1", tmp_path / "h2"]
+        honest = [made.submit(count_starts, str(mark), go) for mark in marks]
+        while not all(mark.exists() for mark in marks):
+            time.sleep(0.02)
+        made.submit(slow_double, 1, str(tmp_path / "late"), go).cancel()
+        time.sleep(1.5)
+        Path(go).touch()
+        assert [call.result(30) for call in honest] == [1, 1]
     finally:
         made.shutdown(wait=False, cancel_futures=True)
 

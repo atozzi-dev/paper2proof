@@ -9,7 +9,7 @@ hold the whole pool; what it was doing is not done again. Only pure functions ru
 one twice is harmless.
 
 A pool calls back with its own lock held: nothing here calls a pool from a callback, nor with
-this class's lock held."""
+this class's lock held (making a new one is no call)."""
 
 import contextlib
 import logging
@@ -42,6 +42,7 @@ class CpuPool(Executor):
         self._lock = threading.Lock()
         self._pool = workers(size)
         self._closed = False
+        self._at_work: dict[Future[Any], ProcessPoolExecutor] = {}  # in the order they came
         self._seats = threading.Semaphore(size)  # no more workers alone than in the pool
 
     def submit[**P, T](self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
@@ -77,7 +78,9 @@ class CpuPool(Executor):
         pool: ProcessPoolExecutor,
         call: Callable[[ProcessPoolExecutor], Future[T]],
     ) -> None:
-        late = threading.Event()
+        late, over = threading.Event(), threading.Event()
+        with self._lock:
+            self._at_work[inner] = pool
 
         def end() -> None:
             if inner.running():
@@ -85,14 +88,23 @@ class CpuPool(Executor):
                 log.error("cpu_worker_ended: busy too long, or nobody waits for it")
                 _kill(pool)
 
-        timers = [threading.Timer(s, end) for s in (self._limit_s, self._grace_s)]
-        for timer in timers:
-            timer.daemon = True
-        limit, grace = timers
+        def unwanted() -> None:
+            """Ends a call nobody waits for, once it had `grace_s` in a worker."""
+            started = self._started(inner)
+            while not over.wait(self._grace_s):
+                if started:
+                    end()
+                    return
+                started = self._started(inner)
+
+        limit = threading.Timer(self._limit_s, end)
+        limit.daemon = True
 
         def done(finished: Future[T]) -> None:
             limit.cancel()
-            grace.cancel()  # one that is started later ends by itself: nothing is running
+            over.set()
+            with self._lock:
+                self._at_work.pop(inner, None)
             if late.is_set():
                 _fail(outer, TimeoutError("the CPU work took too long"))
             elif _broke(finished) and not outer.cancelled():
@@ -105,11 +117,18 @@ class CpuPool(Executor):
 
         def dropped(given_up: Future[T]) -> None:
             if given_up.cancelled() and not inner.cancel() and not inner.done():
-                grace.start()
+                threading.Thread(target=unwanted, daemon=True).start()
 
         limit.start()
         inner.add_done_callback(done)
         outer.add_done_callback(dropped)
+
+    def _started(self, inner: Future[Any]) -> bool:
+        """In a worker, not only in line: a pool calls both running. Work is taken in order."""
+        with self._lock:
+            pool = self._at_work.get(inner)
+            beside = [future for future, its in self._at_work.items() if its is pool]
+        return inner in beside[: self._size]
 
     def _start[T](
         self,

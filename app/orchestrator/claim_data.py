@@ -12,7 +12,7 @@ from pydantic import Field, field_validator
 
 from app.discovery.hf_datasets import USUAL_SPLITS
 from app.discovery.hf_search import Candidate
-from app.discovery.known_datasets import KnownDataset, comes_with_code
+from app.discovery.known_datasets import KnownDataset, comes_with_code, named_in
 from app.domain.discovery import DEFAULT_SPLIT, HF_DATASET_ID
 from app.domain.models import Claim, DatasetReq, Plan
 
@@ -124,11 +124,19 @@ def claims_without_data(
     return missing
 
 
+def needs_them_all(claim: Claim) -> bool:
+    """ "MNIST to SST-2": the claim's data is several datasets, and its text does not name one of
+    them as the one measured."""
+    of_data, of_text = (named_in(field[:4096], "") for field in (claim.dataset, claim.text))
+    return len(of_data) > 1 and len(of_text) != 1
+
+
 def beyond_one_dataset(
     plan: Plan,
     said: Mapping[str, str],
     named: Mapping[str, Sequence[KnownDataset]],
     found: Found,
+    claims: Mapping[str, Claim],
     selected: Collection[str],
 ) -> tuple[str, list[str]] | None:
     """(the dataset to keep, the claims that need another one), for a plan with several (A-101):
@@ -145,10 +153,12 @@ def beyond_one_dataset(
             of.ids & planned.keys() for of in named.get(claim_id, ()) if of.ids & planned.keys()
         ]
         copies = {c.id.lower() for c in found.by_claim.get(claim_id, ())}
-        if len(known) > 1:  # "MNIST to SST-2": it needs them all
+        claim = claims.get(claim_id)
+        if len(known) > 1 and claim is not None and needs_them_all(claim):
             uses[claim_id] = set.intersection(*map(set, known))
             continue
-        for its in ({source}, *known, copies):
+        in_text = {i for of in named_in(claim.text[:4096], "") for i in of.ids} if claim else set()
+        for its in ({source}, in_text, set().union(*known), copies):
             if its & planned.keys():
                 uses[claim_id] = {*its} & planned.keys()
                 break

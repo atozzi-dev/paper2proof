@@ -879,7 +879,7 @@ class PlanningStep:
         if self._one_dataset:
             first_choice = {c.id for c in inputs.claims}
             beyond = beyond_one_dataset(
-                plan, {**said_first, **said}, named, found, selected=first_choice
+                plan, {**said_first, **said}, named, found, claims, first_choice
             )
             if beyond is not None:
                 plan = await self._on_one_dataset(ctx, plan, *beyond)
@@ -915,7 +915,10 @@ class PlanningStep:
                 "claim_ids": left,
                 "claim_types": {c: plan.claim_types[c] for c in left},
                 "datasets": [d for d in plan.datasets if d.id.lower() == chosen.lower()],
-                "notes": [*plan.notes, *notes],
+                "notes": [
+                    *(n for n in plan.notes if n not in {_in_place(c) for c in gone}),
+                    *notes,
+                ],
             }
         )
 
@@ -943,11 +946,7 @@ class PlanningStep:
             )
         gone = [c for c in dict.fromkeys([*planned_first, *without]) if c not in left]
         notes = [f"{c} is not tested: {_why_gone(said.get(c, ''), c, found)}" for c in gone]
-        notes += [
-            f"{c} is tested in place of a selected claim without data"
-            for c in left
-            if c not in selected
-        ]
+        notes += [_in_place(c) for c in left if c not in selected]
         if notes:
             await ctx.emit(
                 EventType.WARNING, {"code": "CLAIM_WITHOUT_DATA", "message": "; ".join(notes)}
@@ -976,6 +975,10 @@ class PlanningStep:
         names = {i: (i.split("/")[-1], None) for i in dict.fromkeys(ids)}
         found = await self._searched(ctx, list(dict.fromkeys(names.values())))
         return {i: found[name] for i, name in names.items() if name in found}
+
+
+def _in_place(claim_id: str) -> str:
+    return f"{claim_id} is tested in place of a selected claim without data"
 
 
 def _named_in(claim: Claim) -> list[KnownDataset]:
