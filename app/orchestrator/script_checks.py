@@ -239,6 +239,110 @@ def undefined_name(files: dict[str, bytes]) -> tuple[str, int, str] | None:
     return None
 
 
+_CATCHES_NAMES = _CATCH_ALL | {"NameError", "UnboundLocalError"}
+
+
+def _catches_names(node: ast.Try) -> bool:
+    caught = [h.type for h in node.handlers]
+    return None in caught or any(
+        isinstance(n, ast.Name) and n.id in _CATCHES_NAMES
+        for kind in caught
+        if kind is not None
+        for n in ast.walk(kind)
+    )
+
+
+def _bound_by(node: ast.AST) -> list[str]:
+    """The names a node sets in the function it is in."""
+    if isinstance(node, ast.Name):
+        return [node.id] if isinstance(node.ctx, ast.Store) else []
+    if isinstance(node, ast.alias):
+        return [(node.asname or node.name).split(".")[0]]
+    if isinstance(node, (*_FUNCTION, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar):
+        return [node.name] if node.name else []
+    return [node.rest] if isinstance(node, ast.MatchMapping) and node.rest else []
+
+
+def _early_read(function: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, str] | None:
+    """The first read of a local name on a line above every line that sets it. Not in a loop that
+    sets it (an earlier turn may have), nor where the error is caught."""
+    given = {a.arg for a in ast.walk(function.args) if isinstance(a, ast.arg)}  # or not local
+    sets: dict[str, int] = {}
+    set_in: set[tuple[int, str]] = set()  # the loops that set a name
+    reads: list[tuple[int, str, tuple[int, ...]]] = []
+    left: list[tuple[ast.AST, tuple[int, ...], bool]] = [(n, (), False) for n in function.body]
+    while left:
+        node, loops, caught = left.pop()
+        for name in _bound_by(node):
+            line = getattr(node, "lineno", function.lineno)
+            sets[name] = min(line, sets.get(name, line))
+            set_in |= {(loop, name) for loop in loops}
+        if isinstance(node, ast.Global | ast.Nonlocal):
+            given |= set(node.names)
+        elif isinstance(node, _COMPREHENSION):  # names of its own, but for a walrus
+            given |= {n.target.id for n in ast.walk(node) if isinstance(n, ast.NamedExpr)}
+        elif isinstance(node, ast.NamedExpr):  # set in the middle of an expression
+            given.add(node.target.id)
+            left.append((node.value, loops, caught))
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and not caught:
+            reads.append((node.lineno, node.id, loops))
+        elif isinstance(node, ast.Try):
+            body = caught or _catches_names(node)
+            left.extend((n, loops, body) for n in node.body)
+            after = (*node.handlers, *node.orelse, *node.finalbody)
+            left.extend((n, loops, caught) for n in after)
+        elif not isinstance(node, (*_FUNCTION, ast.ClassDef, ast.Lambda)):
+            if isinstance(node, ast.For | ast.AsyncFor | ast.While):
+                loops = (*loops, id(node))
+            left.extend((n, loops, caught) for n in ast.iter_child_nodes(node))
+    early = [
+        (line, name)
+        for line, name, loops in reads
+        if name in sets
+        and line < sets[name]
+        and name not in given
+        and not any((loop, name) in set_in for loop in loops)
+    ]
+    return min(early, default=None)
+
+
+def read_before_set(files: dict[str, bytes]) -> tuple[str, int, str] | None:
+    """A local name that a function reads before it sets it: file, line, name (A-108). The
+    script ends with an UnboundLocalError as soon as it gets there."""
+    sources = [p for p in sorted(files) if p.endswith(".py")]
+    if sum(len(files[p]) for p in sources) > MAX_CHECKED_BYTES:
+        return None
+    for path in sources:
+        tree = parsed(files[path].decode("utf-8", "replace"))
+        if tree is None:
+            continue
+        functions = [
+            n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+        ]
+        found = min((e for f in functions if (e := _early_read(f)) is not None), default=None)
+        if found is not None:
+            return path, *found
+    return None
+
+
+def syntax_mistake(files: dict[str, bytes]) -> tuple[str, int, str] | None:
+    """A file Python cannot read: file, line, Python's own message (A-108)."""
+    for path in sorted(files):
+        if not path.endswith(".py") or len(files[path]) > MAX_CHECKED_BYTES:
+            continue
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ast.parse(files[path])
+        except SyntaxError as err:
+            return path, err.lineno or 1, str(err.msg)[:200]
+        except (ValueError, RecursionError, MemoryError):
+            continue
+    return None
+
+
 MAX_NAME = 80
 # A size of a validation set, not the set itself (`val_loader` may read the test split).
 _SET = r"(?:val|valid|validation|held_?out|holdout|dev)"
