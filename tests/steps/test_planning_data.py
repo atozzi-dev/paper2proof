@@ -20,6 +20,7 @@ from app.models.fake import FakeModelClient
 from app.orchestrator.claim_data import (
     Found,
     PlanProposal,
+    beyond_one_dataset,
     claims_without_data,
     named_not_planned,
 )
@@ -137,6 +138,7 @@ async def _run(
     search: _Search | None = None,
     hint: str | None = None,
     listed: str | None = None,
+    one_dataset: bool = False,
 ) -> tuple[Plan, list[WarningPayload]]:
     artifacts = LocalArtifactStore(tmp_path)
     linked = [DatasetReq(kind="hf", id=listed)] if listed else []
@@ -157,6 +159,7 @@ async def _run(
         dataset_check=_check,
         dataset_search=search,
         targets=CPU_ONLY,
+        one_dataset=one_dataset,
     )
     result = await step.run(ctx)
     assert result.output_ref is not None
@@ -749,3 +752,41 @@ async def test_an_offer_leaves_the_planned_datasets_as_they_were(
     plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c8"}, search)
     assert plan.claim_ids == ["c8", "c2"]
     assert [(d.id, d.split) for d in plan.datasets] == [(WINE.id, "red"), (CONCRETE.id, "train")]
+
+
+async def test_a_run_uses_one_dataset_until_a_smoke_run_has_them_all(
+    store: Store, tmp_path: Path
+) -> None:
+    """MC Dropout, 2027-01-02: the smoke run had the concrete rows only, and the script, which
+    read the wine too, failed 10 times (A-101)."""
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    both = {"c2": CONCRETE.id, "c8": WINE.id}
+    models = _Planner(_answer(both, [_hf(CONCRETE.id), _hf(WINE.id, "red")]))
+    plan, warnings = await _run(
+        store, tmp_path, models, MC_DROPOUT, {"c2", "c8"}, search, one_dataset=True
+    )
+    assert plan.claim_ids == ["c2"] == list(plan.claim_types)
+    assert [d.id for d in plan.datasets] == [CONCRETE.id]
+    [told] = [w for w in warnings if w.code == "ONE_DATASET_PER_RUN"]
+    assert told.message in plan.notes and told.message.startswith("c8 is not tested")
+
+
+def _planned(claims: list[str], *datasets: tuple[str, str]) -> Plan:
+    return PlanProposal.model_validate(
+        _answer(dict.fromkeys(claims, ""), [_hf(i, split) for i, split in datasets])
+    ).plan()
+
+
+def test_the_dataset_that_serves_most_claims_is_kept() -> None:
+    plan = _planned(["c2", "c8", "c9"], (CONCRETE.id, "train"), (WINE.id, "red"))
+    said = {"c2": CONCRETE.id, "c8": WINE.id, "c9": WINE.id.upper()}
+    assert beyond_one_dataset(plan, said, {}, Found()) == (WINE.id, ["c2"])
+    found = Found({"c2": [CONCRETE], "c8": [WINE]})
+    assert beyond_one_dataset(plan, {}, {}, found) == (CONCRETE.id, ["c8"])
+    assert beyond_one_dataset(plan, {"c2": "code", "c8": WINE.id}, {}, Found()) == (WINE.id, [])
+    assert beyond_one_dataset(plan, {}, {}, Found()) is None
+
+
+def test_two_splits_are_one_dataset() -> None:
+    plan = _planned(["c8"], (WINE.id, "red"), (WINE.id, "white"))
+    assert beyond_one_dataset(plan, {"c8": WINE.id}, {}, Found()) is None

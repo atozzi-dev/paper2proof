@@ -124,6 +124,34 @@ def claims_without_data(
     return missing
 
 
+def beyond_one_dataset(
+    plan: Plan,
+    said: Mapping[str, str],
+    named: Mapping[str, Sequence[KnownDataset]],
+    found: Found,
+) -> tuple[str, list[str]] | None:
+    """(the dataset that serves most claims, the claims tested on another one), for a plan with
+    several (A-101): a smoke run has the rows of one dataset only, so a script that reads two
+    never passes it. None when one is planned, or when no claim is known to use one."""
+    planned = {d.id.lower(): d.id for d in plan.datasets}
+    if len(planned) < 2:
+        return None
+    uses: dict[str, set[str]] = {}
+    for claim_id in plan.claim_ids:
+        source = said.get(claim_id, "").strip().lower()
+        known = {i.lower() for of in named.get(claim_id, ()) for i in of.ids}
+        copies = {c.id.lower() for c in found.by_claim.get(claim_id, ())}
+        for its in ({source}, known, copies):
+            if its & planned.keys():
+                uses[claim_id] = its & planned.keys()
+                break
+    if not uses:
+        return None
+    served = {i: sum(i in its for its in uses.values()) for i in planned}
+    chosen = max(served, key=lambda i: served[i])  # the first planned, of two that serve as many
+    return planned[chosen], [c for c in plan.claim_ids if c in uses and chosen not in uses[c]]
+
+
 _PERHAPS_IN_CODE = re.compile(  # as papers call the data of scikit-learn or of a generator
     r"\b(?:digits|iris|wine(?! quality)|breast[- ]cancer|diabetes|friedman|moons|circles|blobs"
     r"|gaussians?|generated|simulated|toy|arithmetic|functions?|equation)\b",
