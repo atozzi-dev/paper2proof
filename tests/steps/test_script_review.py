@@ -57,8 +57,13 @@ FOUND = json.dumps(
         ]
     }
 )
+OTHER = FOUND.replace("hits = labels == ' >50K'", "a = p.parse_args(); labels = a.smoke")
+THIRD = FOUND.replace("hits = labels == ' >50K'", "p = argparse.ArgumentParser()")
 CLEAN = json.dumps({"defects": []})
 SURE = json.dumps({"checks": [{"id": 1, "decision": "invalidates", "why": "line 5"}]})
+ALL_SURE = json.dumps(
+    {"checks": [{"id": i, "decision": "invalidates", "why": "seen"} for i in (1, 2, 3)]}
+)
 
 
 def _write(version: str, wanted: str = "' >50K'") -> tuple[str, dict[str, Any]]:
@@ -152,6 +157,39 @@ async def test_a_hint_the_coder_does_not_follow_stays_next_to_the_result(
     assert "REPRODUCED" not in message  # never a verdict word from a model
 
 
+async def test_what_the_second_review_finds_is_fixed_too(store: Store, tmp_path: Path) -> None:
+    """A-107. In 6 of 11 production runs the review of the changed script found other defects,
+    a second hidden layer the paper lacks for one, and the Coder never heard of them."""
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    path, third = _write("3", wanted="1.0")
+    third["content"] = third["content"].replace("labels = a.smoke", "labels = 0")
+    turns = [_write("1"), SMOKE, DONE, _write("2", wanted="1.0"), SMOKE, DONE, (path, third)]
+    readings = [FOUND, OTHER, CLEAN], [CLEAN, CLEAN, CLEAN], [SURE, SURE]
+    models = _models(tmp_path / "m", [*turns, SMOKE, DONE], *readings)
+    stored, _ = await _run(ctx, artifacts, models, [PASS, PASS, PASS])
+    last = [str(m[-1].content) for role, m in models.requests if role is Role.CODER]
+    told = [text for text in last if "a reviewer read the script" in text]
+    assert len(told) == 2 and "for the last time" in told[1] and "for the last time" not in told[0]
+    assert stored["review"]["findings"] == [] and len(stored["review"]["hints"]) == 2
+    assert await _warnings(store) == []
+
+
+async def test_a_fix_of_the_second_review_that_fails_runs_the_second_script(
+    store: Store, tmp_path: Path
+) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    broken = [turn for i in range(3) for turn in (_write(f"bad {i}"), SMOKE)]
+    turns = [_write("1"), SMOKE, DONE, _write("second"), SMOKE, DONE, *broken]
+    models = _models(tmp_path / "m", turns, [FOUND, OTHER], [CLEAN, CLEAN], [SURE, ALL_SURE])
+    stored, storage = await _run(ctx, artifacts, models, [PASS, PASS, FAIL, FAIL, FAIL])
+    archive = await storage.get_bytes(RUN, "staging/workspace.tar", max_bytes=10**6)
+    assert archive is not None and b"# second" in archive
+    assert len(stored["review"]["findings"]) == 2
+    last = [str(m[-1].content) for role, m in models.requests if role is Role.CODER]
+    told = [text for text in last if "a reviewer read the script" in text]
+    assert len(told) == 2 and "hits = labels" not in told[1]  # each point is said once
+
+
 async def test_a_hint_left_in_a_changed_script_stays_next_to_the_result(
     store: Store, tmp_path: Path
 ) -> None:
@@ -164,13 +202,22 @@ async def test_a_hint_left_in_a_changed_script_stays_next_to_the_result(
     assert [code for code, _ in await _warnings(store)] == ["REVIEW_FINDING"]
 
 
-async def test_a_second_review_never_sends_the_coder_back(store: Store, tmp_path: Path) -> None:
+async def test_a_third_review_never_sends_the_coder_back(store: Store, tmp_path: Path) -> None:
+    ctx, artifacts = await _setup(store, tmp_path / "a")
+    turns = [turn for i in "123" for turn in (_write(i), SMOKE, DONE)]
+    readings = [FOUND, OTHER, THIRD], [CLEAN] * 3, [ALL_SURE] * 3
+    models = _models(tmp_path / "m", turns, *readings)
+    stored, _ = await _run(ctx, artifacts, models, [PASS] * 3)
+    assert len(stored["review"]["findings"]) == 3 and len(stored["review"]["hints"]) == 2
+    assert [code for code, _ in await _warnings(store)] == ["REVIEW_FINDING"] * 3
+
+
+async def test_a_point_the_coder_left_in_is_not_said_again(store: Store, tmp_path: Path) -> None:
     ctx, artifacts = await _setup(store, tmp_path / "a")
     turns = [_write("1"), SMOKE, DONE, _write("2"), SMOKE, DONE]
     models = _models(tmp_path / "m", turns, [FOUND, FOUND], [CLEAN, CLEAN], [SURE, SURE])
     stored, _ = await _run(ctx, artifacts, models, [PASS, PASS])
     assert len(stored["review"]["findings"]) == 1
-    assert [code for code, _ in await _warnings(store)] == ["REVIEW_FINDING"]
 
 
 async def test_a_hint_that_leads_nowhere_never_costs_the_run(store: Store, tmp_path: Path) -> None:

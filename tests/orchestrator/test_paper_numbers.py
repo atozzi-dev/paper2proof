@@ -3,7 +3,8 @@
 import pytest
 
 from app.domain.models import Claim, ClaimType
-from app.orchestrator.paper_numbers import results_in_code
+from app.orchestrator.paper_numbers import copied_measures, results_in_code
+from app.verdict.engine import paper_baseline
 
 
 def _claim(value: float | None, delta: float | None = None) -> Claim:
@@ -83,3 +84,30 @@ def test_round_numbers_and_missing_values_say_nothing() -> None:
 
 def test_a_very_large_workspace_is_not_parsed() -> None:
     assert results_in_code({"train.py": INVENTED.encode() + b"#" * 500_000}, [STEPS]) is None
+
+
+DROPOUT = _claim(5.23, -0.44)  # the paper's PBP is at 5.67
+
+
+@pytest.mark.parametrize(
+    ("code", "value", "copied"),
+    [
+        ("pbp_rmse = 5.67", 5.67, ["train.py:1"]),  # MC Dropout, production, 2027-01-02
+        ("pbp_rmse = 0.0567 * 100", 0.0567, ["train.py:1"]),
+        ("pbp_rmse = fit()", 5.67, []),  # measured, and equal by chance
+        ("paper = 5.67\npbp_rmse = fit()", 5.71, []),  # written, and another value measured
+        ("pbp_rmse = ", 5.67, []),  # not Python
+    ],
+)
+def test_a_measure_that_is_the_papers_number_written_in_the_script(
+    code: str, value: float, copied: list[str]
+) -> None:
+    files = {"train.py": code.encode(), "notes.md": b"5.67"}
+    found = copied_measures(files, [("c1", "pbp/rmse", value, paper_baseline(DROPOUT))])
+    assert [place for _, _, place in found] == copied
+
+
+@pytest.mark.parametrize("paper", [None, 0.5, 0.95, 128.0, float("nan")])
+def test_a_value_any_script_may_hold_is_no_copy(paper: float | None) -> None:
+    files = {"train.py": f"x = {paper}".encode()}
+    assert copied_measures(files, [("c1", "acc", paper or 0.0, paper)]) == []
