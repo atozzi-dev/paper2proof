@@ -490,11 +490,12 @@ never fails a run; finishing again unchanged goes on.
   The deep reading may think for 32,000 tokens and 90 s; past either it has no answer and the
   other reading stands alone (A-84). It is not asked when it could leave the run under a fifth
   of its output tokens. `REVIEWER` then checks every defect said to invalidate a measured claim, and only those it
-  confirms are kept. The first review's findings go to the Coder once; a changed script is
-  reviewed once more, and those findings never go back. What the first review confirmed and the
-  Coder left in (its quoted line is still in the script) is checked again in the second review's
+  confirms are kept. A review's findings go to the Coder once; the script it then changes is
+  reviewed again, and what it finds on other lines goes back too (A-107). A third review reads the last
+  changes, and its findings never go back. What a review confirmed and the
+  Coder left in (its quoted line is still in the script) is checked again in the next review's
   confirming call (A-83): it stays open unless that call clears it, also when there is no answer.
-- **A hint never costs the run.** The script the first review held back is kept: if the Coder
+- **A hint never costs the run.** The script a review held back last is kept: if the Coder
   then fails 3 smoke runs (A-78, "No circles" above), runs out of smoke runs, turns, packages,
   model budget or its model, or finishes measuring nothing, that script runs (the experiment has its own cloud budget check). Two
   exceptions: a package request the Coder makes after a hint drops the kept script, which never
@@ -502,7 +503,7 @@ never fails a run; finishing again unchanged goes on.
 - **`smoke_result.json` records it**: `review: {answered, findings, hints}`. `findings` are open
   when the script runs (`{claim_ids, where, line, problem, fix}`, `where` written by code, the
   rest model text): a `REVIEW_FINDING` warning each, and a "To check" line in the claim's
-  Limitations. `decide()` never sees them. `hints` are the first review's, for the audit.
+  Limitations. `decide()` never sees them. `hints` are what the Coder was told, for the audit.
 
 ## 7. Runner entrypoint (`images/runner/entrypoint.py`)
 
