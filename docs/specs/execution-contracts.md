@@ -322,8 +322,8 @@ with unmeasured claims is refused. `smoke_result.json` keeps `finish_forced` and
 and the timeline shows the warning `FINISH_FORCED`.
 
 **Names (A-104).** `run_smoke` is refused, and no smoke run is spent, on a script that reads a
-name nothing in its file defines, or that writes a column's name without all its spaces (a name
-may end with one). The Coder is told the line and the name. Columns with such a name are listed to
+name nothing defines, and once in an attempt on a script that has a column's name without all its
+spaces (a name may end with one). The Coder is told the line and the name. Columns with such a name are listed to
 it in quotes. A script that reads names in ways the code cannot follow (`globals()`, `import *`),
 or that cleans the names it reads, is left alone.
 

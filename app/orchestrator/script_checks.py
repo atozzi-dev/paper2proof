@@ -109,8 +109,10 @@ def misspaced_column(
     if not odd:
         return None
     for path in sorted(files):
+        if not path.endswith(".py") or len(files[path]) > MAX_CHECKED_BYTES:
+            continue
         code = files[path].decode("utf-8", "replace")
-        if not path.endswith(".py") or _CLEANS_NAMES.search(code):
+        if _CLEANS_NAMES.search(code):
             continue
         tree = parsed(code)
         if tree is None:
@@ -133,8 +135,11 @@ def misspaced_column(
 
 _ALWAYS_THERE = frozenset(
     {*dir(builtins), "__file__", "__name__", "__doc__", "__spec__", "__loader__", "__package__",
-     "__builtins__", "__annotations__", "__class__", "__cached__", "__path__"}
+     "__builtins__", "__annotations__", "__class__", "__cached__", "__path__", "__qualname__",
+     "__module__"}
 )  # fmt: skip
+_CATCH_ALL = frozenset({"Exception", "BaseException"})
+MAX_CHECKED_BYTES = 500_000
 _MAY_ADD_NAMES = frozenset({"globals", "locals", "vars", "exec", "eval", "setattr", "NameError"})
 
 
@@ -159,7 +164,8 @@ class _NoAnnotations(ast.NodeTransformer):
 
 
 def _loads_of(tree: ast.Module, names: frozenset[str]) -> list[tuple[int, str]]:
-    """Where these names are read, outside the functions that have one of their own."""
+    """Where these names are read, outside the functions that have one of their own and the `try`
+    blocks that catch whatever happens in them."""
     found: list[tuple[int, str]] = []
     left: list[tuple[ast.AST, frozenset[str]]] = [(tree, names)]
     while left:
@@ -170,6 +176,11 @@ def _loads_of(tree: ast.Module, names: frozenset[str]) -> list[tuple[int, str]]:
                 for n in ast.walk(node)
                 if isinstance(n, ast.arg) or (isinstance(n, ast.Name) and _stored(n))
             }
+        if isinstance(node, ast.Try) and any(
+            h.type is None or getattr(h.type, "id", "") in _CATCH_ALL for h in node.handlers
+        ):
+            left.extend((n, wanted) for n in (*node.handlers, *node.orelse, *node.finalbody))
+            continue
         if isinstance(node, ast.Name) and not _stored(node) and node.id in wanted:
             found.append((node.lineno, node.id))
         if wanted:
@@ -184,12 +195,17 @@ def _stored(node: ast.Name) -> bool:
 def undefined_name(files: dict[str, bytes]) -> tuple[str, int, str] | None:
     """A name that a script reads and that nothing in it defines: file, line, name (A-104). Such
     a script ends with a NameError as soon as it gets there. Scopes as Python itself sees them."""
-    for path in sorted(files):
-        if not path.endswith(".py"):
-            continue
-        tree = parsed(files[path].decode("utf-8", "replace"))
-        if tree is None:
-            continue
+    sources = [p for p in sorted(files) if p.endswith(".py")]
+    if sum(len(files[p]) for p in sources) > MAX_CHECKED_BYTES:
+        return None
+    trees = {p: tree for p in sources if (tree := parsed(files[p].decode("utf-8", "replace")))}
+    from_outside = {  # `model.DEVICE = ...` in another file
+        (path, n.attr)
+        for path, tree in trees.items()
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
+    }
+    for path, tree in trees.items():
         loads = [n for n in ast.walk(tree) if isinstance(n, ast.Name | ast.alias)]
         if any(
             n.name == "*" if isinstance(n, ast.alias) else n.id in _MAY_ADD_NAMES for n in loads
@@ -204,6 +220,7 @@ def undefined_name(files: dict[str, bytes]) -> tuple[str, int, str] | None:
         defined = set(_ALWAYS_THERE) | {  # a walrus in a comprehension binds outside it
             n.target.id for n in ast.walk(tree) if isinstance(n, ast.NamedExpr)
         }
+        defined |= {name for other, name in from_outside if other != path}
         while scopes:
             scope = scopes.pop()
             scopes.extend(scope.get_children())

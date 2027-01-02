@@ -414,7 +414,22 @@ def test_a_name_that_nothing_defines_is_found() -> None:
         "import os.path as p, sys\nprint(p, sys)\nfor k in []:\n    pass\nprint(k)",
         "with open('x') as fh:\n    print(fh)\ntry:\n    pass\nexcept OSError as e:\n    print(e)",
         "x = (",
+        "class A:\n    name = __qualname__ + __module__",
+        "try:\n    get_ipython()\nexcept Exception:\n    pass",
+        "try:\n    get_ipython()\nexcept:\n    pass",
     ],
 )
 def test_names_that_are_defined_somewhere_are_not(code: str) -> None:
     assert undefined_name({"a.py": code.encode()}) is None
+
+
+def test_a_very_long_file_is_not_read() -> None:
+    long = b"# a long file\n" * 40_000 + b"print(missing)"
+    assert undefined_name({"a.py": long}) is None
+    assert misspaced_column({"a.py": long + b"\nx = df['a b']"}, ["a b "]) is None
+
+
+def test_a_name_set_from_another_file_is_defined() -> None:
+    files = {"a.py": b"import model\nmodel.DEVICE = 'cpu'\n", "model.py": b"print(DEVICE)\n"}
+    assert undefined_name(files) is None
+    assert undefined_name({"model.py": files["model.py"]}) == ("model.py", 1, "DEVICE")

@@ -233,6 +233,7 @@ class _State:
         )
         self.failed_fixes = fixes if isinstance(fixes, int) and not isinstance(fixes, bool) else 0
         self.gradients_warned = False  # this attempt only: a hint, not a rule
+        self.column_warned = False  # the same (A-104)
         # The same, for trainings that share one deadline (A-88): the workspaces told so far
         self.softmax_warned = False  # the same, for probabilities softened again (A-91)
         self.shapes_warned = False  # the same, for a metric on two shapes (A-98)
@@ -928,7 +929,7 @@ class SmokeTestingStep:
             raise ToolError(state.refused[1])
         await self._check_results(ctx, ws, state, claims)  # never in state.refused: it may ask once
         try:
-            await self._check_workspace(ctx, ws, bool(splits), columns)
+            await self._check_workspace(ctx, ws, bool(splits))
         except ToolError as err:
             state.refused = (sha, str(err))
             raise
@@ -941,6 +942,20 @@ class SmokeTestingStep:
                 "only the experiment, which the runner calls with --seed, --out and --smoke: put "
                 "any check you need (shapes, a first loss) inside it, printed under --smoke (no "
                 "smoke run was spent)"
+            )
+        misspaced = None
+        if not state.column_warned:
+            with contextlib.suppress(TimeoutError):  # a hint, never a reason to fail the run
+                misspaced = await ctx.run_cpu(misspaced_column, ws.files, columns, timeout_s=10)
+        if misspaced is not None:  # A-104
+            state.column_warned = True
+            raise ToolError(
+                f"workspace/{misspaced[0]}:{misspaced[1]} has the name of a column without all its "
+                f"spaces. In the data it is {misspaced[2]!r} (the quotes are not part of it). To "
+                "read the column, write it exactly so, or right after reading the data use "
+                "df.columns = [' '.join(c.split()) for c in df.columns] and names with single "
+                "spaces. If that text is not the name of a column to read, call run_smoke again "
+                "unchanged (no smoke run was spent)"
             )
         by_hand = None
         if not state.gradients_warned:
@@ -1165,9 +1180,7 @@ class SmokeTestingStep:
                 "unchanged (no smoke run was spent)"
             )
 
-    async def _check_workspace(
-        self, ctx: RunContext, ws: Workspace, datasets: bool, columns: Sequence[str] = ()
-    ) -> None:
+    async def _check_workspace(self, ctx: RunContext, ws: Workspace, datasets: bool) -> None:
         """Mistakes refused before the sandbox: no smoke run is spent on them."""
         launched = await ctx.run_cpu(launches_processes, ws.files)
         if launched is not None:
@@ -1188,23 +1201,14 @@ class SmokeTestingStep:
                 "was spent)"
             )
         # A-104 (MC Dropout, 2027-01-02): 8 of its 10 smoke runs went on names
-        undefined = misspaced = None
-        with contextlib.suppress(TimeoutError):  # checks, never a reason to fail the run
+        undefined = None
+        with contextlib.suppress(TimeoutError):  # a check, never a reason to fail the run
             undefined = await ctx.run_cpu(undefined_name, ws.files, timeout_s=10)
-            misspaced = await ctx.run_cpu(misspaced_column, ws.files, columns, timeout_s=10)
         if undefined is not None:
             raise ToolError(
                 f"workspace/{undefined[0]}:{undefined[1]} reads the name {undefined[2][:80]}, "
                 "which nothing in the file defines: define it, or use the name you meant. Look "
                 "for the same mistake in the rest of the script (no smoke run was spent)"
-            )
-        if misspaced is not None:
-            raise ToolError(
-                f"workspace/{misspaced[0]}:{misspaced[1]} names a column without all its spaces. "
-                f"Its name in the data is {misspaced[2]!r} (the quotes are not part of it). "
-                "Write it exactly so, or right after reading the data use df.columns = "
-                "[' '.join(c.split()) for c in df.columns] and names with single spaces (no "
-                "smoke run was spent)"
             )
         named = None
         if datasets:

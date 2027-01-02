@@ -43,7 +43,7 @@ SEEN_FOLDERS: list[str | None] = []
 FAIL = SmokeResult(
     exit_code=1,
     stdout="",
-    stderr="NameError: name 'accuracy_of' is not defined",
+    stderr="KeyError: 'accuracy_of'",
     duration_s=1.0,
     metrics=None,
 )
@@ -180,7 +180,7 @@ async def test_the_coder_sees_its_failing_line_and_what_each_edit_changed(
     traceback = FAIL.model_copy(
         update={
             "stderr": 'Traceback (most recent call last):\n  File "/work/workspace/train.py", '
-            "line 6, in <module>\nNameError: name 'accuracy_of' is not defined\n"
+            "line 6, in <module>\nKeyError: 'accuracy_of'\n"
         }
     )
     step, models = _step(
@@ -189,9 +189,9 @@ async def test_the_coder_sees_its_failing_line_and_what_each_edit_changed(
     await step.run(ctx)
     wrote, failed, patched, *_ = _tool_results(models)
     assert wrote.startswith("OK: wrote workspace/train.py") and "new file, 7 lines" in wrote
-    assert ">    6: acc = accuracy_of(a.seed)" in failed
+    assert ">    6: acc = {}['accuracy_of'](a.seed)" in failed
     assert '<untrusted_document source="workspace"' in failed
-    assert "newer release" not in failed  # a NameError is the script's own
+    assert "newer release" not in failed  # a KeyError is the script's own
     assert "1 line added, 1 removed" in patched and "+acc = 0.9 + a.seed / 1000" in patched
 
 
@@ -1896,9 +1896,33 @@ async def test_a_column_without_its_last_space_costs_no_smoke_run(
     assert refused.startswith("ERROR: workspace/train.py:7") and "'Strength (MPa) '" in refused
     assert "no smoke run was spent" in refused
     assert len(smoke.runs) == 1
+    assert "call run_smoke again unchanged" in refused  # it may not name a column at all
     task = str(models.requests[0][1][1].content)
     assert "- 'Strength (MPa) ' (the spaces are part of the name, the quotes are not): " in task
     assert "- age: int64" in task
+
+
+async def test_a_misspaced_name_is_said_once(store: Store, tmp_path: Path) -> None:
+    """Review of A-104: a label, or a list of new names, may hold the name without its space."""
+    table = {
+        **MNIST_SCHEMA,
+        "columns": [{**MNIST_SCHEMA["columns"][1], "name": "Strength (MPa) "}],
+        "columns_total": 1,
+    }
+    report = {
+        "overlay_sha256": "a" * 64,
+        "repo_sha256": None,
+        "datasets": ["ylecun__mnist"],
+        "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+        "dataset_schemas": [table],
+    }
+    mnist = [DatasetReq(kind="hf", id="ylecun/mnist")]
+    ctx, artifacts = await _setup(store, tmp_path, datasets=mnist, report=report)
+    smoke = FakeSmokeExecutor([PASS])
+    step, models = _step("smoke_misspaced_label", artifacts, smoke, FakeRunStorage())
+    assert (await step.run(ctx)).next is StepName.EXECUTING
+    assert _tool_results(models)[1].startswith("ERROR: workspace/train.py:7")
+    assert len(smoke.runs) == 1 and b"Strength (MPa)'" in smoke.runs[0][2]["train.py"]
 
 
 async def test_a_name_nothing_defines_costs_no_smoke_run(store: Store, tmp_path: Path) -> None:
