@@ -890,6 +890,23 @@ async def test_a_subset_of_every_dataset_is_asked_for(
     assert stored["smoke_all"] is (len(ids) > 1)
 
 
+async def test_several_datasets_without_rows_of_each_stop_before_the_coder(
+    store: Store, tmp_path: Path
+) -> None:
+    """Review of A-101: an older provisioner cuts the first one's only, and no script passes."""
+    ids = ["org/a", "org/b"]
+    datasets = [DatasetReq(kind="hf", id=i) for i in ids]
+    ctx, artifacts = await _setup(store, tmp_path, packages=[], datasets=datasets)
+    storage = FakeRunStorage()
+    report = {**_archives_of(ids), "smoke_all": False}
+    jobs = FakeJobBackend(on_submit=_writes_report(storage, fetch=report))
+    with pytest.raises(P2PError, match="provisioner image") as err:
+        await _step(store, artifacts, storage, FakeClock()).run(
+            RunContext(**{**ctx.__dict__, "jobs": jobs})
+        )
+    assert err.value.code is ErrorCode.PROVISION_FAILED
+
+
 def _archives_of(ids: list[str]) -> dict[str, Any]:
     names = [i.replace("/", "__") for i in ids]
     archives = [{"name": n, "sha256": "f" * 64} for n in [*names, "smoke"]]

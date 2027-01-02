@@ -414,6 +414,16 @@ human's.
 
 To roll back, drain, put the old digest back and restart.
 
+**When `images/runner/requirements.lock` changes too** (A-103), switch this image and runner-cpu
+together: this one has the runner's package versions inside and leaves those packages out of the
+overlay, so a mixed pair can run a package against a version it does not accept. Build both from
+the same commit, wait until no run is between PROVISIONING and EXECUTING, and change both digests
+in one restart. Do the same to roll back.
+
+**Plans with several datasets** (A-101) are made only when this digest and runner-cpu's are both
+listed under `several_datasets` in `config/runner_images.yaml`. Not listed, nothing breaks: each
+run keeps one dataset.
+
 A-69 (the datasets' columns shown to the Coder) needs both the image and the control plane; with
 only one of them, runs go on as before.
 
@@ -486,6 +496,9 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
 - A `plan.json` with `schedule` (A-86: the paper's sentences on its training schedule, also when
   none was kept) cannot be read by an API from before A-86. Let in-flight runs finish before you roll back that far;
   finished runs planned since then show no conditions panel until you roll forward.
+- A plan with several datasets (A-101) needs the code and both images that know them. Before you
+  roll any of them back, empty `several_datasets`, deploy, and let every run with such a plan
+  finish, also those waiting for an approval. Without that, those runs fail.
 - Keep old runner digests in the registry: old Proof Bundles' `reproduce.sh` pulls them.
 
 **Expect slower first runs.** The runner digest is part of the provision `cache_salt`, so every

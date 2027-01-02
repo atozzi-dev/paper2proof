@@ -373,6 +373,12 @@ class ProvisioningStep:
                 "the fetched data is not one archive per planned dataset: check that the "
                 "provisioner image is the one this version needs",
             )
+        if len({d.id for d in plan.datasets}) > 1 and not files.get("smoke_all"):
+            raise P2PError(  # A-101: no script that reads them all could pass a smoke run
+                ErrorCode.PROVISION_FAILED,
+                "the smoke data has the first dataset only and the plan has several: check that "
+                "the provisioner image is the one this version needs",
+            )
         report = {"schema": "p2p.provision-report/v1", "run_id": ctx.run_id, **overlay, **files}
         key = f"runs/{ctx.run_id}/provision_report.json"
         await asyncio.to_thread(self._artifacts.put_json, key, report)

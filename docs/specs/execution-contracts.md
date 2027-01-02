@@ -170,6 +170,8 @@ out (`ONE_DATASET_PER_RUN`).
 
 The smoke subset has the same folders, with a `smoke.parquet` in each, and `rows` is shared
 between them (256 each of 512).
+Each dataset has an equal share of the 50 MB. One whose rows take more is cut again, to fewer rows
+and never under 16, instead of failing the fetch.
 
 The two splits must be apart, or the test rows would be training rows. Both come from the one
 configuration (folder of the repository) that has them, and only from it: `dair-ai/emotion` keeps
