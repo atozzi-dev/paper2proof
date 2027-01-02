@@ -8,13 +8,15 @@ per_run:
   # over gpu_when_cpu_estimate_over of cpu_minutes, gets a GPU plan when the invite allows it;
   # a GPU job that is not running within gpu_wait_s falls back to the CPU plan.
   gpu_minutes: 60
-  cpu_minutes: 30
+  # 50 (A-105; 30 before): a Sandbox lives 60 minutes at most, and the job needs the rest to
+  # stop, save its results and never be the one the platform cuts.
+  cpu_minutes: 50
   # Seeds in parallel (A-67): a CPU experiment's seeds are split over cpu_parallel Sandboxes,
   # each with its own cpu_minutes. Every Sandbox's minutes count against cpu_instance_minutes.
   # Keep 1 (one Sandbox, one seed after another) until the Sandboxes invoice shows what
   # parallel instances cost.
   cpu_parallel: 1
-  cpu_instance_minutes: 90
+  cpu_instance_minutes: 150
   gpu_wait_s: 600
   gpu_when_cpu_estimate_over: 0.5
   # Smoke runs the Coder may spend on one experiment (A-73; its turns are 5 per smoke run). One
@@ -25,11 +27,12 @@ per_run:
   tavily_credits: 20
   # Seeds: the plan lists up to max_seeds; after the minimum (verdict.yaml min_seeds) the
   # runner starts the next one only if it should end within seed_target_s of the job's start
-  # (elapsed time only, never the measured values). 1500 is all a CPU job has (cpu_minutes less
+  # (elapsed time only, never the measured values). 2700 is all a CPU job has (cpu_minutes less
   # its watchdog's 5): with 600, half of the real papers stopped at 3 to 5 seeds with more than
-  # half of their time left, too few for a narrow interval (A-102).
+  # half of their time left, too few for a narrow interval (A-102). Needs a runner built from
+  # A-105 or later: an older one takes 1800 at most.
   max_seeds: 10
-  seed_target_s: 1500
+  seed_target_s: 2700
 global:
   concurrent_runs: 2
   cloud_usd_per_day: 15.00

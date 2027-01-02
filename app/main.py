@@ -43,6 +43,7 @@ from app.domain.models import ErrorCode, PackageReq, StepName
 from app.execution.backend import JobBackend
 from app.execution.config import (
     ExecutionConfig,
+    has_long_target,
     has_seed_deadline,
     has_several_datasets,
     has_smoke_folder,
@@ -314,6 +315,14 @@ def _check_runner(settings: Settings) -> None:
             raise ConfigError(  # every manifest carries seed_seconds, which it would refuse
                 f"the runner {variable} {digest} predates the seed deadline (A-65, A-70): rebuild "
                 "it from this commit and list its digest under seed_deadline in "
+                "config/runner_images.yaml (docs/DEPLOY.md)"
+            )
+    for image, variable in images:
+        if not has_long_target(settings.config_dir / "runner_images.yaml", image):
+            digest = image.rsplit("@", 1)[-1]
+            raise ConfigError(  # it refuses a target_seconds over half an hour
+                f"the exec runner {variable} {digest} predates the 50-minute experiments "
+                "(A-105): rebuild it from this commit and list its digest under long_target in "
                 "config/runner_images.yaml (docs/DEPLOY.md)"
             )
 

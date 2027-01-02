@@ -32,7 +32,7 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   measure the method better instead, the verdict is **Inconclusive** (`BETTER_THAN_CLAIMED`),
   never an accusation. A method our script implements badly is worse too, so such a claim can
   be reproduced for the wrong reason.
-- **Reduced scale.** Most papers train longer than a 30-minute budget allows, so most runs
+- **Reduced scale.** Most papers train longer than a 50-minute budget allows, so most runs
   are at reduced scale. A relative claim ("A beats B by 1.7 points") can then be
   *Reproduced at reduced scale*. An absolute number ("94.1% top-1") cannot: it is
   **Inconclusive** (`REDUCED_SCALE_ABSOLUTE`), and the measured values are shown for reference.
@@ -176,8 +176,8 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   plain specifier (`0.7.3`, `latest`) is dropped, and the package is judged and installed at
   its newest compatible version.
 - **CPU only in the live service.** Experiments run in a Nebius Token Factory Sandbox with
-  4 vCPUs and about 4 GB of memory, for at most 30 minutes, with $1 of inference. Every
-  experiment gets the whole 30 minutes, whatever the plan estimated; one that needs longer for
+  4 vCPUs and about 4 GB of memory, for at most 50 minutes, with $1 of inference. Every
+  experiment gets the whole 50 minutes, whatever the plan estimated; one that needs longer for
   its seeds ends Inconclusive (`BUDGET`). Anything that needs a GPU (deep-network training, LLM
   papers) runs only at a much reduced scale, or ends Inconclusive. A sandbox also has a fixed
   disk: a plan whose packages, repository and data do not fit (InterpretML with `interpret`,
@@ -217,7 +217,7 @@ Still open in the latest round:
   XGBoost, the repository and the data), and no smoke run can start.
 - **The Coder's own bugs**: on NAU it found no passing smoke run within 8, and on Distillation
   the full run read the smoke-test data, which exists only in smoke runs.
-- **CPU and 30 minutes**: deep networks (Distillation, KAN) train far less than in the paper,
+- **CPU and little time** (30 minutes then, 50 now): deep networks (Distillation, KAN) train far less than in the paper,
   so their numbers land far from it and the verdict is *Inconclusive*.
 
 ## Security boundaries

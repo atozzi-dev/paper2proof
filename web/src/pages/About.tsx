@@ -87,7 +87,7 @@ export function AboutPage() {
             <dt>Output</dt>
             <dd>a verdict per claim, its conditions, a signed Proof Bundle</dd>
             <dt>Limits per run</dt>
-            <dd>a CPU sandbox with no network, 30 compute minutes, $1 of inference</dd>
+            <dd>a CPU sandbox with no network, 50 compute minutes, $1 of inference</dd>
             <dt>Typical run</dt>
             <dd>1.6 minutes and $0.02 per claim (median, Set A)</dd>
           </dl>
@@ -195,8 +195,8 @@ export function AboutPage() {
         <p className="about-text">
           Set B is 5 well-known real papers, run on 29 Dec 2026 on CPU: 4 runs finished and none accused a paper.
           CatBoost&rsquo;s two claims, lower log loss than LightGBM and XGBoost, were reproduced at reduced scale. The
-          other three ran out of the 30-minute CPU budget before enough seeds finished, so they stay inconclusive, and
-          the KAN run stopped before its experiment ran. <span className="hand">bigger budgets are next</span>
+          other three ran out of the CPU budget, 30 minutes then, before enough seeds finished, so they stay inconclusive, and
+          the KAN run stopped before its experiment ran. <span className="hand">a run has 50 minutes now</span>
         </p>
         <h3>Verdicts across all runs</h3>
         <p className="muted small">
@@ -240,7 +240,7 @@ export function AboutPage() {
             </p>
           </details>
           <details>
-            <summary>Why only CPU, and only 30 minutes?</summary>
+            <summary>Why only CPU, and only 50 minutes?</summary>
             <p>
               Experiments run in Nebius Token Factory Sandboxes, on CPU. Deep networks train far less than in the paper,
               so most real papers run at reduced scale, which can confirm a claimed gain but never accuse a paper.

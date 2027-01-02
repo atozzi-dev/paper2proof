@@ -327,7 +327,7 @@ async def test_the_manifest_carries_the_time_target(store: Store, tmp_path: Path
     manifest = _manifest_of(backend.specs[0])
     assert manifest.seeds == [0, 1, 2] and manifest.min_seeds == 3
     # 100 s short of the budget: a last seed that starts just in time is never marked as cut
-    assert ctx.limits.per_run.seed_target_s == 1500
+    assert ctx.limits.per_run.seed_target_s == 2700
     assert manifest.target_seconds == manifest.budget_seconds - 100 == 500
     assert [seeds_target(1500, b) for b in (1500, 3300, 120)] == [1400, 1500, 60]
 
@@ -358,7 +358,7 @@ async def test_a_cpu_manifest_gives_each_seed_its_share_of_the_budget(
     await _step(artifacts, storage, FakeClock(), sandbox=True).run(_with(ctx, backend))
     manifest = _manifest_of(backend.specs[0])
     assert manifest.min_seeds == 3
-    assert manifest.budget_seconds == 1500 and manifest.seed_seconds == 440
+    assert manifest.budget_seconds == 2700 and manifest.seed_seconds == 840
     grace_and_joins = 30 + 2 * 5  # images/runner/entrypoint.py run_seed
     assert 60 + 3 * (manifest.seed_seconds + grace_and_joins) <= manifest.budget_seconds
 

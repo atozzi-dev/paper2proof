@@ -96,7 +96,7 @@ Sandboxes once per runner change (`config/sandbox_images.yaml`, digest → image
 are in `docs/DEPLOY.md`, "When the runner changes"). The judged hardware the
 bundle records is the Sandboxes platform (`sandbox`), never a GPU. The exec job's
 `budget_seconds` is `min(cpu_minutes × 60, floor((cpu_minutes - spent) * 60) - 300)`, the run's
-whole remaining CPU allowance (1500 s with today's 30 minutes), not the Planner's estimate; the job is
+whole remaining CPU allowance (2700 s with today's 50 minutes), not the Planner's estimate; the job is
 still reserved through the ledger for its watchdog, `budget_seconds + 300`: a CPU sandbox costs cents per hour and stops when the
 script does, while a job that outlives a low estimate ends without enough seeds (KAN, eval set
 B, 2026-10-30). On the GPU path the estimate still caps it.
@@ -171,7 +171,7 @@ platform like `cpu-d3` as an estimate, and
 experiment minutes count against the GPU-minute caps, as they would on a GPU. The plan's cost
 estimate uses the configured exec platform.
 
-**Planning.** The Planner is told the experiment runs on CPU, in at most 30 minutes, without
+**Planning.** The Planner is told the experiment runs on CPU, in at most 50 minutes, without
 network, with the packages the provision job installs. A plan that needs a GPU is still
 planned; the run then reports `REPRODUCED_AT_REDUCED_SCALE` or `INCONCLUSIVE` honestly.
 
@@ -184,14 +184,14 @@ the Sandboxes invoice: the operations' `cost` field over-reports (docs/spikes/RE
 
 ## GPU when needed (`P2P_EXEC_BACKEND=auto`, A-47)
 
-**Why.** A paper whose experiment does not fit 30 minutes on 4 vCPUs ends reduced or
+**Why.** A paper whose experiment does not fit 50 minutes on 4 vCPUs ends reduced or
 `INCONCLUSIVE` in Sandboxes. With `auto` such a run gets one L40S for up to 60 minutes, and every
 other run stays on CPU (fast, cents per hour, always available). Off until spike S5
 `--mode isolated` passes: a GPU job never runs with internet access.
 
 **Choosing the target (PLANNING).** The Planner plans for CPU first, as with `sandboxes`. Code then
 reads two validated fields of that plan: if `scale` is `REDUCED` or `gpu_minutes_est` exceeds
-`gpu_when_cpu_estimate_over × cpu_minutes` (0.5 × 30), and the run's invite still has a GPU run
+`gpu_when_cpu_estimate_over × cpu_minutes` (0.5 × 50), and the run's invite still has a GPU run
 today (`gpu_runs_per_day`, set with `admin_cli invite create --gpu N`, default 0), the Planner
 makes a second plan for the GPU. `plan.json` then has `target: gpu`, the CPU plan as `cpu_plan`
 and the worst-case cost `est_cost_max_usd`; otherwise `target: cpu` and, when a GPU would have
@@ -218,7 +218,7 @@ With `auto` GPU jobs run on demand only (`P2P_GPU_PREEMPTIBLE=false` is required
 finished unsuccessfully, never on an uncertain one or on an error while polling.
 
 **Budget.** The ledger keeps the experiment minutes on a GPU (`gpu_minutes`, the per-run cap, 60)
-apart from those in Sandboxes (`cpu_instance_minutes`, 90, counted for each parallel job, A-67);
+apart from those in Sandboxes (`cpu_instance_minutes`, 150, counted for each parallel job, A-67);
 a CPU job is bounded by `budget_seconds ≤ cpu_minutes × 60`. A GPU run's money goes to
 `cloud_usd` at the platform's price, under the daily cap (15 USD).
 

@@ -478,7 +478,8 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
    digests in `config/runner_images.yaml`. Never list a digest built before A-47 (an A-46
    runner takes the time target but refuses a GPU budget over 1800 s), and list a runner-cpu
    digest under `smoke_folder` only when it was built from A-50 or later, and under
-   `seed_deadline` only when it was built from A-65 or later. List the provisioner and the
+   `seed_deadline` only when it was built from A-65 or later, and under `long_target` only
+   when it was built from A-105 or later. List the provisioner and the
    runner-cpu digests under `several_datasets` only when both were built from A-101 part 2 or
    later: a run may then use several datasets.
 5. In `/etc/p2p/p2p.env`, update `P2P_RUNNER_CPU_IMAGE` (and `P2P_RUNNER_IMAGE`). Deploy the
@@ -496,6 +497,8 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
 - A `plan.json` with `schedule` (A-86: the paper's sentences on its training schedule, also when
   none was kept) cannot be read by an API from before A-86. Let in-flight runs finish before you roll back that far;
   finished runs planned since then show no conditions panel until you roll forward.
+- With a runner from before A-105, put `cpu_minutes` back to 30 and `seed_target_s` to 1500 too:
+  it refuses a `target_seconds` over 1800. The code from before A-105 has them already.
 - A plan with several datasets (A-101) needs the code and both images that know them. Before you
   roll any of them back, empty `several_datasets`, deploy, and let every run with such a plan
   finish, also those waiting for an approval. Without that, those runs fail.

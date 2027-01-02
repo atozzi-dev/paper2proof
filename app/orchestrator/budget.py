@@ -85,7 +85,7 @@ class PerRunLimits(_Strict):
     # Seeds (A-46): the plan lists up to max_seeds; after the verdict's minimum the runner
     # starts one more only while it fits seed_target_s (elapsed time only, never the values).
     max_seeds: int = Field(ge=3, le=20)
-    seed_target_s: int = Field(ge=60, le=1800)
+    seed_target_s: int = Field(ge=60, le=3600)
 
     @model_validator(mode="after")
     def _instances_fit(self) -> Self:

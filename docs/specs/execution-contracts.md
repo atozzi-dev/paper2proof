@@ -270,14 +270,14 @@ claim and a RELATIVE one about the same method).
 order, then the smallest unused integers, each from 0 to 2**31 - 1 (what numpy, torch and
 `random` all take; the schema, the model and the runner refuse more). `min_seeds` and `target_seconds` (A-46, both or
 neither) set the time rule of §7 step 3: `min_seeds` is the verdict's minimum (3, at most
-`len(seeds)`), `target_seconds` is `per_run.seed_target_s` (1500: A-102; 600 before), but at least 100 s before the
+`len(seeds)`), `target_seconds` is `per_run.seed_target_s` (2700: A-105; at most 3600), but at least 100 s before the
 end of the budget, or a last seed that starts just in time would be marked as cut. A manifest without them (one
 written before A-46) runs every seed within `budget_seconds`, as before, and is written without
 the two keys, so a runner image from before A-46 never sees them.
 
 `seed_seconds` (A-65, only with `min_seeds`, 60..3600) gives every seed its own time limit.
 EXECUTING always writes it, on GPUs too (A-70), as `(budget_seconds - 60) // min_seeds - 40`
-(440 s of 1500 s for three seeds): the 60 s are the runner's setup, the 40 s a killed seed's grace
+(840 s of 2700 s for three seeds): the 60 s are the runner's setup, the 40 s a killed seed's grace
 and log joins, so the minimum seeds fit the budget even if each is killed at its limit. It is never
 less than 60 s: in a budget under 400 s or so the minimum seeds fit only if they stop by their
 deadline. The runner reads `p2p/schedule_fraction` only with a seed deadline, so without one a
@@ -529,7 +529,7 @@ With 1, everything below is as in §5-7: one job, the same names and files.
 - **Slices.** Job `k` (from 1) of `n` gets `seeds[k-1::n]`, so the first seeds, the ones the
   verdict needs, all start at once. Its manifest is the attempt's with its own `seeds`,
   `min_seeds` (its part of the run's minimum, at least 1), `seed_seconds` (the A-65 share of
-  `budget_seconds` for that minimum: 1400 s of 1500 for one seed) and `paths.results`
+  `budget_seconds` for that minimum: 2600 s of 2700 for one seed) and `paths.results`
   (`results/<attempt>/shard-<k>`). `attempt` is the same: the runner needs no change.
 - **Records.** `runs/<run_id>/exec_shards_<attempt>.json` keeps every slice's manifest, written
   before the attempt's own `exec_manifest_<attempt>.json` and before any submission. A resumed
@@ -548,7 +548,7 @@ With 1, everything below is as in §5-7: one job, the same names and files.
   experiment, budget, capacity, completed) and `wall_clock_s` the longest. The joined
   `p2p.results/v2` document is kept as `runs/<run_id>/merged_results_<attempt>.json`.
 - **Money.** Every job reserves its own watchdog in `cloud_usd` and `cpu_instance_minutes`
-  before it is created (three jobs of 30 minutes: 90), and pays what it ran.
+  before it is created (two jobs of 45 minutes: 90), and pays what it ran.
   `cpu_parallel × cpu_minutes` over `cpu_instance_minutes` is refused at startup. A run whose
   jobs are re-attached after more than one restart may count minutes twice and reach the cap:
   the budget errs high, as for a single job.

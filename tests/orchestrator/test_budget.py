@@ -43,13 +43,13 @@ def test_limits_load_from_the_config_file() -> None:
 
 
 def test_the_seed_policy_loads_with_the_per_run_limits() -> None:
-    """Up to 10 seeds, the ones after the minimum only within 10 minutes (A-46)."""
+    """Up to 10 seeds, the ones after the minimum while the experiment has time (A-46, A-105)."""
     per_run = _limits().per_run
-    assert (per_run.max_seeds, per_run.seed_target_s) == (10, 1500)
+    assert (per_run.max_seeds, per_run.seed_target_s) == (10, 2700)
 
 
 @pytest.mark.parametrize(
-    "change", [{"max_seeds": 2}, {"max_seeds": 21}, {"seed_target_s": 59}, {"seed_target_s": 1801}]
+    "change", [{"max_seeds": 2}, {"max_seeds": 21}, {"seed_target_s": 59}, {"seed_target_s": 3601}]
 )
 def test_a_seed_policy_out_of_range_is_refused(change: dict[str, int]) -> None:
     raw = _limits().model_dump(by_alias=True)
@@ -59,10 +59,10 @@ def test_a_seed_policy_out_of_range_is_refused(change: dict[str, int]) -> None:
 
 
 def test_the_gpu_policy_loads_with_the_per_run_limits() -> None:
-    """GPU when needed (A-47): half an hour on CPU, ten minutes to get a GPU, and a CPU plan
-    over half its time goes to the GPU."""
+    """GPU when needed (A-47): fifty minutes on CPU (A-105), ten to get a GPU, and a CPU plan over
+    half its time goes to the GPU."""
     per_run = _limits().per_run
-    assert per_run.cpu_minutes == 30
+    assert per_run.cpu_minutes == 50
     assert (per_run.gpu_wait_s, per_run.gpu_when_cpu_estimate_over) == (600, 0.5)
 
 
@@ -88,8 +88,8 @@ def test_a_gpu_policy_out_of_range_is_refused(change: dict[str, float]) -> None:
 def test_parallel_seeds_ship_off_with_a_cap_on_instance_minutes() -> None:
     """A-67: three Sandboxes at once count three times; off until the invoice is checked."""
     per_run = _limits().per_run
-    assert (per_run.cpu_parallel, per_run.cpu_instance_minutes) == (1, 90)
-    assert per_run.model_copy(update={"cpu_parallel": 3}).cpu_total_minutes == 90
+    assert (per_run.cpu_parallel, per_run.cpu_instance_minutes) == (1, 150)
+    assert per_run.model_copy(update={"cpu_parallel": 3}).cpu_total_minutes == 150
 
 
 @pytest.mark.parametrize(
@@ -97,8 +97,8 @@ def test_parallel_seeds_ship_off_with_a_cap_on_instance_minutes() -> None:
     [
         {"cpu_parallel": 0},
         {"cpu_parallel": 6},
-        {"cpu_parallel": 4},  # 4 x 30 minutes are over the 90 instance minutes
-        {"cpu_instance_minutes": 29},  # not even one job
+        {"cpu_parallel": 4},  # 4 x 50 minutes are over the 150 instance minutes
+        {"cpu_instance_minutes": 49},  # not even one job
     ],
 )
 def test_parallel_seeds_must_fit_their_instance_minutes(change: dict[str, int]) -> None:
@@ -113,7 +113,7 @@ async def test_cpu_instance_minutes_have_their_own_run_cap(store: Store) -> None
     await _runs(store)
     budget = _budget(store)
     for _ in range(3):
-        await budget.check_and_reserve(RUN, SpendKind.CPU_INSTANCE_MINUTES, 30)
+        await budget.check_and_reserve(RUN, SpendKind.CPU_INSTANCE_MINUTES, 50)
     with pytest.raises(BudgetExceeded) as err:
         await budget.check_and_reserve(RUN, SpendKind.CPU_INSTANCE_MINUTES, 1)
     assert err.value.limit_name == "cpu_instance_minutes"

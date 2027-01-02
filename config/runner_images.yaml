@@ -47,3 +47,8 @@ seed_deadline:
   - sha256:892138c46b85a7d03c550a267106b743b7d5456fcb81c114422b416198caf7d8
   # p2p-runner-cpu built from 60ef2bf (A-74), 2026-12-31
   - sha256:bed137f1b9185ebfe6b03634cc5c8a8710b594a1bd64c24faa6ffce035a3b594
+
+# Runner digests (p2p-runner and p2p-runner-cpu) built from A-105 or later: they accept a
+# target_seconds over 1800. An older one refuses the manifest (exit 30), so P2P_ENV=prod refuses
+# to start with an exec runner not listed here. A digest listed here is in seed_deadline too.
+long_target: []

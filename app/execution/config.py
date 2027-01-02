@@ -47,6 +47,12 @@ def has_seed_deadline(path: Path, image: str) -> bool:
     return _listed(path, "seed_deadline", image)
 
 
+def has_long_target(path: Path, image: str) -> bool:
+    """Whether this runner image's digest is listed as built from A-105 or later: it accepts a
+    target_seconds over 1800 (config/runner_images.yaml)."""
+    return _listed(path, "long_target", image)
+
+
 class ExecutionConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 

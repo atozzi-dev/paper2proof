@@ -117,13 +117,13 @@ class ExecManifest(_Strict):
     entrypoint: str = Field(pattern=ENTRYPOINT_PATTERN)
     args: list[str] = Field(max_length=20)
     seeds: list[int] = Field(min_length=1, max_length=20)
-    budget_seconds: int = Field(ge=60, le=3600)  # an hour on the GPU, half on CPU (A-47)
+    budget_seconds: int = Field(ge=60, le=3600)  # at most an hour (A-47); on CPU 45 min (A-105)
     # Both or neither (A-46): after the first min_seeds seeds the runner starts the next one
     # only if it should end within target_seconds (and budget_seconds). Without them every
     # seed runs within the budget, as before; they are then left out of the dump, so an older
     # runner image never sees an unknown key.
     min_seeds: int | None = Field(default=None, ge=1, le=20)
-    target_seconds: int | None = Field(default=None, ge=60, le=1800)
+    target_seconds: int | None = Field(default=None, ge=60, le=3600)
     # A-65, only with min_seeds: each seed runs at most this long and the script is told a
     # deadline before it; a seed the clock cut is listed in results.json `seeds_cut`.
     seed_seconds: int | None = Field(default=None, ge=60, le=3600, strict=True)

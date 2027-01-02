@@ -933,6 +933,11 @@ def test_a_replay_keeps_the_seed_limit(tmp_path: Path) -> None:
     assert _results(results)["seeds_cut"] == [0]
 
 
+def test_a_target_over_half_an_hour_is_accepted() -> None:
+    """A-105: a CPU job has up to 50 minutes."""
+    entrypoint.validate({**_fixture("manifest_valid.json"), **TARGET, "target_seconds": 2600})
+
+
 def test_the_stdlib_validator_accepts_a_seed_deadline() -> None:
     entrypoint.validate({**_fixture("manifest_valid.json"), **TARGET, "seed_seconds": 500})
 
@@ -952,7 +957,7 @@ def test_an_invalid_seed_deadline_is_a_contract_error(tmp_path: Path, seconds: A
         {"min_seeds": 0, "target_seconds": 600},
         {"min_seeds": True, "target_seconds": 600},
         {"min_seeds": 3, "target_seconds": 59},
-        {"min_seeds": 3, "target_seconds": 1801},
+        {"min_seeds": 3, "target_seconds": 3601},
         {"min_seeds": 3, "target_seconds": 600.0},
     ],
 )

@@ -182,7 +182,7 @@ def _validate(manifest: Any) -> dict[str, Any]:
     if timed:
         need(type(m["min_seeds"]) is int and 1 <= m["min_seeds"] <= len(seeds), "min_seeds")
         need(
-            type(m["target_seconds"]) is int and 60 <= m["target_seconds"] <= 1800,
+            type(m["target_seconds"]) is int and 60 <= m["target_seconds"] <= 3600,
             "target_seconds",
         )
     if DEADLINE_KEY in m:
