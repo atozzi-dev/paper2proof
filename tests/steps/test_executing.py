@@ -320,7 +320,7 @@ async def test_the_manifest_carries_the_time_target(store: Store, tmp_path: Path
     await _step(artifacts, storage, FakeClock()).run(_with(ctx, backend))
     manifest = _manifest_of(backend.specs[0])
     assert manifest.seeds == [0, 1, 2] and manifest.min_seeds == 3
-    assert manifest.target_seconds == ctx.limits.per_run.seed_target_s == 600
+    assert manifest.target_seconds == ctx.limits.per_run.seed_target_s == 1500
 
 
 @pytest.mark.parametrize("sandbox", [True, False])

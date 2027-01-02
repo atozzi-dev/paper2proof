@@ -45,7 +45,7 @@ def test_limits_load_from_the_config_file() -> None:
 def test_the_seed_policy_loads_with_the_per_run_limits() -> None:
     """Up to 10 seeds, the ones after the minimum only within 10 minutes (A-46)."""
     per_run = _limits().per_run
-    assert (per_run.max_seeds, per_run.seed_target_s) == (10, 600)
+    assert (per_run.max_seeds, per_run.seed_target_s) == (10, 1500)
 
 
 @pytest.mark.parametrize(

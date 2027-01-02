@@ -25,9 +25,11 @@ per_run:
   tavily_credits: 20
   # Seeds: the plan lists up to max_seeds; after the minimum (verdict.yaml min_seeds) the
   # runner starts the next one only if it should end within seed_target_s of the job's start
-  # (elapsed time only, never the measured values).
+  # (elapsed time only, never the measured values). 1500 is all a CPU job has (cpu_minutes less
+  # its watchdog's 5): with 600, half of the real papers stopped at 3 to 5 seeds with more than
+  # half of their time left, too few for a narrow interval (A-102).
   max_seeds: 10
-  seed_target_s: 600
+  seed_target_s: 1500
 global:
   concurrent_runs: 2
   cloud_usd_per_day: 15.00
