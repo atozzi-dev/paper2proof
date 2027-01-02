@@ -759,14 +759,19 @@ class PlanningStep:
                     **retried.claim_data,
                 }
                 # the data a claim had is still planned (_with_needed), whatever is said now
-                # (an offer is no reason to give up a claim that has its data: A-97)
                 for c in stay:
-                    if c in said_first and (offer or not _gives_up(said, c)):
+                    if offer:  # nothing was wrong with these claims: nothing changes (A-97)
+                        said[c] = "" if _gives_up(said_first, c) else said_first.get(c, "")
+                    elif c in said_first and not _gives_up(said, c):
                         said[c] = said_first[c]
-                    elif offer and _gives_up(said, c):
-                        del said[c]
-                # a claim left out for lack of data comes back only with its source
-                silence = {c: UNAVAILABLE for c in absent if c not in retried.claim_data}
+                # a claim left out for lack of data comes back only with its source or its dataset
+                silence = {
+                    c: UNAVAILABLE
+                    for c in absent
+                    if not retried.claim_data.get(c, "").strip()
+                    and not any(known.ids & listed for known in named[c])
+                    and not listed.intersection(f.id.lower() for f in found.by_claim.get(c, ()))
+                }
                 # a dataset with a split missing is planned anew when its training split is listed
                 anew = {d.id.lower() for d in retried.datasets if _split(d) == DEFAULT_SPLIT}
                 broken = {d.id.lower() for d in before} & anew

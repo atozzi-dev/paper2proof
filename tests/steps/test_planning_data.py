@@ -687,3 +687,49 @@ async def test_data_made_in_code_is_not_missing(store: Store, tmp_path: Path) ->
     claims = [_claim("c1", "toy regression function"), MC_DROPOUT[1], MC_DROPOUT[4]]
     plan, warnings = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
     assert plan.claim_ids == ["c2"] and len(models.asked) == 1 and not warnings
+
+
+@pytest.mark.parametrize(
+    ("second", "said", "planned"),
+    [
+        (_claim("c2", "Concrete Strength"), None, CONCRETE.id),  # its search had no answer
+        (_claim("c2", "MNIST"), "unavailable", "ylecun/mnist"),  # known: planned all the same
+    ],
+)
+async def test_an_offer_leaves_the_first_plan_s_claims_as_they_were(
+    store: Store, tmp_path: Path, second: Claim, said: str | None, planned: str
+) -> None:
+    """Security review of A-97, second round."""
+    search = _Search({"Concrete Strength": None, "Wine Quality Red": [WINE]})
+    first = {"c2": said} if said else {}
+    models = _Planner(
+        _answer(first, [_hf(planned)], ["c2"]),
+        _answer({"c2": "made/up", "c8": WINE.id}, [_hf(WINE.id, "red")], ["c2", "c8"]),
+    )
+    claims = [MC_DROPOUT[0], second, MC_DROPOUT[4]]
+    plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2", "c8"] and planned in {d.id for d in plan.datasets}
+
+
+async def test_a_found_dataset_listed_without_a_word_brings_its_claim_back(
+    store: Store, tmp_path: Path
+) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE]})
+    models = _Planner(
+        _answer({"c1": "made/up", "c2": "unavailable"}, [_hf("made/up")], ["c1"]),
+        _answer({}, [_hf(CONCRETE.id)], ["c2"]),
+    )
+    plan, _ = await _run(store, tmp_path, models, MC_DROPOUT[:2], {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2"]
+
+
+async def test_a_blank_source_is_silence(store: Store, tmp_path: Path) -> None:
+    search = _Search({"Concrete Strength": [CONCRETE], "Wine Quality Red": [WINE]})
+    said = {"c1": " ", "c2": CONCRETE.id, "c8": WINE.id}
+    models = _Planner(
+        _answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]),
+        _answer(said, [_hf(CONCRETE.id), _hf(WINE.id, "red")]),
+    )
+    claims = [MC_DROPOUT[0], MC_DROPOUT[1], MC_DROPOUT[4]]
+    plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2", "c8"]

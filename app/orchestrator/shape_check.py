@@ -127,6 +127,7 @@ class _Reading:
         match stmt:
             case ast.Assign(targets=targets, value=value):
                 kind = self.kind(value, env)
+                self.step(len(targets))
                 for target in targets:
                     self.bind(target, kind, env)
             case ast.AnnAssign(target=target, value=ast.expr() as value):
@@ -153,6 +154,7 @@ class _Reading:
             case ast.Try(body=body, handlers=handlers, orelse=orelse, finalbody=final):
                 done = self.branch([*body, *orelse], env, returns)
                 for handler in handlers:
+                    self.step(len(done))
                     done = _merged(done, self.branch(handler.body, env, returns))
                 self.update(env, done)
                 self.block(final, env, returns)
@@ -296,7 +298,7 @@ class _Reading:
         names = [a.arg for a in (*function.args.posonlyargs, *function.args.args)]
         given: Env = dict(zip(names, args, strict=False))
         given |= {k: v for k, v in named.items() if k is not None}
-        self.step(len(given))
+        self.step(len(given) + len(names))
         key = name, tuple(sorted(given.items(), key=lambda item: item[0]))
         if key in self.read:
             return self.read[key]
