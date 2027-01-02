@@ -13,14 +13,24 @@ number is in [0, 1], measured in percent, is divided by 100 only when higher is 
 shrinking an error or a loss would make it look better, so a one-sided comparison could turn
 a failure into REPRODUCED. The decided values are checked against the declared unit again (the
 smoke run was only a sample): outside it, nothing is converted. Anything else is left as it is.
+Values declared in percent that are all at most 1, far below the paper's, are in doubt (A-94):
+like those that do not fit their unit, they are never compared with the paper (`in_its_unit`).
 The note goes into the verdict's Limitations and the factor into verdict.json.
 """
 
 import re
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import Literal
 
-from app.domain.models import Claim, ClaimType, Measurements
+from app.domain.models import (
+    Claim,
+    ClaimType,
+    Measurements,
+    ReasonCode,
+    Verdict,
+    VerdictKind,
+)
 from app.verdict.engine import is_tie
 
 MetricUnit = Literal["fraction", "percent", "raw"]
@@ -47,6 +57,55 @@ class ScaleNote(StrEnum):
     UNIT_MISMATCH = (
         "Scale: the full run's values do not fit the unit declared at the smoke test, so no "
         "percent/fraction conversion was applied."
+    )
+
+    UNIT_DOUBT = (
+        "Scale: the script's values were declared in percent, but all of them are at most 1 and "
+        "far below the paper's: they may be on a 0-1 scale, so they were not compared with it."
+    )
+
+
+# Values that were not put in the paper's unit: a comparison with its number says nothing.
+_NOT_IN_ITS_UNIT = frozenset({ScaleNote.UNIT_MISMATCH, ScaleNote.UNIT_DOUBT})
+# Reasons that do not come from the comparison, and stay.
+_OWN_REASON = frozenset(
+    {
+        ReasonCode.BUDGET,
+        ReasonCode.CAPACITY,
+        ReasonCode.MISSING_DATA,
+        ReasonCode.RUNTIME_ERROR,
+        ReasonCode.UNDERSPECIFIED_CLAIM,
+        ReasonCode.INSUFFICIENT_SEEDS,
+        ReasonCode.IDENTICAL_VALUES,
+        ReasonCode.NOT_MEASURED,
+    }
+)
+_FAR = 2.0  # times the largest value measured
+
+
+def at_most_one(values: Sequence[float]) -> bool:
+    """Values declared in percent that look like fractions. Zeros are the same in both."""
+    return any(values) and all(0 <= v <= 1 for v in values)
+
+
+def _doubtful(claim: Claim, values: Sequence[float]) -> bool:
+    """Values in percent that are all at most 1, where the paper's own value is above 1 and
+    several times larger, or where its difference is one that two such values cannot make."""
+    if not at_most_one(values):
+        return False
+    if claim.reported_value is not None:
+        level = abs(claim.reported_value)
+        return level > 1 and level > _FAR * max(values)
+    return claim.claimed_delta is not None and abs(claim.claimed_delta) >= 1
+
+
+def in_its_unit(verdict: Verdict, note: ScaleNote | None) -> Verdict:
+    """The verdict on values whose unit is in doubt is inconclusive (A-94): it can lower one,
+    never raise one."""
+    if note not in _NOT_IN_ITS_UNIT or verdict.reason in _OWN_REASON:
+        return verdict
+    return verdict.model_copy(
+        update={"kind": VerdictKind.INCONCLUSIVE, "reason": ReasonCode.IMPLAUSIBLE_GAP}
     )
 
 
@@ -102,6 +161,9 @@ def align_to_claim(
     number = _claimed_number(claim)
     if number is None or unit not in ("fraction", "percent"):
         return measured, 1, None
+    measures = [*measured.per_seed, *(measured.baseline_per_seed or [])]
+    if unit == "percent" and _doubtful(claim, measures):
+        return measured, 1, ScaleNote.UNIT_DOUBT
     percent_claim = claim_in_percent(claim)
     # a bare RELATIVE delta may be in points; a tie is judged by its value
     absolute = claim.claim_type is ClaimType.ABSOLUTE or is_tie(claim)
@@ -117,7 +179,6 @@ def align_to_claim(
         factor, note = 0.01, ScaleNote.TO_FRACTION
     else:
         return measured, 1, None
-    values = [*measured.per_seed, *(measured.baseline_per_seed or [])]
-    if unit_mismatch(unit, {str(i): v for i, v in enumerate(values)}):
+    if unit_mismatch(unit, {str(i): v for i, v in enumerate(measures)}):
         return measured, 1, ScaleNote.UNIT_MISMATCH
     return _scaled(measured, factor), factor, note

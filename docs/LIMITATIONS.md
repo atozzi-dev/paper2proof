@@ -56,6 +56,10 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   run's Limitations name the line. This is a tripwire on the script's own words, not a proof: a
   stand-in that nothing in the script admits to is not caught by it, only by the implausibility
   rule above when its numbers are far enough off.
+- **The paper's results in the script.** A script whose code holds two of the values the claims
+  report is never run (`PAPER_RESULTS_IN_SCRIPT`); one value, which may be a setting, is asked
+  about once. In October 2026 a script added noise to the paper's two numbers and wrote them as
+  measured. Results computed from other numbers, or written in a text, are not seen by this.
 - **The review of the script is a hint, not a gate.** Before the run another model reads the
   script and says where it may measure the wrong thing. The Coder sees this once, and has three
   smoke runs to fix it: after that the script runs as it was, even when the hint was right. When
@@ -72,6 +76,8 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   - the number of training rows is compared with the rows really on disk only when the plan has
     one dataset; a run that did use every row (test data of the repository's own, or a result
     with no held-out rows) is still judged at reduced scale;
+  - a learning rate must also be one that an optimizer is given, when the code can be followed to
+    a number; a rate computed, or changed during the training, is not followed;
   - a choice (an optimizer, a tuning protocol, a preprocessing step) counts by the Coder's own
     declaration, because papers state choices in words that code cannot match with a script;
   - a condition the Planner does not list is not checked, and at most 8 are listed;
@@ -114,7 +120,9 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   another function) is not seen.
 - **Percent vs fraction.** The Coder declares the metric's unit (`fraction`, `percent` or
   `raw`), and the smoke run checks it. For values between 0 and 1 both units fit, so the
-  declaration alone decides. Any conversion is printed as a "Scale:" line and recorded in
+  declaration alone decides, with one exception: values declared in percent that are all at most
+  1, where the paper's are far larger, are asked about once, and are never compared with the
+  paper (*Inconclusive*, `IMPLAUSIBLE_GAP`). Any conversion is printed as a "Scale:" line and recorded in
   `verdict.json` (`docs/specs/verdict-engine.md`).
 - **Repository discovery.** The official repository is found in the paper, on Hugging Face, or by
   web search ranked by a model. A repository found by search is marked `official: false`, and
@@ -136,6 +144,8 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
     plan's notes say so.
   - A claim of the paper that was not selected may be tested in place of one without data. The
     plan's notes and a warning name both.
+  - For now a run uses **one dataset**: a smoke run has the rows of one only. The claims on the
+    others are left out, each with its reason (`ONE_DATASET_PER_RUN`).
   - A plan has **at most two splits of a dataset**, usually the training and the test split,
     each fetched into its own folder. Validation rows come out of the training split. The
     Planner decides which splits to list. When it lists one and the paper evaluates on another,

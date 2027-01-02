@@ -160,6 +160,10 @@ at 20 GiB, all of them together. Each dataset is one archive, `data/<name>.tar.z
 | One | the repository's parquet files, at the top |
 | Two | a folder per split, `<split>/`, with that split's parquet files |
 
+The smoke subset is cut from the first dataset only, so a script that reads two cannot pass a
+smoke run: until the images put every dataset there, PLANNING keeps the dataset that serves most
+claims and leaves the others' claims out (`ONE_DATASET_PER_RUN`, A-101).
+
 The smoke subset has the same folders, with a `smoke.parquet` in each, and `rows` is shared
 between them (256 each of 512).
 
@@ -365,6 +369,13 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
     the run is judged at reduced scale. Not checked: a file that does not parse, a workspace
     that reads all its names at once (`globals()`, `exec`) or holds over 500,000 characters of
     Python. A constant that is only printed passes.
+  - **Learning rate (A-95).** A `NUMBER` condition that names the learning rate must also be one
+    that an optimizer of the workspace is given. `rate_check.optimizer_rates` follows `lr=`,
+    `learning_rate=`, an optimizer's second argument and parameter groups to their numbers,
+    through assignments, parameters, argparse defaults and dictionaries; what it cannot follow
+    (an expression, a rate set during the training, `LambdaLR`) is left to the text search.
+    `finish` says so once; finished again unchanged, the record has `matches_paper: false` and
+    `used` gives both numbers.
   - **Training rows (A-76).** When the plan has one dataset, provisioning counted its rows and a
     `NUMBER` condition names the number of training rows ("training cases", "training data
     size"), a declared value of at least that count is impossible: the test rows come from the
@@ -416,6 +427,12 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
   `smoke_result.json` without the field is from before the rule.
 
 ### 6.2 Hints on what the script measures (A-74)
+
+**Before the smoke run, the paper's results (A-100).** `paper_numbers.results_in_code` looks for
+the values the claims report (the method's and the baseline's, as a fraction or in percent, with
+two significant digits or more) among the numbers of the workspace's Python. Two of them, not
+counting usual settings (0.99, powers of two), are refused until they are gone; a single one is
+asked about once. No smoke run is spent.
 
 **Before the smoke run, a softmax of probabilities (A-91).** `script_checks.softmax_twice` follows
 the output of a softmax through the names, calls and returns of one file. When it reaches a softmax

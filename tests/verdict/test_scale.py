@@ -253,3 +253,52 @@ def test_a_hyphen_before_the_marker_is_still_percent(marker: str) -> None:
 )
 def test_a_hyphen_after_another_number_or_in_another_word_does_not_count(text: str) -> None:
     assert not claim_in_percent(_claim(text, delta=67))
+
+
+_MIXUP = "PreAct ResNet-18 with mixup reaches 4.2% test error vs 5.6% for ERM, 1.4 points lower."
+
+
+def _mixup(value: float | None = 4.2, delta: float = -1.4) -> Claim:
+    claim = _claim(_MIXUP, delta=delta, higher_is_better=False)
+    return claim.model_copy(update={"reported_value": value, "metric": "test_error"})
+
+
+def test_fractions_declared_as_percent_are_never_compared() -> None:
+    """Mixup (1710.09412, 2027-01-01): errors of 0.83 declared in percent (A-94)."""
+    from app.verdict.scale import ScaleNote, in_its_unit
+
+    measured = _m([0.8179, 0.8315, 0.8340], [0.8300, 0.8400, 0.8500])
+    for claim in (_mixup(), _mixup(None)):
+        aligned = align_to_claim(claim, measured, "percent")
+        assert aligned == (measured, 1, ScaleNote.UNIT_DOUBT)
+        verdict = in_its_unit(decide(claim, measured, VerdictConfig()), ScaleNote.UNIT_DOUBT)
+        assert verdict.kind is VerdictKind.INCONCLUSIVE
+        assert verdict.reason is ReasonCode.IMPLAUSIBLE_GAP
+
+
+@pytest.mark.parametrize(
+    ("claim", "values"),
+    [
+        (_mixup(0.8, -0.3), [0.74, 0.75, 0.76]),  # an error below 1% in the paper too
+        (_mixup(1.5), [0.9, 0.9, 0.9]),  # close to the paper's: no doubt
+        (_mixup(None, -0.4), [0.5, 0.5, 0.5]),
+        (_mixup(), [0.0, 0.0, 0.0]),
+        (_mixup(), [0.9, 1.2, 0.9]),
+    ],
+)
+def test_small_percentages_are_compared_as_they_are(claim: Claim, values: list[float]) -> None:
+    measured = _m(values, values)
+    assert align_to_claim(claim, measured, "percent") == (measured, 1, None)
+
+
+def test_a_unit_in_doubt_only_lowers_a_verdict() -> None:
+    from app.verdict.scale import ScaleNote, in_its_unit
+
+    claim = _claim("It reaches 94.1% top-1.")
+    good = decide(claim, _m([94.1, 94.2, 94.0]), VerdictConfig())
+    assert good.kind is VerdictKind.REPRODUCED
+    assert in_its_unit(good, None) is good and in_its_unit(good, ScaleNote.TO_PERCENT) is good
+    lowered = in_its_unit(good, ScaleNote.UNIT_MISMATCH)
+    assert lowered.kind is VerdictKind.INCONCLUSIVE and lowered.mean == good.mean
+    few = decide(claim, _m([94.1]), VerdictConfig())
+    assert in_its_unit(few, ScaleNote.UNIT_MISMATCH).reason is ReasonCode.INSUFFICIENT_SEEDS

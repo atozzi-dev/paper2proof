@@ -45,7 +45,7 @@ from app.verdict.explanation import NOT_REPRODUCED_LABEL, contradicts, template_
 from app.verdict.facts import judge_facts
 from app.verdict.limitations import limitations
 from app.verdict.results import Analysis
-from app.verdict.scale import MetricUnit, align_to_claim
+from app.verdict.scale import MetricUnit, align_to_claim, in_its_unit
 from app.verdict.summary import verdict_summary
 
 log = logging.getLogger(__name__)
@@ -244,6 +244,7 @@ class VerdictStep:
                 decide_as_judged(claim, measurements, self._config, analysis.schedule),
                 analysis.exit_reason,
             )
+            verdict = in_its_unit(verdict, scale_note)
         limits = limitations(
             scale=manifest.scale,
             planned_seeds=manifest.seeds,
