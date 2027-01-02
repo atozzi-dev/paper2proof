@@ -84,6 +84,9 @@ def test_the_query_is_the_name_alone(field: str, query: str | None) -> None:
         ("N = 506", 506),
         ("UCI, N=8,192", 8192),
         ("SPAN=100 and n=20 seeds", None),
+        ("UCI regression, 1,030 samples, 8 inputs", 1030),
+        ("trained on 506 examples", 506),
+        ("100 Monte Carlo samples", None),
         ("N=10", None),  # too small to be a dataset's size
         ("200 epochs", None),
     ],
@@ -345,3 +348,19 @@ def test_a_dataset_of_thousands_of_odd_files_costs_nothing() -> None:
     assert time.perf_counter() - started < 1
     some = {f"part{i}/train-0.parquet": 1 for i in range(50)}
     assert fetchable_splits({"closed": False, "files": some}) == ["train"]
+
+
+@respx.mock
+async def test_one_name_searched_twice_at_once(store: Store, respx_mock: respx.MockRouter) -> None:
+    """Production, 2027-01-02: Kim CNN's two claims are both on "MR". The second answer could not
+    be stored next to the first, and the run ended with INTERNAL_ERROR."""
+    _hub(
+        respx_mock,
+        {"Concrete Strength": [_hit(CONCRETE)]},
+        {CONCRETE: ["train.parquet"]},
+        {CONCRETE: {"train": 1030}},
+    )
+    search = HfSearch(store)
+    asked = (search.find("Concrete Strength", rows=None) for _ in range(5))
+    for found in await asyncio.gather(*asked):
+        assert found is not None and [c.id for c in found] == [CONCRETE]

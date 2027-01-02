@@ -566,3 +566,29 @@ async def test_the_training_split_stays_when_the_second_plan_lists_another(
     )
     plan, _ = await _run(store, tmp_path, models, MC_DROPOUT, {"c2"}, _Search({}))
     assert plan.claim_ids == ["c2"] and [d.split for d in plan.datasets] == kept
+
+
+async def test_two_claims_on_one_dataset_are_one_search(store: Store, tmp_path: Path) -> None:
+    search = _Search({"MR": [CONCRETE]})
+    said = {"c1": CONCRETE.id, "c2": CONCRETE.id}
+    models = _Planner(_answer(said, [_hf(CONCRETE.id)]))
+    plan, _ = await _run(store, tmp_path, models, KIM, {"c1", "c2"}, search)
+    assert search.names == [("MR", None)]
+    assert '"c1: MR"' in models.asked[0] and '"c2: MR"' in models.asked[0]
+    assert plan.claim_ids == ["c1", "c2"]
+
+
+async def test_a_search_that_breaks_does_not_end_the_run(store: Store, tmp_path: Path) -> None:
+    class Broken(_Search):
+        async def __call__(
+            self, name: str, *, rows: int | None, run_cpu: RunCpu | None = None
+        ) -> list[Candidate] | None:
+            if name == "MR":
+                raise KeyError("a defect")
+            return await super().__call__(name, rows=rows, run_cpu=run_cpu)
+
+    search = Broken({"Concrete Strength": [CONCRETE]})
+    models = _Planner(_answer({"c2": CONCRETE.id}, [_hf(CONCRETE.id)]))
+    claims = [KIM[0], MC_DROPOUT[1]]
+    plan, _ = await _run(store, tmp_path, models, claims, {"c1", "c2"}, search)
+    assert plan.claim_ids == ["c2"] and CONCRETE.id in models.asked[0]

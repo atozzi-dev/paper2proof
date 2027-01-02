@@ -647,25 +647,37 @@ class PlanningStep:
         data is neither known nor made in code. Empty when it does not answer in time."""
         if self._dataset_search is None:
             return Found()
-        search = self._dataset_search
         wanted = [c for c in claims.values() if not _has_known_data(c)][:MAX_SEARCHED]
+        asked = {c.id: (c.dataset[:NAMED_CHARS], _rows(c)) for c in wanted}
+        found = await self._searched(ctx, list(dict.fromkeys(asked.values())))
+        return Found({c: found[name] for c, name in asked.items() if name in found})
+
+    async def _searched(
+        self, ctx: RunContext, names: Sequence[tuple[str, int | None]]
+    ) -> dict[tuple[str, int | None], list[Candidate]]:
+        """What Hugging Face has under each name (with the rows the paper states), without those
+        it said nothing about. The search only helps: whatever goes wrong in it, the run goes on."""
+        search = self._dataset_search
+        if search is None or not names:
+            return {}
         try:
             async with asyncio.timeout(SEARCH_TIMEOUT_S):
-                found = await asyncio.gather(
-                    *(
-                        search(
-                            c.dataset[:NAMED_CHARS],
-                            rows=_rows(c),
-                            run_cpu=ctx.run_cpu,
-                        )
-                        for c in wanted
-                    )
+                answers = await asyncio.gather(
+                    *(search(name, rows=rows, run_cpu=ctx.run_cpu) for name, rows in names),
+                    return_exceptions=True,
                 )
         except TimeoutError:
             log.warning("dataset_search_timed_out", extra={"run_id": ctx.run_id})
-            return Found()
-        answered = zip(wanted, found, strict=True)  # None: Hugging Face said nothing
-        return Found({c.id: candidates for c, candidates in answered if candidates is not None})
+            return {}
+        found = {}
+        for name, answer in zip(names, answers, strict=True):
+            if isinstance(answer, Exception):
+                log.error("dataset_search_failed", extra={"run_id": ctx.run_id}, exc_info=answer)
+            elif isinstance(answer, BaseException):  # cancelled: not ours to keep
+                raise answer
+            elif answer is not None:
+                found[name] = answer
+        return found
 
     async def _fetchable(
         self,
@@ -886,17 +898,9 @@ class PlanningStep:
         """What Hugging Face has under the names of ids that cannot be fetched."""
         if self._dataset_search is None:
             return {}
-        names = {i: i.split("/")[-1] for i in dict.fromkeys(ids)}
-        search = self._dataset_search
-        try:
-            async with asyncio.timeout(SEARCH_TIMEOUT_S):
-                found = await asyncio.gather(
-                    *(search(n, rows=None, run_cpu=ctx.run_cpu) for n in names.values())
-                )
-        except TimeoutError:
-            log.warning("dataset_search_timed_out", extra={"run_id": ctx.run_id})
-            return {}
-        return {i: f for i, f in zip(names, found, strict=True) if f is not None}
+        names = {i: (i.split("/")[-1], None) for i in dict.fromkeys(ids)}
+        found = await self._searched(ctx, list(dict.fromkeys(names.values())))
+        return {i: found[name] for i, name in names.items() if name in found}
 
 
 def _named_in(claim: Claim) -> list[KnownDataset]:

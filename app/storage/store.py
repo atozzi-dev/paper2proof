@@ -988,7 +988,11 @@ class Store:
             return dict(row.response)
 
     async def cache_put(self, provider: str, key: str, response: dict[str, Any]) -> None:
+        """One statement: two lookups of a key may end at the same time (A-96)."""
+        fresh = {"response": response, "created_at": utcnow()}
         async with self._session() as s, s.begin():
-            await s.merge(
-                DiscoveryCache(provider=provider, key=key, response=response, created_at=utcnow())
+            await s.execute(
+                sqlite_insert(DiscoveryCache)
+                .values(provider=provider, key=key, **fresh)
+                .on_conflict_do_update(index_elements=["provider", "key"], set_=fresh)
             )
