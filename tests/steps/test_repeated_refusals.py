@@ -18,7 +18,10 @@ from tests.steps.test_shared_deadline import Turn, _broken, _results
 from tests.steps.test_smoke_testing import PASS, FakeRunStorage, FakeSmokeExecutor, _setup
 
 BARE: Turn = ("finish", {"entrypoint": "workspace/train.py"})
-SHAPES = "\ny = a.reshape(-1, 1)\nerror = np.mean((y - {flat}) ** 2)\n"
+SHAPES = (
+    "\nimport numpy as np\nb = np.ones(3)"
+    "\ny = a.reshape(-1, 1)\nerror = np.mean((y - {flat}) ** 2)\n"
+)
 
 
 def _script(version: str, flat: str) -> Turn:

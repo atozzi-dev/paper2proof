@@ -4,7 +4,9 @@ written by hand (A-78). Pure functions for the CPU pool; the caller turns what t
 hints."""
 
 import ast
+import builtins
 import re
+import symtable
 import warnings
 from collections.abc import Mapping, Sequence
 from itertools import islice, pairwise
@@ -91,6 +93,150 @@ def parsed(code: str) -> ast.Module | None:
             return ast.parse(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
+
+
+_CLEANS_NAMES = re.compile(r"\.(?:strip|split|replace|rstrip|sub)\b")
+
+
+def misspaced_column(
+    files: dict[str, bytes], columns: Sequence[str]
+) -> tuple[str, int, str] | None:
+    """A string equal to a column's name but for its spaces: file, line, the real name (A-104). MC
+    Dropout, 2027-01-02: a name ends with a space, which no one sees in a list. A script that has
+    the real name too, or cleans the names it reads, is left alone."""
+    odd = {" ".join(name.split()): name for name in columns if name != " ".join(name.split())}
+    odd = {plain: name for plain, name in odd.items() if plain and plain not in columns}
+    if not odd:
+        return None
+    for path in sorted(files):
+        if not path.endswith(".py") or len(files[path]) > MAX_CHECKED_BYTES:
+            continue
+        code = files[path].decode("utf-8", "replace")
+        if _CLEANS_NAMES.search(code):
+            continue
+        tree = parsed(code)
+        if tree is None:
+            continue
+        lone = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}  # docstrings
+        texts = [
+            (node.lineno, node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in lone
+        ]
+        written = {text for _, text in texts}
+        for line, text in sorted(texts):
+            name = odd.get(" ".join(text.split()))
+            if name is not None and text != name and name not in written:
+                return path, line, name
+    return None
+
+
+_ALWAYS_THERE = frozenset(
+    {*dir(builtins), "__file__", "__name__", "__doc__", "__spec__", "__loader__", "__package__",
+     "__builtins__", "__annotations__", "__class__", "__cached__", "__path__", "__qualname__",
+     "__module__"}
+)  # fmt: skip
+_CATCH_ALL = frozenset({"Exception", "BaseException"})
+MAX_CHECKED_BYTES = 500_000
+_MAY_ADD_NAMES = frozenset({"globals", "locals", "vars", "exec", "eval", "setattr", "NameError"})
+
+
+class _NoAnnotations(ast.NodeTransformer):
+    """Annotations may name what does not exist: they are not always evaluated."""
+
+    def visit_arg(self, node: ast.arg) -> ast.arg:
+        node.annotation = None
+        return node
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node.returns = None
+        return self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        node.returns = None
+        return self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        node.annotation = ast.Constant(value=None)
+        return self.generic_visit(node)
+
+
+def _loads_of(tree: ast.Module, names: frozenset[str]) -> list[tuple[int, str]]:
+    """Where these names are read, outside the functions that have one of their own and the `try`
+    blocks that catch whatever happens in them."""
+    found: list[tuple[int, str]] = []
+    left: list[tuple[ast.AST, frozenset[str]]] = [(tree, names)]
+    while left:
+        node, wanted = left.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            wanted -= {
+                n.arg if isinstance(n, ast.arg) else n.id
+                for n in ast.walk(node)
+                if isinstance(n, ast.arg) or (isinstance(n, ast.Name) and _stored(n))
+            }
+        if isinstance(node, ast.Try) and any(
+            h.type is None or getattr(h.type, "id", "") in _CATCH_ALL for h in node.handlers
+        ):
+            left.extend((n, wanted) for n in (*node.handlers, *node.orelse, *node.finalbody))
+            continue
+        if isinstance(node, ast.Name) and not _stored(node) and node.id in wanted:
+            found.append((node.lineno, node.id))
+        if wanted:
+            left.extend((child, wanted) for child in ast.iter_child_nodes(node))
+    return found
+
+
+def _stored(node: ast.Name) -> bool:
+    return not isinstance(node.ctx, ast.Load)
+
+
+def undefined_name(files: dict[str, bytes]) -> tuple[str, int, str] | None:
+    """A name that a script reads and that nothing in it defines: file, line, name (A-104). Such
+    a script ends with a NameError as soon as it gets there. Scopes as Python itself sees them."""
+    sources = [p for p in sorted(files) if p.endswith(".py")]
+    if sum(len(files[p]) for p in sources) > MAX_CHECKED_BYTES:
+        return None
+    trees = {p: tree for p in sources if (tree := parsed(files[p].decode("utf-8", "replace")))}
+    from_outside = {  # `model.DEVICE = ...` in another file
+        (path, n.attr)
+        for path, tree in trees.items()
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
+    }
+    for path, tree in trees.items():
+        loads = [n for n in ast.walk(tree) if isinstance(n, ast.Name | ast.alias)]
+        if any(
+            n.name == "*" if isinstance(n, ast.alias) else n.id in _MAY_ADD_NAMES for n in loads
+        ):
+            continue
+        try:
+            code = ast.unparse(_NoAnnotations().visit(tree))
+            top = symtable.symtable(code, path, "exec")
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            continue
+        scopes, read = [top], set[str]()
+        defined = set(_ALWAYS_THERE) | {  # a walrus in a comprehension binds outside it
+            n.target.id for n in ast.walk(tree) if isinstance(n, ast.NamedExpr)
+        }
+        defined |= {name for other, name in from_outside if other != path}
+        while scopes:
+            scope = scopes.pop()
+            scopes.extend(scope.get_children())
+            for symbol in scope.get_symbols():
+                outside = scope is top or symbol.is_global()
+                if outside and (
+                    symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace()
+                ):
+                    defined.add(symbol.get_name())
+                if outside and symbol.is_referenced():
+                    read.add(symbol.get_name())
+        missing = read - defined
+        places = sorted(_loads_of(tree, frozenset(missing))) if missing else []
+        if places:
+            return path, places[0][0], places[0][1]
+    return None
 
 
 MAX_NAME = 80

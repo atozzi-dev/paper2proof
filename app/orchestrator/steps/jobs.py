@@ -32,6 +32,7 @@ from app.execution.backend import (
     QuotaExceeded,
 )
 from app.execution.naming import bucket_name
+from app.execution.sandbox_jobs import SANDBOX_PLATFORM
 from app.orchestrator.budget import BudgetExceeded, KillSwitchActive, SpendKind
 from app.orchestrator.context import RunContext
 from app.storage.store import JOB_ACTIVE, JobRecord
@@ -302,6 +303,9 @@ async def run_job(
 
     try:
         handle = await ctx.jobs.submit(spec)
+        if existing is None and not fixed and spec.platform == SANDBOX_PLATFORM:
+            # submit() uploads the inputs first, minutes for a large dataset: not the job's time
+            last_queued = clock()
         await ctx.store.record_job(
             ctx.run_id,
             spec.kind.value,

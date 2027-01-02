@@ -67,6 +67,7 @@ MAX_DATASET_BYTES = 20 * 2**30
 MAX_SPLITS_BYTES = 11 * 2**30  # two splits in one archive: a Sandbox takes inputs up to 12 GiB
 MAX_SMOKE_ROWS = 100_000
 MAX_SMOKE_BYTES = 50 * 2**20
+MIN_SMOKE_ROWS = 16  # a folder's rows are cut again, down to these, when they are too heavy
 MAX_REPO_BYTES = 2**30
 MAX_SCHEMA_COLUMNS = 40  # what the report says of a dataset (A-69), as the control plane reads it
 DESCRIBE_TIMEOUT_S = 60.0
@@ -134,6 +135,7 @@ class Manifest:
     datasets: list[Dataset] = field(default_factory=list)
     smoke_dataset: str | None = None
     smoke_rows: int = 0
+    smoke_all: bool = False  # a subset of every dataset, not of smoke_dataset only (A-101)
     cache_salt: str = ""
     denylist: frozenset[str] = frozenset()
     popular: frozenset[str] = frozenset()
@@ -262,6 +264,7 @@ def _validate(data: Any) -> Manifest:
         smoke_dataset, smoke_rows = str(smoke.get("dataset", "")), int(smoke.get("rows", 0))
         if not HF_ID.fullmatch(smoke_dataset) or not 1 <= smoke_rows <= MAX_SMOKE_ROWS:
             raise _fail("invalid smoke subset")
+    smoke_all = smoke is not None and smoke.get("all") is True and len(planned) > 1
     if data.get("hf_token_secret") is not None:
         raise _fail("gated datasets are not supported: jobs never receive tokens")
     salt = data.get("cache_salt", "")
@@ -292,6 +295,7 @@ def _validate(data: Any) -> Manifest:
         datasets=datasets,
         smoke_dataset=smoke_dataset,
         smoke_rows=smoke_rows,
+        smoke_all=smoke_all,
         cache_salt=salt,
         denylist=frozenset(normalize(str(n)) for n in policy.get("denylist", [])),
         popular=frozenset(normalize(str(n)) for n in policy.get("popular", [])),
@@ -889,10 +893,16 @@ def fetch_datasets(
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
     """[{name, sha256}] for each archive written under staging/data/, and what the datasets
     look like (A-69). One archive per dataset: with two splits it has a folder for each, and so
-    has the smoke subset (A-75), which shares its rows between them."""
+    has the smoke subset (A-75), which shares its rows between them. A subset of every dataset
+    (A-101) shares them between the datasets first, with a folder for each."""
     archives: list[dict[str, str]] = []
     planned = by_dataset(manifest.datasets)
     data = paths.work / "data"
+    subsets: dict[str, Path] = {}  # where the smoke subset of each dataset is cut to
+    if manifest.smoke_all:
+        subsets = {i: paths.work / "smoke" / i.replace("/", "__") for i in planned}
+    elif manifest.smoke_dataset:
+        subsets = {manifest.smoke_dataset: paths.work / "smoke"}
     for dataset_id, splits in planned.items():
         name = dataset_id.replace("/", "__")
         folders = _split_folders(splits)
@@ -918,11 +928,20 @@ def fetch_datasets(
     if manifest.smoke_dataset:
         if manifest.smoke_dataset not in planned:
             raise _fail("the smoke subset must come from one of the plan's datasets")
-        source = data / manifest.smoke_dataset.replace("/", "__")
         dest = paths.work / "smoke"
-        folders = _split_folders(planned[manifest.smoke_dataset])
-        for folder in folders:
-            smoke(source / folder, dest / folder, max(1, manifest.smoke_rows // len(folders)))
+        for dataset_id, subset in subsets.items():
+            source = data / dataset_id.replace("/", "__")
+            folders = _split_folders(planned[dataset_id])
+            rows = max(1, manifest.smoke_rows // (len(subsets) * len(folders)))
+            share = MAX_SMOKE_BYTES // len(subsets)
+            while True:
+                for folder in folders:
+                    smoke(source / folder, subset / folder, rows)
+                size = _size(subset)
+                if size <= share or rows <= MIN_SMOKE_ROWS:
+                    break
+                clock.timeout()  # large images (A-101): as many rows as fit, at most a few times
+                rows = max(MIN_SMOKE_ROWS, min(rows // 2, rows * share // size))
         if _size(dest) > MAX_SMOKE_BYTES:
             raise _fail("smoke subset over 50 MB: lower smoke_subset.rows")
         digest = _pack(dest, paths.staging / "data" / "smoke.tar.zst", runner, env, clock)
@@ -931,7 +950,8 @@ def fetch_datasets(
     for dataset_id, splits in planned.items():  # packed, the subset built: free the local disk
         name = dataset_id.replace("/", "__")
         for folder in _split_folders(splits):
-            subset = paths.work / "smoke" / folder if dataset_id == manifest.smoke_dataset else None
+            cut = subsets.get(dataset_id)
+            subset = None if cut is None else cut / folder
             for described in _describe(data / name / folder, subset, runner, env, clock):
                 of = {"name": name, "split": folder} if folder else {}
                 schemas.append({**described, **of})
@@ -995,6 +1015,7 @@ def _fetch(
         "repo_sha256": repo.archive_sha256,
         "data_archives": archives,
         "smoke": manifest.smoke_dataset is not None,
+        "smoke_all": manifest.smoke_all,
         "dataset_schemas": schemas,
     }
 

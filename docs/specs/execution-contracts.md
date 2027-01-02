@@ -160,12 +160,18 @@ at 20 GiB, all of them together. Each dataset is one archive, `data/<name>.tar.z
 | One | the repository's parquet files, at the top |
 | Two | a folder per split, `<split>/`, with that split's parquet files |
 
-The smoke subset is cut from the first dataset only, so a script that reads two cannot pass a
-smoke run: until the images put every dataset there, PLANNING keeps the dataset that serves most
-of the selected claims and leaves the others' claims out (`ONE_DATASET_PER_RUN`, A-101).
+With several datasets `smoke_subset` has `"all": true` (A-101): the subset is cut from each, its
+`rows` are shared between them, its archive has a folder per dataset (`<name>/`), and the report
+says `smoke_all: true`. A provisioner from before A-101 ignores the key and cuts the first
+dataset's only, so a script that reads two cannot pass a smoke run. Unless the provisioner and
+runner-cpu images in use are both listed under `several_datasets` in `config/runner_images.yaml`,
+PLANNING keeps the dataset that serves most of the selected claims and leaves the others' claims
+out (`ONE_DATASET_PER_RUN`).
 
 The smoke subset has the same folders, with a `smoke.parquet` in each, and `rows` is shared
 between them (256 each of 512).
+Each dataset has an equal share of the 50 MB. One whose rows take more is cut again, to fewer rows
+and never under 16, instead of failing the fetch.
 
 The two splits must be apart, or the test rows would be training rows. Both come from the one
 configuration (folder of the repository) that has them, and only from it: `dair-ai/emotion` keeps
@@ -234,13 +240,15 @@ process: they are untrusted, like the rest of stderr. The exec job has no such h
 from before A-73 adds nothing.
 
 The smoke manifest (`/etc/p2p/smoke.json`, CPU smoke jobs): `{schema: "p2p.smoke/v1", run_id,
-iteration, argv, timeout_s (≤ 240), workspace_sha256, nonce, archives[, smoke_folder]}`. `smoke_folder`
+iteration, argv, timeout_s (≤ 240), workspace_sha256, nonce, archives[, smoke_folder | smoke_folders]}`. `smoke_folder`
 (A-50) is the folder of the dataset the smoke subset was cut from (the provision report's first
 `datasets` name, the same name as its archive): the runner extracts the subset there,
 `$P2P_DATA_DIR/<smoke_folder>/smoke.parquet`, so a smoke run reads its data through the same path
 as the exec job, which never has the subset. Without it (a manifest from before A-50) the subset
-goes to `$P2P_DATA_DIR/smoke`. The runner echoes the field as `data_folder` in `result.json`; when
-the control plane sent it and the echo is missing, the runner image predates A-50 (it put the subset
+goes to `$P2P_DATA_DIR/smoke`. With a subset of several datasets the manifest has `smoke_folders`
+instead (2 or 3 names, A-101): the archive holds those folders and is extracted at
+`$P2P_DATA_DIR`. The runner echoes the field as `data_folder` (`data_folders`) in `result.json`; when
+the control plane sent it and the echo is missing, the runner image predates A-50, or A-101 (it put the subset
 in `$P2P_DATA_DIR/smoke`, where no script looks) and the run stops with `INTERNAL_ERROR` instead of
 spending its smoke runs. `archives` (also in the exec
 manifest) lists the sha256 of the overlay, repo and data archives the runner may extract, taken from
@@ -262,13 +270,14 @@ claim and a RELATIVE one about the same method).
 order, then the smallest unused integers, each from 0 to 2**31 - 1 (what numpy, torch and
 `random` all take; the schema, the model and the runner refuse more). `min_seeds` and `target_seconds` (A-46, both or
 neither) set the time rule of §7 step 3: `min_seeds` is the verdict's minimum (3, at most
-`len(seeds)`), `target_seconds` is `per_run.seed_target_s` (600). A manifest without them (one
+`len(seeds)`), `target_seconds` is `per_run.seed_target_s` (2700: A-105; at most 3600), but at least 100 s before the
+end of the budget, or a last seed that starts just in time would be marked as cut. A manifest without them (one
 written before A-46) runs every seed within `budget_seconds`, as before, and is written without
 the two keys, so a runner image from before A-46 never sees them.
 
 `seed_seconds` (A-65, only with `min_seeds`, 60..3600) gives every seed its own time limit.
 EXECUTING always writes it, on GPUs too (A-70), as `(budget_seconds - 60) // min_seeds - 40`
-(440 s of 1500 s for three seeds): the 60 s are the runner's setup, the 40 s a killed seed's grace
+(840 s of 2700 s for three seeds): the 60 s are the runner's setup, the 40 s a killed seed's grace
 and log joins, so the minimum seeds fit the budget even if each is killed at its limit. It is never
 less than 60 s: in a budget under 400 s or so the minimum seeds fit only if they stop by their
 deadline. The runner reads `p2p/schedule_fraction` only with a seed deadline, so without one a
@@ -313,6 +322,12 @@ inference cap is left (`"budget"`). Every check of `finish` applies; a refused o
 free until its next smoke run, and so does a restart of the step. Forced by `"passes"`, a finish
 with unmeasured claims is refused. `smoke_result.json` keeps `finish_forced` and `loss_broadcast`,
 and the timeline shows the warning `FINISH_FORCED`.
+
+**Names (A-104).** `run_smoke` is refused, and no smoke run is spent, on a script that reads a
+name nothing defines, and once in an attempt on a script that has a column's name without all its
+spaces (a name may end with one). The Coder is told the line and the name. Columns with such a name are listed to
+it in quotes. A script that reads names in ways the code cannot follow (`globals()`, `import *`),
+or that cleans the names it reads, is left alone.
 
 **No circles (A-78).** `run_smoke` is refused, and no smoke run is spent, on a workspace that
 already failed with the same script and arguments, at any earlier smoke run and not only the last;
@@ -514,7 +529,7 @@ With 1, everything below is as in §5-7: one job, the same names and files.
 - **Slices.** Job `k` (from 1) of `n` gets `seeds[k-1::n]`, so the first seeds, the ones the
   verdict needs, all start at once. Its manifest is the attempt's with its own `seeds`,
   `min_seeds` (its part of the run's minimum, at least 1), `seed_seconds` (the A-65 share of
-  `budget_seconds` for that minimum: 1400 s of 1500 for one seed) and `paths.results`
+  `budget_seconds` for that minimum: 2600 s of 2700 for one seed) and `paths.results`
   (`results/<attempt>/shard-<k>`). `attempt` is the same: the runner needs no change.
 - **Records.** `runs/<run_id>/exec_shards_<attempt>.json` keeps every slice's manifest, written
   before the attempt's own `exec_manifest_<attempt>.json` and before any submission. A resumed
@@ -533,7 +548,7 @@ With 1, everything below is as in §5-7: one job, the same names and files.
   experiment, budget, capacity, completed) and `wall_clock_s` the longest. The joined
   `p2p.results/v2` document is kept as `runs/<run_id>/merged_results_<attempt>.json`.
 - **Money.** Every job reserves its own watchdog in `cloud_usd` and `cpu_instance_minutes`
-  before it is created (three jobs of 30 minutes: 90), and pays what it ran.
+  before it is created (three jobs of 50 minutes: 150), and pays what it ran.
   `cpu_parallel × cpu_minutes` over `cpu_instance_minutes` is refused at startup. A run whose
   jobs are re-attached after more than one restart may count minutes twice and reach the cap:
   the budget errs high, as for a single job.

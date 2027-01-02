@@ -141,11 +141,11 @@ async def test_each_sandbox_gets_a_slice_of_the_seeds(store: Store, tmp_path: Pa
     assert [s.name for s in specs] == [f"p2p-exec-{SLUG}-1-{k}" for k in (1, 2, 3)]
     manifests = [_manifest_of(s) for s in specs]
     assert [m.seeds for m in manifests] == [[0], [1], [2]]
-    assert {(m.attempt, m.budget_seconds, m.seed_seconds) for m in manifests} == {(1, 1500, 1400)}
+    assert {(m.attempt, m.budget_seconds, m.seed_seconds) for m in manifests} == {(1, 2700, 2600)}
     assert not any(s.preemptible for s in specs)
     # the attempt's record: every seed, no job received it; what each job received next to it
     whole = ExecManifest.model_validate(artifacts.get_json(f"runs/{RUN}/exec_manifest_1.json"))
-    assert whole.seeds == [0, 1, 2] and whole.seed_seconds == 1400
+    assert whole.seeds == [0, 1, 2] and whole.seed_seconds == 2600
     kept = artifacts.get_json(SHARDS_KEY)["shards"]
     assert [ExecManifest.model_validate(m) for m in kept] == manifests
     stored = artifacts.get_json(result.output_ref)
@@ -453,9 +453,9 @@ async def test_a_job_the_budget_refuses_stops_the_ones_that_started(
     store: Store, tmp_path: Path
 ) -> None:
     ctx, artifacts, storage = await _parallel(store, tmp_path)
-    per_run = ctx.limits.per_run.model_copy(update={"cpu_instance_minutes": 60})
+    per_run = ctx.limits.per_run.model_copy(update={"cpu_instance_minutes": 100})
     limits = ctx.limits.model_copy(update={"per_run": per_run})
-    budget = Budget(store, limits, env="test")  # room for two jobs of 30 minutes
+    budget = Budget(store, limits, env="test")  # room for two jobs of 50 minutes
     ctx = RunContext(**{**ctx.__dict__, "limits": limits, "budget": budget})
     backend = Shards(storage, {k: [JobState.RUNNING] for k in (1, 2, 3)})
     backend.final_state = JobState.RUNNING

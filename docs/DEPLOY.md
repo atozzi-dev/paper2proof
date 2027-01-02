@@ -414,6 +414,16 @@ human's.
 
 To roll back, drain, put the old digest back and restart.
 
+**When `images/runner/requirements.lock` changes too** (A-103), switch this image and runner-cpu
+together: this one has the runner's package versions inside and leaves those packages out of the
+overlay, so a mixed pair can run a package against a version it does not accept. Build both from
+the same commit, wait until no run is between PROVISIONING and EXECUTING, and change both digests
+in one restart. Do the same to roll back.
+
+**Plans with several datasets** (A-101) are made only when this digest and runner-cpu's are both
+listed under `several_datasets` in `config/runner_images.yaml`. Not listed, nothing breaks: each
+run keeps one dataset.
+
 A-69 (the datasets' columns shown to the Coder) needs both the image and the control plane; with
 only one of them, runs go on as before.
 
@@ -453,7 +463,8 @@ Let the runs in SMOKE_TESTING finish before the switch: a resumed run whose scri
 Every exec manifest carries `seed_seconds` (each seed's share of the budget; A-65, on GPUs since
 A-70), which a runner from before A-65 refuses (exit 30). `P2P_ENV=prod` refuses to start unless
 `P2P_RUNNER_CPU_IMAGE`, and `P2P_RUNNER_IMAGE` when GPU jobs may run, are also listed under
-`seed_deadline` in `config/runner_images.yaml`. A run still in EXECUTING keeps the manifest it was given, without the key.
+`seed_deadline` in `config/runner_images.yaml`, and under `long_target` while `seed_target_s` is
+over 1800 (A-105). A run still in EXECUTING keeps the manifest it was given, without the key.
 
 Do these steps in order. Each one that changes the cloud or spends money is the human's.
 
@@ -468,7 +479,10 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
    digests in `config/runner_images.yaml`. Never list a digest built before A-47 (an A-46
    runner takes the time target but refuses a GPU budget over 1800 s), and list a runner-cpu
    digest under `smoke_folder` only when it was built from A-50 or later, and under
-   `seed_deadline` only when it was built from A-65 or later.
+   `seed_deadline` only when it was built from A-65 or later, and under `long_target` only
+   when it was built from A-105 or later. List the provisioner and the
+   runner-cpu digests under `several_datasets` only when both were built from A-101 part 2 or
+   later: a run may then use several datasets.
 5. In `/etc/p2p/p2p.env`, update `P2P_RUNNER_CPU_IMAGE` (and `P2P_RUNNER_IMAGE`). Deploy the
    code in the same restart (host step 4).
 6. Run one canary paper end to end.
@@ -484,6 +498,16 @@ Do these steps in order. Each one that changes the cloud or spends money is the 
 - A `plan.json` with `schedule` (A-86: the paper's sentences on its training schedule, also when
   none was kept) cannot be read by an API from before A-86. Let in-flight runs finish before you roll back that far;
   finished runs planned since then show no conditions panel until you roll forward.
+- A runner from before A-105 refuses a `target_seconds` over 1800. To keep the new code with one,
+  put `cpu_minutes` back to 30 and `seed_target_s` to 1500 in the commit to deploy: the start is
+  refused otherwise. The code from before A-105 has them already, but it lists no later runner:
+  roll the code and both digests back in one restart.
+- Code from before A-105 cannot read a manifest with a `target_seconds` over 1800. Let in-flight
+  runs finish before you roll back that far; finished runs then show no conditions panel
+  (invariant 10), so do it only in an emergency and roll forward as soon as you can.
+- A plan with several datasets (A-101) needs the code and both images that know them. Before you
+  roll any of them back, empty `several_datasets`, deploy, and let every run with such a plan
+  finish, also those waiting for an approval. Without that, those runs fail.
 - Keep old runner digests in the registry: old Proof Bundles' `reproduce.sh` pulls them.
 
 **Expect slower first runs.** The runner digest is part of the provision `cache_salt`, so every

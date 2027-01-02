@@ -253,7 +253,7 @@ describe('About', () => {
     const results = screen.getByRole('region', { name: 'How well it works' })
     expect(results).toHaveTextContent('Set B is 5 well-known real papers, run on 29 Dec 2026')
     expect(results).toHaveTextContent('CatBoost')
-    expect(results).toHaveTextContent('ran out of the 30-minute CPU budget')
+    expect(results).toHaveTextContent('ran out of the CPU budget, 30 minutes then')
     expect(results).not.toHaveTextContent('real papers are next')
   })
 

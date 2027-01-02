@@ -53,6 +53,7 @@ NONCE = re.compile(r"^[0-9a-f]{32}$")
 # The dataset folder the subset goes to (A-50): an archive name (app/domain/contracts.py), one
 # path component that never starts with a dot.
 FOLDER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,200}$")
+MAX_FOLDERS = 3  # as many as the plan's datasets
 
 
 class SmokeContractError(Exception):
@@ -109,6 +110,16 @@ def validate(manifest: Any) -> dict[str, Any]:
         folder = manifest["smoke_folder"]
         if not isinstance(folder, str) or not FOLDER.fullmatch(folder):
             raise SmokeContractError("invalid smoke folder")
+    if "smoke_folders" in manifest:  # A-101
+        folders = manifest["smoke_folders"]
+        if (
+            "smoke_folder" in manifest
+            or not isinstance(folders, list)
+            or not 2 <= len(folders) <= MAX_FOLDERS
+            or not all(isinstance(f, str) and FOLDER.fullmatch(f) for f in folders)
+            or len(set(folders)) != len(folders)
+        ):
+            raise SmokeContractError("invalid smoke folders")
     return manifest
 
 
@@ -189,6 +200,8 @@ def run(
         result["nonce"] = manifest["nonce"]
         if "smoke_folder" in manifest:  # A-50: the control plane checks where the subset went
             result["data_folder"] = manifest["smoke_folder"]
+        if "smoke_folders" in manifest:
+            result["data_folders"] = manifest["smoke_folders"]
         out_dir.mkdir(parents=True, exist_ok=True)
         tmp = out_dir / "result.json.tmp"
         tmp.write_text(
@@ -212,8 +225,12 @@ def run(
             if not (staging / "data" / "smoke.tar.zst").is_file():
                 raise ContractError("smoke data archive missing")
             # where the exec job has the whole dataset: one path for the script to read (A-50)
-            folder = manifest.get("smoke_folder", "smoke")
-            extract(staging / "data" / "smoke.tar.zst", data / folder, entry["sha256"])
+            folders = manifest.get("smoke_folders")  # several: the archive has them all (A-101)
+            dest = data if folders else data / manifest.get("smoke_folder", "smoke")
+            extract(staging / "data" / "smoke.tar.zst", dest, entry["sha256"])
+            for folder in folders or []:
+                if not (data / folder).is_dir():
+                    raise ContractError(f"no smoke data for {folder}")
         extract_workspace(out_dir / "workspace.tar", workspace, manifest["workspace_sha256"])
         (work / "home").mkdir(parents=True, exist_ok=True)
         hooks = work / "hooks"  # the first on the script's path: library_help.py says why

@@ -14,6 +14,8 @@ time_target:
   - sha256:892138c46b85a7d03c550a267106b743b7d5456fcb81c114422b416198caf7d8
   # p2p-runner-cpu built from 60ef2bf (A-74), 2026-12-31
   - sha256:bed137f1b9185ebfe6b03634cc5c8a8710b594a1bd64c24faa6ffce035a3b594
+  # p2p-runner-cpu built from fedb7f0 (A-105), 2027-01-02
+  - sha256:50393c0db4cbb585f43ee336a93606c6745d0445d7f772594624d313abb29cbe
 
 # p2p-runner-cpu digests built from A-50 or later: their smoke runner extracts the smoke
 # subset into its dataset's folder (the smoke manifest's smoke_folder). An older one puts it in
@@ -29,6 +31,16 @@ smoke_folder:
   - sha256:892138c46b85a7d03c550a267106b743b7d5456fcb81c114422b416198caf7d8
   # p2p-runner-cpu built from 60ef2bf (A-74), 2026-12-31
   - sha256:bed137f1b9185ebfe6b03634cc5c8a8710b594a1bd64c24faa6ffce035a3b594
+  # p2p-runner-cpu built from fedb7f0 (A-105), 2027-01-02
+  - sha256:50393c0db4cbb585f43ee336a93606c6745d0445d7f772594624d313abb29cbe
+
+# p2p-provisioner and p2p-runner-cpu digests built from A-101 part 2 or later: the provisioner
+# cuts a smoke subset from every planned dataset, and the smoke runner puts each in its dataset's
+# folder. Until the two images in use are both listed here, a run uses one dataset.
+several_datasets:
+  # p2p-provisioner and p2p-runner-cpu built from fedb7f0 (A-105), 2027-01-02
+  - sha256:86e4908ceda1ad85e3a7fe69e96e915217c716030bc8f0797853bfbad8137a72
+  - sha256:50393c0db4cbb585f43ee336a93606c6745d0445d7f772594624d313abb29cbe
 
 # Runner digests (p2p-runner and p2p-runner-cpu) built from A-65 or later: they accept the
 # manifest's seed_seconds, which every manifest carries (A-70: on GPUs too). An older one refuses
@@ -42,3 +54,12 @@ seed_deadline:
   - sha256:892138c46b85a7d03c550a267106b743b7d5456fcb81c114422b416198caf7d8
   # p2p-runner-cpu built from 60ef2bf (A-74), 2026-12-31
   - sha256:bed137f1b9185ebfe6b03634cc5c8a8710b594a1bd64c24faa6ffce035a3b594
+  # p2p-runner-cpu built from fedb7f0 (A-105), 2027-01-02
+  - sha256:50393c0db4cbb585f43ee336a93606c6745d0445d7f772594624d313abb29cbe
+
+# Runner digests (p2p-runner and p2p-runner-cpu) built from A-105 or later: they accept a
+# target_seconds over 1800. An older one refuses the manifest (exit 30), so P2P_ENV=prod refuses
+# to start with an exec runner not listed here, unless seed_target_s is 1800 or less. A digest listed here is in seed_deadline too.
+long_target:
+  # p2p-runner-cpu built from fedb7f0 (A-105), 2027-01-02
+  - sha256:50393c0db4cbb585f43ee336a93606c6745d0445d7f772594624d313abb29cbe

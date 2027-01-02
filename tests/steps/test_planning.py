@@ -189,14 +189,14 @@ async def test_with_seeds_in_parallel_the_plan_may_use_every_sandbox(
     models = FakeModelClient(LLM_FIXTURES, case="two_seeds")
     await _plan(store, tmp_path, "two_seeds", models=models, targets=CPU_ONLY, cpu_parallel=3)
     prompt = _prompt(models)
-    assert cpu_hardware(30, parallel=3) in prompt
-    assert '"experiment_minutes": 90' in prompt
+    assert cpu_hardware(50, parallel=3) in prompt
+    assert '"experiment_minutes": 150' in prompt
 
 
 def test_the_gpu_threshold_grows_with_the_parallel_sandboxes() -> None:
     three = LIMITS.model_copy(update={"cpu_parallel": 3})
-    assert not needs_gpu(_base_plan(gpu_minutes_est=45), three)
-    assert needs_gpu(_base_plan(gpu_minutes_est=45.1), three)
+    assert not needs_gpu(_base_plan(gpu_minutes_est=75), three)
+    assert needs_gpu(_base_plan(gpu_minutes_est=75.1), three)
 
 
 async def test_the_plan_lists_up_to_max_seeds_seeds(store: Store, tmp_path: Path) -> None:
@@ -1126,8 +1126,8 @@ def _base_plan(**changes: object) -> Plan:
     [
         ({"scale": Scale.REDUCED}, True),
         ({"gpu_minutes_est": 10}, False),
-        ({"gpu_minutes_est": 15}, False),  # half of the 30 CPU minutes: still the CPU
-        ({"gpu_minutes_est": 15.1}, True),
+        ({"gpu_minutes_est": 25}, False),  # half of the 50 CPU minutes: still the CPU
+        ({"gpu_minutes_est": 25.1}, True),
     ],
 )
 def test_a_cpu_plan_needs_a_gpu_when_cut_or_close_to_the_cpu_time(

@@ -163,6 +163,7 @@ def parse_fetch_report(raw: bytes, run_id: str) -> dict[str, Any] | None:
             if isinstance(d, str) and _DATASET.fullmatch(d)
         ],
         "smoke": data.get("smoke") is True,
+        "smoke_all": data.get("smoke_all") is True,  # a subset of every dataset (A-101)
         "repo_files_sha256": _hex(data.get("repo_files_sha256")),
         "repo_sha256": _hex(data.get("repo_sha256")),
         "data_archives": [
@@ -179,6 +180,15 @@ def parse_fetch_report(raw: bytes, run_id: str) -> dict[str, Any] | None:
             if (schema := _dataset_schema(s)) is not None
         ],
     }
+
+
+def _smoke_subset(plan: Plan) -> dict[str, Any] | None:
+    """What smoke runs have of the data: rows of every planned dataset (A-101). A provisioner from
+    before it ignores `all`, and its report then says that only the first one has them."""
+    if not plan.datasets:
+        return None
+    several = {"all": True} if len({d.id for d in plan.datasets}) > 1 else {}
+    return {"dataset": plan.datasets[0].id, "rows": SMOKE_ROWS, **several}
 
 
 def _hex(value: object) -> str | None:
@@ -363,6 +373,12 @@ class ProvisioningStep:
                 "the fetched data is not one archive per planned dataset: check that the "
                 "provisioner image is the one this version needs",
             )
+        if len({d.id for d in plan.datasets}) > 1 and not files.get("smoke_all"):
+            raise P2PError(  # A-101: no script that reads them all could pass a smoke run
+                ErrorCode.PROVISION_FAILED,
+                "the smoke data has the first dataset only and the plan has several: check that "
+                "the provisioner image is the one this version needs",
+            )
         report = {"schema": "p2p.provision-report/v1", "run_id": ctx.run_id, **overlay, **files}
         key = f"runs/{ctx.run_id}/provision_report.json"
         await asyncio.to_thread(self._artifacts.put_json, key, report)
@@ -488,9 +504,7 @@ class ProvisioningStep:
             "run_id": ctx.run_id,
             "repo": {"url": repo, "ref": None} if repo else None,
             "datasets": [d.model_dump(mode="json") for d in plan.datasets],
-            "smoke_subset": (
-                {"dataset": plan.datasets[0].id, "rows": SMOKE_ROWS} if plan.datasets else None
-            ),
+            "smoke_subset": _smoke_subset(plan),
             "hf_token_secret": None,
             "deadline_unix": deadline.timestamp(),
         }

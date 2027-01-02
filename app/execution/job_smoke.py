@@ -15,7 +15,7 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -64,7 +64,8 @@ def _parse(raw: bytes, nonce: str) -> tuple[SmokeResult, object]:
     if not isinstance(data, dict) or data.get("nonce") != nonce:
         raise SmokeUnavailable("the smoke result does not belong to this job")
     try:
-        return parse_smoke_result(data), data.get("data_folder")
+        folders = data.get("data_folders", data.get("data_folder"))
+        return parse_smoke_result(data), folders
     except SmokeContractError as err:
         raise SmokeUnavailable(f"the smoke job left an invalid result: {err}") from None
 
@@ -78,17 +79,20 @@ class JobSmokeExecutor:
         storage: RunStorage,
         config: ExecutionConfig,
         cloud: CloudPrices,
-        smoke_folder: str | None = None,
+        smoke_folders: Sequence[str] = (),
         poll_s: float = 5,
         clock: Callable[[], datetime] = utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._ctx = ctx
         self._archives = archives  # what the smoke runner may extract, with digests
-        # the subset's dataset folder (A-50), an archive name: checked here and by the runner
-        if smoke_folder is not None and not re.fullmatch(ARCHIVE_NAME_PATTERN, smoke_folder):
+        # the folder of each dataset with a subset (A-50, A-101), archive names: checked here and
+        # by the runner. With one, the archive is that folder's content; with more, it has them all
+        if not all(re.fullmatch(ARCHIVE_NAME_PATTERN, folder) for folder in smoke_folders):
             raise ValueError("invalid smoke folder")
-        self._folder = smoke_folder if archives.data else None
+        self._folders: str | list[str] | None = None
+        if archives.data and smoke_folders:
+            self._folders = smoke_folders[0] if len(smoke_folders) == 1 else list(smoke_folders)
         self._storage = storage
         self._config = config
         self.usd_per_hour = cloud.hourly(config.smoke_platform, config.smoke_preset)
@@ -155,8 +159,9 @@ class JobSmokeExecutor:
             "nonce": nonce,
             "archives": self._archives.model_dump(mode="json"),
         }
-        if self._folder is not None:  # never null: a runner from before A-50 ignores the key
-            manifest["smoke_folder"] = self._folder
+        if self._folders is not None:  # never null: a runner from before A-50 ignores the key
+            one = isinstance(self._folders, str)
+            manifest["smoke_folder" if one else "smoke_folders"] = self._folders
         bucket = await ctx.jobs.ensure_run_bucket(env_id)
         spec = JobSpec(
             name=job_name(JobKind.SMOKE, env_id, iteration),
@@ -223,14 +228,15 @@ class JobSmokeExecutor:
             raw = None
         if not raw:
             raise SmokeUnavailable("the smoke job succeeded without a result")
-        result, folder = await ctx.run_cpu(_parse, raw, nonce)
-        if self._folder is not None and folder != self._folder:
-            # A runner from before A-50 put the subset in data/smoke, where no script looks:
-            # every smoke run would fail the same way, so the run stops here (infra review).
+        result, folders = await ctx.run_cpu(_parse, raw, nonce)
+        if self._folders is not None and folders != self._folders:
+            # A runner from before A-50 (several: A-101) put the subset in data/smoke, where no
+            # script looks: every smoke run would fail the same way, so the run stops here
+            # (infra review).
             raise P2PError(
                 ErrorCode.INTERNAL_ERROR,
-                "the runner-cpu image predates the smoke data folder (A-50): deploy its new "
-                "digest with this control plane",
+                "the runner-cpu image predates the smoke data folders (A-50, A-101): deploy its "
+                "new digest with this control plane",
             )
         if result.duration_s == 0.0:
             result = result.model_copy(update={"duration_s": time.monotonic() - started})

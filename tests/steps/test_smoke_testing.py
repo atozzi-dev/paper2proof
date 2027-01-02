@@ -43,7 +43,7 @@ SEEN_FOLDERS: list[str | None] = []
 FAIL = SmokeResult(
     exit_code=1,
     stdout="",
-    stderr="NameError: name 'accuracy_of' is not defined",
+    stderr="KeyError: 'accuracy_of'",
     duration_s=1.0,
     metrics=None,
 )
@@ -134,9 +134,9 @@ def _step(
 ) -> tuple[SmokeTestingStep, FakeModelClient]:
     models = FakeModelClient(LLM_FIXTURES, case=case)
 
-    def factory(ctx: RunContext, archives: ArchiveDigests, folder: str | None) -> FakeSmokeExecutor:
+    def factory(ctx: RunContext, archives: ArchiveDigests, folders: list[str]) -> FakeSmokeExecutor:
         SEEN_ARCHIVES.append(archives)
-        SEEN_FOLDERS.append(folder)
+        SEEN_FOLDERS.append(folders)
         return smoke
 
     return SmokeTestingStep(models, artifacts, storage, factory), models
@@ -180,7 +180,7 @@ async def test_the_coder_sees_its_failing_line_and_what_each_edit_changed(
     traceback = FAIL.model_copy(
         update={
             "stderr": 'Traceback (most recent call last):\n  File "/work/workspace/train.py", '
-            "line 6, in <module>\nNameError: name 'accuracy_of' is not defined\n"
+            "line 6, in <module>\nKeyError: 'accuracy_of'\n"
         }
     )
     step, models = _step(
@@ -189,9 +189,9 @@ async def test_the_coder_sees_its_failing_line_and_what_each_edit_changed(
     await step.run(ctx)
     wrote, failed, patched, *_ = _tool_results(models)
     assert wrote.startswith("OK: wrote workspace/train.py") and "new file, 7 lines" in wrote
-    assert ">    6: acc = accuracy_of(a.seed)" in failed
+    assert ">    6: acc = {}['accuracy_of'](a.seed)" in failed
     assert '<untrusted_document source="workspace"' in failed
-    assert "newer release" not in failed  # a NameError is the script's own
+    assert "newer release" not in failed  # a KeyError is the script's own
     assert "1 line added, 1 removed" in patched and "+acc = 0.9 + a.seed / 1000" in patched
 
 
@@ -977,7 +977,28 @@ async def test_smoke_jobs_get_the_folder_of_the_subset_s_dataset(
     step, _ = _step("escape_then_request", artifacts, FakeSmokeExecutor([]), FakeRunStorage())
     SEEN_FOLDERS.clear()
     await step.run(ctx)
-    assert SEEN_FOLDERS == ["uoft-cs__cifar10"]
+    assert SEEN_FOLDERS == [["uoft-cs__cifar10"]]
+
+
+async def test_every_dataset_s_folder_when_each_has_a_subset(store: Store, tmp_path: Path) -> None:
+    """A-101: the Coder is told that both are there, not that the second is not mounted."""
+    report = {
+        "overlay_sha256": "a" * 64,
+        "repo_sha256": None,
+        "smoke": True,
+        "smoke_all": True,
+        "datasets": ["uoft-cs__cifar10", "ylecun__mnist"],
+        "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+    }
+    both = [DatasetReq(kind="hf", id=i) for i in ("uoft-cs/cifar10", "ylecun/mnist")]
+    ctx, artifacts = await _setup(store, tmp_path, report=report, datasets=both)
+    step, models = _step("escape_then_request", artifacts, FakeSmokeExecutor([]), FakeRunStorage())
+    SEEN_FOLDERS.clear()
+    await step.run(ctx)
+    assert SEEN_FOLDERS == [["uoft-cs__cifar10", "ylecun__mnist"]]
+    task = str(models.requests[0][1][1].content)
+    assert "with --smoke, each of these folders holds only its first rows" in task
+    assert "not mounted" not in task
 
 
 async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path) -> None:
@@ -985,7 +1006,7 @@ async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path)
     step, _ = _step("escape_then_request", artifacts, FakeSmokeExecutor([]), FakeRunStorage())
     SEEN_FOLDERS.clear()
     await step.run(ctx)
-    assert SEEN_FOLDERS == [None]
+    assert SEEN_FOLDERS == [[]]
 
 
 @pytest.mark.parametrize(
@@ -1009,6 +1030,25 @@ async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path)
             }
             for name in ("../x", ".x", 7, "a/b")
         ),
+        {
+            "overlay_sha256": "a" * 64,
+            "repo_sha256": None,
+            "smoke": True,
+            "smoke_all": True,
+            "datasets": ["org__a", "../x"],
+            "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+        },
+        *(  # not the plan's datasets (here none): the runner would refuse each smoke run
+            {
+                "overlay_sha256": "a" * 64,
+                "repo_sha256": None,
+                "smoke": True,
+                "smoke_all": True,
+                "datasets": names,
+                "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+            }
+            for names in (["org__a", "org__a"], ["org__a"], ["org__a", "org__b"])
+        ),
     ],
     ids=[
         "repo-without-digest",
@@ -1018,6 +1058,10 @@ async def test_without_a_subset_there_is_no_folder(store: Store, tmp_path: Path)
         "dataset-hidden",
         "dataset-number",
         "dataset-slash",
+        "second-dataset-dotdot",
+        "every-twice",
+        "every-one",
+        "every-not-planned",
     ],
 )
 async def test_a_report_missing_a_digest_fails_closed(
@@ -1827,6 +1871,69 @@ async def test_a_debug_script_costs_no_smoke_run(store: Store, tmp_path: Path) -
     assert [argv[1] for _, argv, _ in smoke.runs] == ["train.py"]
     passed = _tool_results(models)[3]
     assert "smoke runs left: 13 of 14" in passed  # the refusal spent nothing
+
+
+async def test_a_column_without_its_last_space_costs_no_smoke_run(
+    store: Store, tmp_path: Path
+) -> None:
+    """MC Dropout (1506.02142, 2027-01-02) spent most of its smoke runs around such a name."""
+    name = {**MNIST_SCHEMA["columns"][1], "name": "Strength (MPa) "}
+    plain = {**name, "name": "age"}
+    table = {**MNIST_SCHEMA, "columns": [plain, name], "columns_total": 2}
+    report = {
+        "overlay_sha256": "a" * 64,
+        "repo_sha256": None,
+        "datasets": ["ylecun__mnist"],
+        "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+        "dataset_schemas": [table],
+    }
+    mnist = [DatasetReq(kind="hf", id="ylecun/mnist")]
+    ctx, artifacts = await _setup(store, tmp_path, datasets=mnist, report=report)
+    smoke = FakeSmokeExecutor([PASS])
+    step, models = _step("smoke_misspaced_column", artifacts, smoke, FakeRunStorage())
+    assert (await step.run(ctx)).next is StepName.EXECUTING
+    refused = _tool_results(models)[1]
+    assert refused.startswith("ERROR: workspace/train.py:7") and "'Strength (MPa) '" in refused
+    assert "no smoke run was spent" in refused
+    assert len(smoke.runs) == 1
+    assert "call run_smoke again unchanged" in refused  # it may not name a column at all
+    task = str(models.requests[0][1][1].content)
+    assert "- 'Strength (MPa) ' (the spaces are part of the name, the quotes are not): " in task
+    assert "- age: int64" in task
+
+
+async def test_a_misspaced_name_is_said_once(store: Store, tmp_path: Path) -> None:
+    """Review of A-104: a label, or a list of new names, may hold the name without its space."""
+    table = {
+        **MNIST_SCHEMA,
+        "columns": [{**MNIST_SCHEMA["columns"][1], "name": "Strength (MPa) "}],
+        "columns_total": 1,
+    }
+    report = {
+        "overlay_sha256": "a" * 64,
+        "repo_sha256": None,
+        "datasets": ["ylecun__mnist"],
+        "data_archives": [{"name": "smoke", "sha256": "d" * 64}],
+        "dataset_schemas": [table],
+    }
+    mnist = [DatasetReq(kind="hf", id="ylecun/mnist")]
+    ctx, artifacts = await _setup(store, tmp_path, datasets=mnist, report=report)
+    smoke = FakeSmokeExecutor([PASS])
+    step, models = _step("smoke_misspaced_label", artifacts, smoke, FakeRunStorage())
+    assert (await step.run(ctx)).next is StepName.EXECUTING
+    assert _tool_results(models)[1].startswith("ERROR: workspace/train.py:7")
+    assert len(smoke.runs) == 1 and b"Strength (MPa)'" in smoke.runs[0][2]["train.py"]
+
+
+async def test_a_name_nothing_defines_costs_no_smoke_run(store: Store, tmp_path: Path) -> None:
+    ctx, artifacts = await _setup(store, tmp_path)
+    smoke = FakeSmokeExecutor([PASS])
+    step, models = _step("smoke_undefined_name", artifacts, smoke, FakeRunStorage())
+    assert (await step.run(ctx)).next is StepName.EXECUTING
+    refused = _tool_results(models)[1]
+    assert refused.startswith("ERROR: workspace/train.py:6 reads the name target")
+    assert "no smoke run was spent" in refused
+    assert len(smoke.runs) == 1
 
 
 async def test_reading_the_smoke_subset_costs_no_smoke_run(store: Store, tmp_path: Path) -> None:

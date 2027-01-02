@@ -148,7 +148,7 @@ MANIFEST_MUTATIONS: list[tuple[str, Any]] = [
     ("min seeds zero", lambda d: d.update(min_seeds=0, target_seconds=600)),
     ("min seeds not an integer", lambda d: d.update(min_seeds=2.5, target_seconds=600)),
     ("target under a minute", lambda d: d.update(min_seeds=1, target_seconds=59)),
-    ("target over 30 min", lambda d: d.update(min_seeds=1, target_seconds=1801)),
+    ("target over an hour", lambda d: d.update(min_seeds=1, target_seconds=3601)),
     ("a seed deadline without min seeds", lambda d: d.update(seed_seconds=500)),
     (
         "a seed deadline under a minute",
@@ -227,12 +227,12 @@ def test_a_serialised_results_with_unset_scale_fields_matches_the_schema() -> No
 
 def test_a_manifest_with_a_time_target_is_valid() -> None:
     data = copy.deepcopy(_fixture("manifest_valid.json"))
-    data.update(seeds=list(range(10)), min_seeds=3, target_seconds=600)
+    data.update(seeds=list(range(10)), min_seeds=3, target_seconds=2600)
     assert _schema_ok(_schema("manifest.schema.json"), data)
     manifest = ExecManifest.model_validate(data)
-    assert (manifest.min_seeds, manifest.target_seconds) == (3, 600)
+    assert (manifest.min_seeds, manifest.target_seconds) == (3, 2600)
     injected = json.loads(manifest.model_dump_json(by_alias=True))
-    assert (injected["min_seeds"], injected["target_seconds"]) == (3, 600)
+    assert (injected["min_seeds"], injected["target_seconds"]) == (3, 2600)
     assert _schema_ok(_schema("manifest.schema.json"), injected)
 
 

@@ -9,7 +9,10 @@ from app.storage.store import Store
 from tests.steps.test_script_review import DONE, SMOKE, _write
 from tests.steps.test_shared_deadline import Turn, _broken, _results
 
-TWICE = "\nsoft = F.softmax(teacher(x) / T, 1)\nloss = kl(s, F.softmax({again} / T, 1))\n"
+TWICE = (
+    "\nimport torch.nn.functional as F\nx = s = logits = T = 1\nteacher = kl = print"
+    "\nsoft = F.softmax(teacher(x) / T, 1)\nloss = kl(s, F.softmax({again} / T, 1))\n"
+)
 
 
 def _script(version: str, again: str) -> Turn:

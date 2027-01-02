@@ -66,7 +66,7 @@
       "type": "integer",
       "minimum": 60,
       "maximum": 3600,
-      "description": "the runner's own time limit: up to an hour on the GPU, half an hour on CPU (A-47)"
+      "description": "the runner's own time limit: up to an hour on the GPU (A-47), 45 minutes on CPU (A-105)"
     },
     "min_seeds": {
       "type": "integer",
@@ -77,7 +77,7 @@
     "target_seconds": {
       "type": "integer",
       "minimum": 60,
-      "maximum": 1800
+      "maximum": 3600
     },
     "seed_seconds": {
       "type": "integer",

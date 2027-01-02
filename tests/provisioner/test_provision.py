@@ -1096,6 +1096,70 @@ def test_one_split_keeps_the_layout_it_had(tmp_path: Path) -> None:
     assert described["smoke_rows"] == 10 and "split" not in described
 
 
+def test_every_dataset_has_a_subset_when_asked(tmp_path: Path) -> None:
+    """A-101 (MC Dropout, 2027-01-02): 10 smoke runs on a dataset that no smoke run had."""
+    runner = _KeepsTrees()
+    other = {"kind": "hf", "id": "org/other", "split": None, "max_bytes": 10**9}
+    subset = {"dataset": "org/good", "rows": 10, "all": True}
+
+    def rows(dataset_id: str, split: str | None, dest: Path, *rest: Any) -> None:
+        offset = 0 if split == "train" else 100
+        values = list(range(offset, offset + 30))
+        _parquet(dest / "a.parquet", {"label": values})
+
+    report = _splits(tmp_path, runner, rows, datasets=[*_two(), other], smoke_subset=subset)
+    assert runner.packed["smoke.tar.zst"] == [
+        "org__good/test/smoke.parquet",
+        "org__good/train/smoke.parquet",
+        "org__other/smoke.parquet",
+    ]
+    assert report["smoke"] is True and report["smoke_all"] is True
+    described = [(d["name"], d.get("split"), d["smoke_rows"]) for d in report["dataset_schemas"]]
+    # the rows are shared between the datasets, then between the splits of one
+    assert described == [
+        ("org__good", "train", 2), ("org__good", "test", 2), ("org__other", None, 5),
+    ]  # fmt: skip
+
+    from app.orchestrator.steps.provisioning import parse_fetch_report
+
+    parsed = parse_fetch_report(json.dumps(report).encode(), RUN)
+    assert parsed is not None and parsed["smoke_all"] is True
+
+
+def test_a_heavy_subset_gets_fewer_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review of A-101: 256 rows of large images took the whole plan over the cap."""
+    import os as _os
+
+    monkeypatch.setattr(provision, "MAX_SMOKE_BYTES", 200_000)
+    other = {"kind": "hf", "id": "org/images", "split": None, "max_bytes": 10**9}
+    subset = {"dataset": "org/good", "rows": 200, "all": True}
+
+    def rows(dataset_id: str, split: str | None, dest: Path, *rest: Any) -> None:
+        big = dataset_id == "org/images"
+        _parquet(dest / "a.parquet", {"x": [_os.urandom(5000) if big else b"1"] * 1 + [
+            _os.urandom(5000) if big else b"1" for _ in range(149)
+        ]})  # fmt: skip
+
+    datasets = [_two()[0], other]
+    report = _splits(tmp_path, FakeRunner(), rows, datasets=datasets, smoke_subset=subset)
+    light, heavy = (d["smoke_rows"] for d in report["dataset_schemas"])
+    assert light == 100  # only the heavy one is cut again
+    assert provision.MIN_SMOKE_ROWS <= heavy < 20
+
+    (tmp_path / "b").mkdir()
+    monkeypatch.setattr(provision, "MAX_SMOKE_BYTES", 50_000)  # 5 rows: no use to anyone
+    with pytest.raises(provision.ProvisionError, match="smoke subset over"):
+        _splits(tmp_path / "b", FakeRunner(), rows, datasets=datasets, smoke_subset=subset)
+
+
+def test_one_dataset_keeps_its_layout_when_all_are_asked(tmp_path: Path) -> None:
+    runner = _KeepsTrees()
+    subset = {"dataset": "org/good", "rows": 10, "all": True}
+    report = _splits(tmp_path, runner, _rows, datasets=_two()[:1], smoke_subset=subset)
+    assert runner.packed["smoke.tar.zst"] == ["smoke.parquet"]
+    assert report["smoke_all"] is False
+
+
 def test_two_splits_with_the_same_content_are_refused(tmp_path: Path) -> None:
     """A renamed copy: the test rows would be training rows."""
 

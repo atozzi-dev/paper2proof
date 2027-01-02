@@ -6,6 +6,7 @@
 - `local`: LocalTrustedExecutor, dev and canary papers only (it refuses anything else).
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -55,7 +56,7 @@ def build_smoke_executor(
     storage: RunStorage,
     config: ExecutionConfig,
     cloud: CloudPrices,
-    smoke_folder: str | None = None,
+    smoke_folders: Sequence[str] = (),
 ) -> SmokeExecutor:
     jobs = JobSmokeExecutor(
         ctx,
@@ -63,7 +64,7 @@ def build_smoke_executor(
         storage=storage,
         config=config,
         cloud=cloud,
-        smoke_folder=smoke_folder,
+        smoke_folders=smoke_folders,
     )
     if options.kind == "local":
         return LocalTrustedExecutor(

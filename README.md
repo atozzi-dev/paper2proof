@@ -38,7 +38,7 @@ You need nothing but a browser for the first three. The first two take under two
 3. **Start a live run.** Enter an arXiv ID (for example `1706.09516`, CatBoost, about 5 minutes,
    or `0000.00006`, one of our synthetic canary papers, about 2 minutes) and the invite code
    from the Devpost testing instructions, then press **Start the run**. A small paper takes a few minutes; a
-   heavier one runs up to its 30-minute experiment budget. You can follow it live and leave the
+   heavier one runs up to its 50-minute experiment budget. You can follow it live and leave the
    page: the link keeps working. Each invite code allows 3 runs per day. Runs whose estimated
    cost is above $0.60 stop for your approval. Experiments run on CPU (4 vCPU, about 4 GB), so
    a paper that needs a GPU runs at reduced scale or ends *Inconclusive*.
@@ -103,7 +103,7 @@ flowchart LR
   jobs and touching buckets are done by deterministic code after validation. The Coder can only
   *ask* for a package.
 - **Every model call and every job is checked against a budget before it is made:** per-run
-  tokens, $1 of inference, 30 minutes of experiment, and daily caps with a kill switch.
+  tokens, $1 of inference, 50 minutes of experiment, and daily caps with a kill switch.
 
 Details, diagrams and the threat model are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -251,7 +251,7 @@ latest round:
 Over the rounds, set B's failures turned into fixes in code: no split fetched twice, no
 sdist-only packages, the authors' package for a repository found by search, a public copy of
 Adult, the whole time allowance in Sandboxes, refusals for flat parquet globs, and the relative
-implausibility rule. What is left is mostly what a 4 vCPU sandbox cannot do in 30 minutes.
+implausibility rule. What is left is mostly what a 4 vCPU sandbox cannot do in the 30 minutes a run had then.
 
 A false accusation, a true claim judged "not reproduced", is the metric we care most about. The
 verdict rule is built to avoid it: a negative verdict needs full scale, at least 3 seeds and a
@@ -263,7 +263,7 @@ Every run shows a cost receipt with tokens and dollars per role, job time and to
 evaluation table above gives measured totals. Cloud time in Sandboxes is priced as an estimate
 from [`config/pricing.yaml`](config/pricing.yaml), to reconcile with the invoice.
 
-Hard limits per run: $1.00 of inference and 30 minutes of experiment.
+Hard limits per run: $1.00 of inference and 50 minutes of experiment.
 
 ## For paper authors
 

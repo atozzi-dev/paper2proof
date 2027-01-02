@@ -206,7 +206,7 @@ def _config(tmp_path: Path) -> Path:
         listed = "".join(f"  - {d}\n" for d in RUNNER_DIGESTS)
         (config / "runner_images.yaml").write_text(
             f"time_target:\n{listed}smoke_folder:\n  - {RUNNER_DIGESTS[1]}\n"
-            f"seed_deadline:\n{listed}",
+            f"seed_deadline:\n{listed}long_target:\n{listed}",
             encoding="utf-8",
         )
     return config
@@ -324,6 +324,23 @@ def test_prod_refuses_a_gpu_runner_from_before_the_seed_deadline(
         main.prod_adapters(settings)
 
 
+def test_prod_refuses_a_runner_that_takes_half_an_hour_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A-105: it refuses a target_seconds over 1800 (exit 30), after the models were paid for."""
+    monkeypatch.setattr(main, "build_nebius_execution", _nebius({}))
+    settings = _prod(tmp_path, monkeypatch, **PROD_STORAGE)
+    path = settings.config_dir / "runner_images.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text[: text.index("long_target:")], encoding="utf-8")
+    with pytest.raises(main.ConfigError, match=r"P2P_RUNNER\w*_IMAGE sha256:\w{64} .*A-105"):
+        main.prod_adapters(settings)
+    budgets = settings.config_dir / "budgets.yaml"  # the rollback of docs/DEPLOY.md
+    limits = budgets.read_text(encoding="utf-8").replace("target_s: 2700", "target_s: 1500")
+    budgets.write_text(limits, encoding="utf-8")
+    main._check_runner(settings)
+
+
 def test_no_runner_from_before_the_time_target_is_listed() -> None:
     import yaml
 
@@ -334,6 +351,7 @@ def test_no_runner_from_before_the_time_target_is_listed() -> None:
     assert set(data["smoke_folder"]) <= set(data["time_target"])
     assert isinstance(data["seed_deadline"], list)  # A-65: built from A-65 or later only
     assert set(data["seed_deadline"]) <= set(data["time_target"])  # A-70: GPU runners too
+    assert set(data["long_target"]) <= set(data["seed_deadline"])  # A-105
 
 
 def test_prod_refuses_unsigned_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

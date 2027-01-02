@@ -203,7 +203,7 @@ def _manifest(workspace_sha: str, overlay_sha: str, data_sha: str, budget_s: int
             "args": ["--steps", "3"], "seeds": [0, 1, 2], "budget_seconds": budget_s,
             # the time target every manifest carries since A-46: an image from before it
             # refuses the keys (exit 30), so a stale import fails this gate
-            "min_seeds": 3, "target_seconds": 60,
+            "min_seeds": 3, "target_seconds": 2600,
             "paths": {
                 "overlay": "/mnt/run/staging/overlay.tar.zst", "repo": None,
                 "data_dir": "/mnt/run/staging/data",

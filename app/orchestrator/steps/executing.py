@@ -79,6 +79,7 @@ from app.verdict.results import MAX_RESULTS_BYTES
 
 log = logging.getLogger(__name__)
 
+LAST_SEED_ROOM_S = 100  # between the end of the last seed expected and the budget's (A-102)
 EXEC_MARGIN_S = 300  # watchdog = budget_seconds + margin (execution-contracts §8)
 MIN_BUDGET_S = 60  # schemas/manifest.schema.json
 MAX_BUDGET_S = 3600  # the schema's bound: an hour on the GPU; on CPU, cpu_minutes (A-47)
@@ -102,6 +103,12 @@ CAPACITY_WAIT_S = 120
 NO_CAPACITY = "NO_GPU_CAPACITY"
 OUT_OF_MEMORY = "OUT_OF_MEMORY"
 _REASONS = frozenset({"completed", "experiment_error", "budget_timeout", "contract_error"})
+
+
+def seeds_target(target_s: int, budget_s: int) -> int:
+    """Until when a new seed may start and end: never up to the budget itself. The runner marks a
+    seed as cut when it used 75% of what was left, and one that started just in time would have."""
+    return max(MIN_BUDGET_S, min(target_s, budget_s - LAST_SEED_ROOM_S))
 
 
 def new_lines(previous: list[str], current: list[str]) -> list[str]:
@@ -431,7 +438,7 @@ class ExecutingStep:
             # after the verdict's minimum, a seed starts only while it should end in time
             # (A-46); a plan approved before A-46 lists three seeds: nothing more to start
             min_seeds=min_seeds,
-            target_seconds=ctx.limits.per_run.seed_target_s,
+            target_seconds=seeds_target(ctx.limits.per_run.seed_target_s, budget),
             seed_seconds=seed_share(budget, min_seeds),  # A-65; on GPUs too (A-70)
             paths=ManifestPaths(
                 overlay="/mnt/run/staging/overlay.tar.zst",

@@ -27,7 +27,7 @@ from tests.steps.test_smoke_testing import FAIL, PASS, _setup
 SCRIPT = """import argparse, json, os
 p = argparse.ArgumentParser()
 p.add_argument('--seed', type=int); p.add_argument('--out'); p.add_argument('--smoke')
-a = p.parse_args()
+a = p.parse_args(); labels = a.smoke
 hits = labels == {wanted}  # {version}
 json.dump({{'top1_accuracy': a.seed}}, open(os.path.join(a.out, 'metrics.json'), 'w'))
 """

@@ -8,8 +8,10 @@ import pytest
 
 from app.orchestrator.script_checks import (
     hand_written_gradients,
+    misspaced_column,
     object_dtype_tests,
     shared_deadline,
+    undefined_name,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -348,3 +350,86 @@ def test_a_production_script_is_found() -> None:
     case = next(c for c in cases if c["name"] == "distillation_clips_gradients_not_weights")
     files = {path: str(text).encode() for path, text in case["files"].items()}
     assert shared_deadline(files) is not None
+
+
+# --- names the script gets wrong (A-104) ---------------------------------------------------------
+
+STRENGTH = "Concrete compressive strength(MPa, megapascals) "
+
+
+def test_a_column_named_without_its_last_space_is_found() -> None:
+    """MC Dropout, 2027-01-02: the name ends with a space that no one sees in a list."""
+    code = f"TARGET = {STRENGTH.strip()!r}\ny = df[TARGET]\n".encode()
+    assert misspaced_column({"a.py": code}, ["Age (day)", STRENGTH]) == ("a.py", 1, STRENGTH)
+    inner = b'x = df["Water (component 4)"]\n'
+    assert misspaced_column({"a.py": inner}, ["Water  (component 4)"]) == (
+        "a.py", 1, "Water  (component 4)",
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        f"y = df[{STRENGTH!r}]",
+        f"t = {STRENGTH.strip()!r}\ndf.columns = df.columns.str.strip()",
+        f"t = {STRENGTH.strip()!r}\ndf = df.rename(columns=lambda c: ' '.join(c.split()))",
+        f"t = {STRENGTH.strip()!r}\ny = df[t + ' ']\nprint({STRENGTH!r})",
+        "y = df['Age (day)']",
+        f'"""{STRENGTH.strip()}"""\ny = df.iloc[:, -1]',
+        "y = df[",
+    ],
+)
+def test_a_column_named_as_it_is_or_cleaned_is_not(code: str) -> None:
+    assert misspaced_column({"a.py": code.encode()}, ["Age (day)", STRENGTH]) is None
+
+
+def test_a_short_or_plain_name_is_never_a_misspaced_column() -> None:
+    assert misspaced_column({"a.py": b"x = df['y']"}, ["y"]) is None
+    assert misspaced_column({"a.py": b"x = ''"}, [" "]) is None
+
+
+def test_a_name_that_nothing_defines_is_found() -> None:
+    code = b"import numpy as np\ndef xy(df):\n    return df.drop(columns=[target])\nxy(np)\n"
+    assert undefined_name({"a.py": code}) == ("a.py", 3, "target")
+    assert undefined_name({"a.py": b"print(1)\nprint(totl)\n"}) == ("a.py", 2, "totl")
+    # the line where it is missing, not where another function has a name of its own
+    other = b"def train():\n    done = 1\n    return done\ndef main():\n    print(done / 2)\n"
+    assert undefined_name({"a.py": other}) == ("a.py", 5, "done")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def f():\n    return LATER\nLATER = 1\nprint(f(), __file__, __name__, len([]))",
+        "def f():\n    global G\n    G = 1\ndef g():\n    return G",
+        "from math import *\nprint(sin(1))",
+        "try:\n    fast\nexcept NameError:\n    fast = None",
+        "globals()['x'] = 1\nprint(x)",
+        "from __future__ import annotations\ndef f(x: Foo) -> Bar:\n    y: Baz = 1\n    return y",
+        "def outer():\n    a = 1\n    def inner():\n        return a\n    return inner",
+        "class A:\n    b = 1\n    c = b\n    def f(self):\n        return __class__",
+        "print([i for i in range(3) if (j := i)], j)",
+        "match 1:\n    case n:\n        print(n)",
+        "def f[T](x: T) -> T:\n    return x",
+        "import os.path as p, sys\nprint(p, sys)\nfor k in []:\n    pass\nprint(k)",
+        "with open('x') as fh:\n    print(fh)\ntry:\n    pass\nexcept OSError as e:\n    print(e)",
+        "x = (",
+        "class A:\n    name = __qualname__ + __module__",
+        "try:\n    get_ipython()\nexcept Exception:\n    pass",
+        "try:\n    get_ipython()\nexcept:\n    pass",
+    ],
+)
+def test_names_that_are_defined_somewhere_are_not(code: str) -> None:
+    assert undefined_name({"a.py": code.encode()}) is None
+
+
+def test_a_very_long_file_is_not_read() -> None:
+    long = b"# a long file\n" * 40_000 + b"print(missing)"
+    assert undefined_name({"a.py": long}) is None
+    assert misspaced_column({"a.py": long + b"\nx = df['a b']"}, ["a b "]) is None
+
+
+def test_a_name_set_from_another_file_is_defined() -> None:
+    files = {"a.py": b"import model\nmodel.DEVICE = 'cpu'\n", "model.py": b"print(DEVICE)\n"}
+    assert undefined_name(files) is None
+    assert undefined_name({"model.py": files["model.py"]}) == ("model.py", 1, "DEVICE")

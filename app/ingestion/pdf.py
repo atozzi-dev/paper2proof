@@ -5,6 +5,7 @@ import io
 import re
 
 from pypdf import PdfReader
+from pypdf.errors import PyPdfError
 
 from app.domain.paper import IngestedPaper, Section
 
@@ -12,8 +13,11 @@ _REFERENCES = re.compile(r"\b(?:Table|Tab\.|Figure|Fig\.)\s*\d+", re.IGNORECASE)
 
 
 def _page_texts(pdf: bytes) -> list[str]:
-    reader = PdfReader(io.BytesIO(pdf))
-    return [(page.extract_text() or "").strip() for page in reader.pages]
+    try:
+        reader = PdfReader(io.BytesIO(pdf))
+        return [(page.extract_text() or "").strip() for page in reader.pages]
+    except PyPdfError as err:  # not a ValueError, which is what the ingestion step expects
+        raise ValueError(f"unreadable PDF ({type(err).__name__})") from None
 
 
 def parse_pdf(pdf: bytes, *, arxiv_id: str, title: str | None) -> IngestedPaper:

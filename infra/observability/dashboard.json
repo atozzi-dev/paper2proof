@@ -481,7 +481,7 @@
       "id": 11,
       "type": "timeseries",
       "title": "Oldest running job (minutes), by kind",
-      "description": "A p2p-exec-* job past 45 minutes alerts (P2PExecJobOverrun)",
+      "description": "A p2p-exec-* job past 65 minutes alerts (P2PExecJobOverrun)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"

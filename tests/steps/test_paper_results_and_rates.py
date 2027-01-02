@@ -39,7 +39,7 @@ def results(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("results")
 async def test_two_results_of_the_paper_are_always_refused(store: Store, tmp_path: Path) -> None:
-    turns = [_with("1", "a, b = 0.873, 0.846"), SMOKE, SMOKE, _with("2", "a = b"), SMOKE, DONE]
+    turns = [_with("1", "a, b = 0.873, 0.846"), SMOKE, SMOKE, _with("2", "a = 1"), SMOKE, DONE]
     told, calls = await _results(store, tmp_path, turns)
     refused = [r for r in told if "results the claims report" in r]
     assert len(refused) == 2 and calls == 1
@@ -105,7 +105,10 @@ async def test_a_rate_the_optimizer_is_not_given_is_in_doubt(
     ctx, artifacts = await _setup(store, tmp_path / "a", setup=[item])
     used = {"id": "s1", "value": "0.1", "where": "workspace/train.py", "as_paper": True}
     done: Turn = ("finish", {**FINISH, "setup": [used]})
-    script = _with("1", "LR = 0.01\nopt = SGD(w, lr=LR)\nMultiStepLR(opt, gamma=0.1)")
+    script = _with(
+        "1",
+        "SGD = MultiStepLR = print\nLR = 0.01\nopt = SGD(a, lr=LR)\nMultiStepLR(opt, gamma=0.1)",
+    )
     models = _models(tmp_path / "m", [script, SMOKE, done, done], [], [], [])
     smoke = FakeSmokeExecutor([PASS])
     step = SmokeTestingStep(models, artifacts, FakeRunStorage(), lambda c, a, f: smoke)

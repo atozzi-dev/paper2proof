@@ -259,6 +259,79 @@ def test_the_fetch_phase_builds_a_smoke_subset_with_pyarrow() -> None:
     assert _run("p2p-provisioner", "-c", script, entrypoint="python").strip() == "64"
 
 
+SEVERAL = """
+import hashlib, json, pathlib, subprocess, sys
+sys.path.insert(0, '/opt/p2p')
+import provision, pyarrow as pa, pyarrow.parquet as pq
+run = pathlib.Path('/mnt/run')
+def fetch(dataset, split, dest, max_bytes, beside=None):
+    dest.mkdir(parents=True, exist_ok=True)
+    start = {'org/a': 0, 'org/b': 1000}[dataset] + (split == 'test') * 100
+    pq.write_table(pa.table({'x': list(range(start, start + 90))}), dest / 'part-0.parquet')
+data = [('org/a', 'train'), ('org/a', 'test'), ('org/b', None)]
+manifest = provision.validate_manifest({
+    'schema': 'p2p.provision/v2', 'phase': 'fetch', 'run_id': 'r_01jb7z00000000000000000000',
+    'repo': None, 'hf_token_secret': None, 'deadline_unix': 4102444800.0,
+    'datasets': [{'kind': 'hf', 'id': i, 'split': s, 'max_bytes': 10**9} for i, s in data],
+    'smoke_subset': {'dataset': 'org/a', 'rows': 40, 'all': True}})
+paths = provision.Paths(staging=run / 'staging', work=pathlib.Path('/work/p'),
+                        cache=pathlib.Path('/work/c'))
+paths.work.mkdir()
+archives, _ = provision.fetch_datasets(
+    manifest, paths, provision.subprocess_runner, {'PATH': '/usr/local/bin:/usr/bin:/bin'},
+    provision.Clock(4102444800.0), fetch, provision.parquet_smoke)
+empty = pathlib.Path('/work/empty'); empty.mkdir()
+overlay = run / 'staging/overlay.tar.zst'
+subprocess.run(f'tar -C {empty} -cf - . | zstd -q -o {overlay}', shell=True, check=True)
+digest = hashlib.sha256(overlay.read_bytes()).hexdigest()
+print(json.dumps({'overlay': digest, 'smoke': archives[-1]}))
+"""
+READS_SEVERAL = """
+import json, os, pathlib, sys
+import pandas as pd
+root = pathlib.Path(os.environ['P2P_DATA_DIR'])
+rows = {d: len(pd.concat(map(pd.read_parquet, (root / d).rglob('*.parquet'))))
+        for d in ('org__a/train', 'org__a/test', 'org__b')}
+print(sorted(p.name for p in root.iterdir()), rows)
+"""
+
+
+def test_every_dataset_s_rows_go_from_the_provisioner_to_a_smoke_run(tmp_path: Path) -> None:
+    """A-101 end to end on real images: the archive one writes is the one the other reads."""
+    _need("p2p-provisioner", "p2p-runner-cpu")
+    run = tmp_path / "run"
+    (run / "smoke" / "1").mkdir(parents=True)
+    (run / "staging" / "data").mkdir(parents=True)
+    made = _docker(
+        ["run", "--rm", "--network", "none", "--user", "0:0", "-v", f"{run}:/mnt/run",
+         "--entrypoint", "python", f"p2p-provisioner:{TAG}", "-c", SEVERAL],
+        timeout=300,
+    )  # fmt: skip
+    assert made.returncode == 0, made.stderr[-3000:]
+    digests = json.loads(made.stdout.splitlines()[-1])
+    archive, workspace_sha256 = pack_with_digest({"train.py": READS_SEVERAL.encode()})
+    (run / "smoke" / "1" / "workspace.tar").write_bytes(archive)
+    manifest = {
+        "schema": "p2p.smoke/v1", "run_id": "r_01jb7z00000000000000000000", "iteration": 1,
+        "argv": ["python", "train.py"], "timeout_s": 120, "workspace_sha256": workspace_sha256,
+        "nonce": "0" * 32, "smoke_folders": ["org__a", "org__b"],
+        "archives": {"overlay": digests["overlay"], "repo": None, "data": [digests["smoke"]]},
+    }  # fmt: skip
+    (tmp_path / "smoke.json").write_text(json.dumps(manifest))
+    done = _docker(
+        ["run", "--rm", "--network", "none", "--user", "0:0", "-v", f"{run}:/mnt/run",
+         "-v", f"{tmp_path / 'smoke.json'}:/etc/p2p/smoke.json:ro", "--entrypoint", "python",
+         f"p2p-runner-cpu:{TAG}", "/opt/p2p/smoke.py"],
+        timeout=300,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr[-3000:]
+    result = json.loads((run / "smoke" / "1" / "result.json").read_text())
+    assert result["exit_code"] == 0, result["stderr"]
+    assert result["data_folders"] == ["org__a", "org__b"]
+    rows = {"org__a/train": 10, "org__a/test": 10, "org__b": 20}
+    assert result["stdout"].strip() == f"{['org__a', 'org__b']} {rows}"
+
+
 HELP_SCRIPT = """
 import os, pathlib, shutil, subprocess, sys
 hooks, ws = pathlib.Path('/work/hooks'), pathlib.Path('/work/ws')

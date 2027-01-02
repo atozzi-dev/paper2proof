@@ -43,7 +43,9 @@ from app.domain.models import ErrorCode, PackageReq, StepName
 from app.execution.backend import JobBackend
 from app.execution.config import (
     ExecutionConfig,
+    has_long_target,
     has_seed_deadline,
+    has_several_datasets,
     has_smoke_folder,
     has_time_target,
 )
@@ -313,6 +315,15 @@ def _check_runner(settings: Settings) -> None:
             raise ConfigError(  # every manifest carries seed_seconds, which it would refuse
                 f"the runner {variable} {digest} predates the seed deadline (A-65, A-70): rebuild "
                 "it from this commit and list its digest under seed_deadline in "
+                "config/runner_images.yaml (docs/DEPLOY.md)"
+            )
+    limits = load_budget_limits(settings.config_dir / "budgets.yaml").per_run
+    for image, variable in images if limits.seed_target_s > 1800 else []:
+        if not has_long_target(settings.config_dir / "runner_images.yaml", image):
+            digest = image.rsplit("@", 1)[-1]
+            raise ConfigError(  # it refuses a target_seconds over half an hour
+                f"the exec runner {variable} {digest} predates the 50-minute experiments "
+                "(A-105): rebuild it from this commit and list its digest under long_target in "
                 "config/runner_images.yaml (docs/DEPLOY.md)"
             )
 
@@ -755,7 +766,11 @@ def build_runtime(
             package_check=package_check,
             dataset_check=HfDatasets(store, http).check,
             dataset_search=HfSearch(store, http).find,
-            one_dataset=True,  # until the images put several in a smoke run (A-101)
+            one_dataset=not has_several_datasets(  # A-101
+                config_dir / "runner_images.yaml",
+                execution.provisioner_image,
+                execution.runner_cpu_image,
+            ),
         ),
         StepName.AWAITING_APPROVAL: AwaitingApprovalStep(
             timeout=timedelta(minutes=limits.approval.approval_timeout_min)
@@ -767,14 +782,14 @@ def build_runtime(
             lm,
             artifacts,
             storage,
-            lambda ctx, archives, folder: build_smoke_executor(
+            lambda ctx, archives, folders: build_smoke_executor(
                 smoke_options,
                 ctx,
                 archives=archives,
                 storage=storage,
                 config=execution,
                 cloud=cloud,
-                smoke_folder=folder,
+                smoke_folders=folders,
             ),
             tavily=tavily,
             review=True,

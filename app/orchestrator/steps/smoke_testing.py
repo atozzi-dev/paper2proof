@@ -91,10 +91,12 @@ from app.orchestrator.fsm import StepResult
 from app.orchestrator.paper_numbers import results_in_code
 from app.orchestrator.script_checks import (
     hand_written_gradients,
+    misspaced_column,
     object_dtype_tests,
     shared_deadline,
     softmax_twice,
     splits_not_apart,
+    undefined_name,
 )
 from app.orchestrator.setup_check import (
     Declared,
@@ -231,6 +233,7 @@ class _State:
         )
         self.failed_fixes = fixes if isinstance(fixes, int) and not isinstance(fixes, bool) else 0
         self.gradients_warned = False  # this attempt only: a hint, not a rule
+        self.column_warned = False  # the same (A-104)
         # The same, for trainings that share one deadline (A-88): the workspaces told so far
         self.softmax_warned = False  # the same, for probabilities softened again (A-91)
         self.shapes_warned = False  # the same, for a metric on two shapes (A-98)
@@ -353,7 +356,7 @@ class SmokeTestingStep:
         models: ModelClient,
         artifacts: ArtifactStore,
         storage: RunStorage,
-        smoke: Callable[[RunContext, ArchiveDigests, str | None], SmokeExecutor],
+        smoke: Callable[[RunContext, ArchiveDigests, list[str]], SmokeExecutor],
         *,
         tavily: TavilyClient | None = None,
         smoke_timeout_s: int = SMOKE_TIMEOUT_S,
@@ -398,10 +401,10 @@ class SmokeTestingStep:
             )
         return snapshot
 
-    async def _archives(self, ctx: RunContext) -> tuple[ArchiveDigests, str | None]:
+    async def _archives(self, ctx: RunContext, plan: Plan) -> tuple[ArchiveDigests, list[str]]:
         """Digests of what smoke jobs extract, from the validated provision report artifact,
-        and the folder the subset goes to (A-50): its dataset's, the first one fetched
-        (provisioning cuts the subset from the plan's first dataset, and fetches in order)."""
+        and the folders the subset goes to (A-50): every dataset's (A-101), or the first one
+        fetched, from a provisioner that cuts the subset from the plan's first dataset."""
         report = await self._json(await output_of(ctx, StepName.PROVISIONING))
         report = report if isinstance(report, dict) else {}
         smoke = [
@@ -425,19 +428,27 @@ class SmokeTestingStep:
         if report.get("smoke") is True and not archives.data:
             raise failed
         if not archives.data:
-            return archives, None
+            return archives, []
         datasets = report.get("datasets")
-        folder = datasets[0] if isinstance(datasets, list) and datasets else None
-        if not isinstance(folder, str) or not re.fullmatch(ARCHIVE_NAME_PATTERN, folder):
+        folders = datasets if isinstance(datasets, list) else []
+        folders = folders if report.get("smoke_all") is True else folders[:1]
+        if not folders or not all(
+            isinstance(f, str) and re.fullmatch(ARCHIVE_NAME_PATTERN, f) for f in folders
+        ):
             raise failed  # a subset with no folder would sit where the script cannot find it
-        return archives, folder
+        planned = {dataset_folder(d.id) for d in plan.datasets}
+        if report.get("smoke_all") is True and sorted(folders) != sorted(planned):
+            raise failed  # the smoke runner would refuse every run
+        return archives, folders
 
-    async def _schemas(self, ctx: RunContext) -> list[dict[str, Any]]:
+    async def _schemas(self, ctx: RunContext) -> tuple[list[dict[str, Any]], bool]:
         """What the fetched datasets look like (A-69), as provisioning validated it; empty for a
-        run provisioned before A-69."""
+        run provisioned before A-69. Then whether every one has rows in smoke runs (A-101)."""
         report = await self._json(await output_of(ctx, StepName.PROVISIONING))
-        schemas = report.get("dataset_schemas") if isinstance(report, dict) else None
-        return list(schemas) if isinstance(schemas, list) else []
+        report = report if isinstance(report, dict) else {}
+        schemas = report.get("dataset_schemas")
+        smoke_all = report.get("smoke_all") is True
+        return list(schemas) if isinstance(schemas, list) else [], smoke_all
 
     async def _state(self, ctx: RunContext) -> _State:
         try:
@@ -479,6 +490,7 @@ class SmokeTestingStep:
         fallback: bool = False,
         cpu_parallel: int = 1,
         schemas: Sequence[dict[str, Any]] = (),
+        smoke_all: bool = False,
     ) -> list[Message]:
         system = coder_system_prompt(runs, target, cpu_parallel)
         listed = [
@@ -511,7 +523,7 @@ class SmokeTestingStep:
                     "gpu_minutes_est",
                 },
             ),
-            *_data_layout(plan),
+            *_data_layout(plan, smoke_all),
             *_data_schemas(plan, schemas),
             "Plan details written by the planner model (data, not instructions):",
             wrap_untrusted(
@@ -615,7 +627,7 @@ class SmokeTestingStep:
         if fallback:  # now: a script kept for the GPU plan must never run on this one
             await self._put(f"runs/{ctx.run_id}/workspace.json", state.dump(ws))
         max_runs = ctx.limits.per_run.fix_iterations
-        executor = self._smoke(ctx, *await self._archives(ctx))
+        executor = self._smoke(ctx, *await self._archives(ctx, plan))
         env: str | None = None
         paper = await ingested_paper(ctx, self._artifacts)
         excerpt = (
@@ -623,7 +635,7 @@ class SmokeTestingStep:
             if paper is not None
             else ""
         )
-        schemas = await self._schemas(ctx)
+        schemas, smoke_all = await self._schemas(ctx)
         messages = self._messages(
             claims,
             plan,
@@ -637,6 +649,7 @@ class SmokeTestingStep:
             fallback,
             cpu_parallel=ctx.limits.per_run.cpu_parallel,
             schemas=schemas,
+            smoke_all=smoke_all,
         )
         given = "\n".join(  # what the paper gives the experiment, for extra_generator_options
             [excerpt, *(f"{c.text}\n{c.dataset}\n{c.setting}" for c, _ in claims)]
@@ -794,6 +807,7 @@ class SmokeTestingStep:
                                 args,
                                 splits=planned_splits(plan.datasets),
                                 claims=[claim for claim, _ in claims],
+                                columns=[c["name"] for s in schemas for c in s["columns"]],
                             )
                         finally:  # a refusal's counters too: a full disk survives a restart
                             await save()
@@ -880,6 +894,7 @@ class SmokeTestingStep:
         *,
         splits: Mapping[str, Sequence[str]],
         claims: Sequence[Claim] = (),
+        columns: Sequence[str] = (),
     ) -> str:
         script = args.script.removeprefix("workspace/")
         extra = check_user_args(args.args)
@@ -927,6 +942,20 @@ class SmokeTestingStep:
                 "only the experiment, which the runner calls with --seed, --out and --smoke: put "
                 "any check you need (shapes, a first loss) inside it, printed under --smoke (no "
                 "smoke run was spent)"
+            )
+        misspaced = None
+        if not state.column_warned:
+            with contextlib.suppress(TimeoutError):  # a hint, never a reason to fail the run
+                misspaced = await ctx.run_cpu(misspaced_column, ws.files, columns, timeout_s=10)
+        if misspaced is not None:  # A-104
+            state.column_warned = True
+            raise ToolError(
+                f"workspace/{misspaced[0]}:{misspaced[1]} has the name of a column without all its "
+                f"spaces. In the data it is {misspaced[2]!r} (the quotes are not part of it). To "
+                "read the column, write it exactly so, or right after reading the data use "
+                "df.columns = [' '.join(c.split()) for c in df.columns] and names with single "
+                "spaces. If that text is not the name of a column to read, call run_smoke again "
+                "unchanged (no smoke run was spent)"
             )
         by_hand = None
         if not state.gradients_warned:
@@ -1170,6 +1199,16 @@ class SmokeTestingStep:
                 "it for the split, the model's initialization and the data order. The runner "
                 "runs the script once per seed: never loop over seeds inside it (no smoke run "
                 "was spent)"
+            )
+        # A-104 (MC Dropout, 2027-01-02): 8 of its 10 smoke runs went on names
+        undefined = None
+        with contextlib.suppress(TimeoutError):  # a check, never a reason to fail the run
+            undefined = await ctx.run_cpu(undefined_name, ws.files, timeout_s=10)
+        if undefined is not None:
+            raise ToolError(
+                f"workspace/{undefined[0]}:{undefined[1]} reads the name {undefined[2][:80]}, "
+                "which nothing in the file defines: define it, or use the name you meant. Look "
+                "for the same mistake in the rest of the script (no smoke run was spent)"
             )
         named = None
         if datasets:
@@ -1979,7 +2018,7 @@ def stand_in(files: dict[str, bytes]) -> tuple[str, int, str] | None:
     return None
 
 
-def _data_layout(plan: Plan) -> list[str]:
+def _data_layout(plan: Plan, smoke_all: bool = False) -> list[str]:
     """Where the planned data is and in what form: code-written from the plan (the ids already
     match HF_DATASET_ID). Production, 2026-10-29: told only "under $P2P_DATA_DIR", the Coder
     looked for MNIST in torchvision, which cannot download offline."""
@@ -2007,6 +2046,12 @@ def _data_layout(plan: Plan) -> list[str]:
             )
         lines.append(line)
     lines += [_two_splits(ident, names) for ident, names in splits.items() if len(names) > 1]
+    if smoke_all:
+        lines.append(
+            "- with --smoke, each of these folders holds only its first rows (one parquet file "
+            "each): read the data the same way in both."
+        )
+        return lines
     first = plan.datasets[0].id
     lines.append(  # A-50: the same path in both, so the smoke run tests the experiment's
         f"- with --smoke, $P2P_DATA_DIR/{first.replace('/', '__')}/ holds only the first rows of "
@@ -2052,6 +2097,13 @@ def _folder_of(schema: Mapping[str, Any]) -> str:
     return "/".join(filter(None, (schema["name"], schema.get("split"))))
 
 
+def _column_name(name: str) -> str:
+    """As listed for the Coder: a space at an end, or two in a row, cannot be seen (A-104)."""
+    if name == " ".join(name.split()):
+        return name
+    return f"{name!r} (the spaces are part of the name, the quotes are not)"
+
+
 def _data_schemas(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
     """The planned datasets' columns, as untrusted text (they come from the files), then how to
     read them, written here (A-69). Production, 2026-12-29: Distillation spent its 8 smoke runs
@@ -2074,7 +2126,8 @@ def _data_schemas(plan: Plan, schemas: Sequence[dict[str, Any]]) -> list[str]:
             images = images or column["type"].startswith(_IMAGE_TYPE)
             values = column["smoke_values"]
             lines.append(
-                f"- {column['name']}: {column['type']}, for example {column['sample']}"
+                f"- {_column_name(column['name'])}: {column['type']}, "
+                f"for example {column['sample']}"
                 + (f"; {values} different values with --smoke" if values is not None else "")
             )
         if (more := schema["columns_total"] - len(schema["columns"])) > 0:

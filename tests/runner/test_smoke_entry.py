@@ -310,6 +310,49 @@ def test_an_invalid_smoke_folder_is_a_contract_error(tmp_path: Path, folder: obj
     assert not (mnt / "smoke" / "3" / "result.json").exists()
 
 
+def test_several_datasets_each_go_to_their_own_folder(tmp_path: Path) -> None:
+    """A-101: the archive has a folder per dataset, and the runner says where they went."""
+    path, mnt = _smoke_data(tmp_path, smoke_folders=["org__a", "org__b"])
+
+    def extract(archive: Path, dest: Path, sha: str) -> None:
+        dest.mkdir(parents=True, exist_ok=True)
+        if archive.name == "smoke.tar.zst":
+            for name in ("org__a", "org__b"):
+                (dest / name).mkdir()
+
+    assert smoke.run(path, mnt=mnt, work=tmp_path / "work", extract=extract) == 0
+    assert (tmp_path / "work/data/org__b").is_dir()
+    result = json.loads((mnt / "smoke/3/result.json").read_text(encoding="utf-8"))
+    assert result["exit_code"] == 0 and result["data_folders"] == ["org__a", "org__b"]
+
+
+def test_a_dataset_missing_from_the_archive_is_a_setup_error(tmp_path: Path) -> None:
+    path, mnt = _smoke_data(tmp_path, smoke_folders=["org__a", "org__b"])
+    result = _run(path, mnt, tmp_path)
+    assert result["exit_code"] == -1 and "org__a" in result["stderr"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"smoke_folders": "org__a"},
+        {"smoke_folders": ["org__a"]},
+        {"smoke_folders": ["org__a", "org__a"]},
+        {"smoke_folders": ["org__a", "../b"]},
+        {"smoke_folders": ["org__a", ["b"]]},
+        {"smoke_folders": ["a", "b", "c", "d"]},
+        {"smoke_folders": ["a", "b"], "smoke_folder": "a"},
+    ],
+)
+def test_invalid_smoke_folders_are_a_contract_error(
+    tmp_path: Path, overrides: dict[str, object]
+) -> None:
+    path, mnt = _smoke_data(tmp_path, **overrides)
+    calls: list[Path] = []
+    code = smoke.run(path, mnt=mnt, work=tmp_path / "work", extract=lambda a, d, s: calls.append(d))
+    assert code == 30 and calls == []
+
+
 def test_the_longest_folder_name_is_accepted(tmp_path: Path) -> None:
     path, mnt = _smoke_data(tmp_path, smoke_folder="x" * 201)
     assert _run(path, mnt, tmp_path)["exit_code"] == 0
