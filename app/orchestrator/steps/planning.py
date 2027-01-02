@@ -62,6 +62,7 @@ from app.orchestrator.claim_data import (
     UNAVAILABLE,
     Found,
     PlanProposal,
+    beyond_one_dataset,
     claims_without_data,
     in_code,
     named_not_planned,
@@ -384,6 +385,7 @@ class PlanningStep:
         targets: PlanTargets = DESIGNED,
         http: httpx.AsyncClient | None = None,
         popular: frozenset[str] | None = None,
+        one_dataset: bool = False,
     ) -> None:
         self._models = models
         self._artifacts = artifacts
@@ -395,6 +397,7 @@ class PlanningStep:
         self._targets = targets  # where an experiment may run (A-47): the estimate's prices too
         self._http = http  # PyPI (the authors' package); None: a short-lived client per lookup
         self._popular = POPULAR if popular is None else popular
+        self._one_dataset = one_dataset  # the images mount one in a smoke run (A-101)
 
     async def run(self, ctx: RunContext) -> StepResult:
         stored = await ctx.store.get_claims(ctx.run_id)
@@ -873,9 +876,51 @@ class PlanningStep:
                 "datasets that could not be checked on Hugging Face (checked again at "
                 f"provisioning): {', '.join(report.unchecked)}"
             )
+        if self._one_dataset:
+            first_choice = {c.id for c in inputs.claims}
+            beyond = beyond_one_dataset(
+                plan, {**said_first, **said}, named, found, claims, first_choice
+            )
+            if beyond is not None:
+                plan = await self._on_one_dataset(ctx, plan, *beyond)
         listed = {d.id.lower() for d in inputs.discovery.datasets}
         notes += _copies(plan, found, claims, listed)
         return plan.model_copy(update={"notes": [*plan.notes, *notes]})
+
+    async def _on_one_dataset(
+        self,
+        ctx: RunContext,
+        plan: Plan,
+        chosen: str,
+        gone: Sequence[str],
+    ) -> Plan:
+        """A plan with several datasets keeps the chosen one, and says which datasets and claims
+        it leaves out. MC Dropout, 2027-01-02: 10 smoke runs on a second dataset that no smoke
+        run has, then the turns ran out."""
+        left = [c for c in plan.claim_ids if c not in gone]
+        if not left:
+            raise P2PError(
+                ErrorCode.NO_CLAIMS,
+                "no claim of the paper can be tested: each of the planned ones needs more than "
+                "one dataset, and a run can use only one for now",
+            )
+        others = dict.fromkeys(d.id for d in plan.datasets if d.id.lower() != chosen.lower())
+        notes = [f"{c} is not tested: it needs another dataset than {chosen}" for c in gone]
+        notes += [f"dataset {d} is not used: a run can use only one for now" for d in others]
+        await ctx.emit(
+            EventType.WARNING, {"code": "ONE_DATASET_PER_RUN", "message": "; ".join(notes)}
+        )
+        return plan.model_copy(
+            update={
+                "claim_ids": left,
+                "claim_types": {c: plan.claim_types[c] for c in left},
+                "datasets": [d for d in plan.datasets if d.id.lower() == chosen.lower()],
+                "notes": [
+                    *(n for n in plan.notes if n not in {_in_place(c) for c in gone}),
+                    *notes,
+                ],
+            }
+        )
 
     async def _with_data_only(
         self,
@@ -901,11 +946,7 @@ class PlanningStep:
             )
         gone = [c for c in dict.fromkeys([*planned_first, *without]) if c not in left]
         notes = [f"{c} is not tested: {_why_gone(said.get(c, ''), c, found)}" for c in gone]
-        notes += [
-            f"{c} is tested in place of a selected claim without data"
-            for c in left
-            if c not in selected
-        ]
+        notes += [_in_place(c) for c in left if c not in selected]
         if notes:
             await ctx.emit(
                 EventType.WARNING, {"code": "CLAIM_WITHOUT_DATA", "message": "; ".join(notes)}
@@ -934,6 +975,10 @@ class PlanningStep:
         names = {i: (i.split("/")[-1], None) for i in dict.fromkeys(ids)}
         found = await self._searched(ctx, list(dict.fromkeys(names.values())))
         return {i: found[name] for i, name in names.items() if name in found}
+
+
+def _in_place(claim_id: str) -> str:
+    return f"{claim_id} is tested in place of a selected claim without data"
 
 
 def _named_in(claim: Claim) -> list[KnownDataset]:

@@ -383,3 +383,15 @@ def test_a_claimed_loss_is_told_in_the_papers_direction() -> None:
     assert "measured better than the baseline, while the claim says it is worse" in better
     unclear = judge_facts(claim, _decided(claim, [98.0, 99.9, 99.0], base))
     assert "the CI reaches zero, so it does not show that the method is worse" in unclear
+
+
+@pytest.mark.parametrize("reported", [0.0, -2.0, 94.1])
+def test_a_unit_in_doubt_is_explained_for_any_two_values(reported: float) -> None:
+    """A-94: the verdict was lowered by code, so the ratio may not exist or may be negative."""
+    from app.verdict.scale import in_its_unit
+
+    claim = ACCURACY.model_copy(update={"reported_value": reported})
+    verdict = in_its_unit(_decided(claim, [0.94, 0.95, 0.96]), ScaleNote.UNIT_DOUBT)
+    facts = judge_facts(claim, verdict, unit="percent", scale_note=ScaleNote.UNIT_DOUBT)
+    assert "their unit is in doubt" in facts and "in percent (0-100)" not in facts
+    assert ("times the measured mean" in facts) == (reported > 0)

@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from app.domain.models import PlanSchedule, SetupItem, SetupKind, SetupRecord
+from app.orchestrator.rate_check import optimizer_rates
 from app.orchestrator.script_checks import constants, held_out_line, names_read, parsed
 from app.verdict.calibration import LEARNING_RATE, TRAINING_LENGTH
 
@@ -348,6 +349,35 @@ def unused_numbers(
     return found
 
 
+def _is_learning_rate(item: SetupItem) -> bool:
+    name = clean(item.name).casefold()
+    return (
+        item.kind is SetupKind.NUMBER
+        and re.search(_RATE_WORDS, name) is not None
+        and not _RATE_SHAPE.search(name)
+        and not _PRETRAIN.search(name)
+    )
+
+
+def other_rates(
+    items: Sequence[SetupItem],
+    declared: Sequence[Declared],
+    sources: Mapping[str, str],
+    args: Sequence[str] = (),
+) -> dict[str, str]:
+    """The learning rates declared from a workspace Python file that no optimizer is given
+    (A-95), each with the ones they are given. Empty when a rate cannot be followed in the code;
+    a number of the run's own `args` counts as given."""
+    wanted = {item.id for item in items if _is_learning_rate(item)}
+    looked = [d for d in declared if d.id in wanted and d.where in sources]
+    rates = optimizer_rates(sources) if looked else None
+    if rates is None:
+        return {}
+    given = [*(abs(rate) for rate in rates), *_numbers_of(args)]
+    shown = ", ".join(f"{rate:g}" for rate in rates[:4])
+    return {d.id: shown for d in looked if not _written(clean(d.value), given)}
+
+
 def setup_problems(
     items: Sequence[SetupItem],
     declared: Sequence[Declared],
@@ -498,6 +528,11 @@ def unused_doubt(value: str) -> str:
     return f"{clean(value)[:20]} declared; not found in use in the code"
 
 
+def rate_doubt(value: str, given: str) -> str:
+    """The same, for a learning rate of `other_rates`."""
+    return f"{clean(value)[:20]} declared; the optimizer is given {given}"[:STORED_CHARS]
+
+
 def setup_records(
     items: Sequence[SetupItem],
     declared: Sequence[Declared],
@@ -505,8 +540,8 @@ def setup_records(
 ) -> list[SetupRecord]:
     """One record per condition, in the plan's order, for a declaration `setup_problems`
     accepted. Every text is cleaned: the records are shown with the verdicts. `doubts` maps a
-    condition to what is shown instead of the declared number (`rows_doubt`, `unused_doubt`):
-    it never counts as the paper's."""
+    condition to what is shown instead of the declared number (`rows_doubt`, `unused_doubt`,
+    `rate_doubt`): it never counts as the paper's."""
     by_id = {d.id: d for d in declared}
     doubts = doubts or {}
     return [

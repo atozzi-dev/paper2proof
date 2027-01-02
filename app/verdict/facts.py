@@ -29,6 +29,10 @@ _CONVERTED: dict[float, tuple[MetricUnit, str]] = {  # by align_to_claim()'s fac
 _NOT_CONVERTED = (
     "No percent/fraction conversion was applied: the values do not fit the declared unit."
 )
+_IN_DOUBT = (
+    "The script declared its values in percent, but they may be on a 0-1 scale: their unit is in "
+    "doubt, so the verdict code counts them neither for nor against the paper."
+)
 
 
 def judge_facts(
@@ -70,6 +74,8 @@ def _unit(
         return _CONVERTED[factor]
     if note is ScaleNote.UNIT_MISMATCH:
         return None, _NOT_CONVERTED
+    if note is ScaleNote.UNIT_DOUBT:
+        return None, _IN_DOUBT
     return unit, None
 
 
@@ -244,8 +250,11 @@ def _absolute_paper(claim: Claim, verdict: Verdict) -> list[str]:
             f" With a tolerance of {_fmt(w)[0]}, a mean of {_fmt(edge)[0]} or {bound} counts as "
             "matching the paper."
         )
-    if verdict.reason is ReasonCode.IMPLAUSIBLE_GAP and verdict.mean is not None:
-        return [text, _gap(verdict.mean, reported)]
+    mean = verdict.mean
+    gap = verdict.reason is ReasonCode.IMPLAUSIBLE_GAP
+    # a unit in doubt (A-94) has the same reason with any two values, also of opposite signs
+    if gap and mean is not None and (mean == 0 or mean * reported > 0):
+        return [text, _gap(mean, reported)]
     return [text]
 
 

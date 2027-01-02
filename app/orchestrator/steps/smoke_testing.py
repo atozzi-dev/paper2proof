@@ -88,6 +88,7 @@ from app.orchestrator.experiment_review import (
 )
 from app.orchestrator.fallback import package_requests
 from app.orchestrator.fsm import StepResult
+from app.orchestrator.paper_numbers import results_in_code
 from app.orchestrator.script_checks import (
     hand_written_gradients,
     object_dtype_tests,
@@ -97,10 +98,13 @@ from app.orchestrator.script_checks import (
 )
 from app.orchestrator.setup_check import (
     Declared,
+    clean,
     held_out_doubt,
     held_out_rows,
     impossible_rows,
     off_plan,
+    other_rates,
+    rate_doubt,
     rows_doubt,
     setup_problems,
     setup_records,
@@ -121,7 +125,7 @@ from app.orchestrator.steps.executing import printable
 from app.storage.artifacts import ArtifactStore
 from app.verdict.calibration import SCHEDULE_PARTS
 from app.verdict.limitations import review_line, setup_line
-from app.verdict.scale import unit_mismatch
+from app.verdict.scale import at_most_one, unit_mismatch
 
 logger = logging.getLogger(__name__)
 
@@ -230,6 +234,8 @@ class _State:
         # The same, for trainings that share one deadline (A-88): the workspaces told so far
         self.softmax_warned = False  # the same, for probabilities softened again (A-91)
         self.shapes_warned = False  # the same, for a metric on two shapes (A-98)
+        self.results_warned = False  # and for one result of the paper in the script (A-100)
+        self.results_flagged: set[str] = set()  # several of them: each place is told once
         self.deadline_told: list[str] = []
         self.deadline_accepted = False  # sent again unchanged
         # The same, for two splits read as one (A-75): the workspace last told, and the datasets
@@ -787,6 +793,7 @@ class SmokeTestingStep:
                                 state,
                                 args,
                                 splits=planned_splits(plan.datasets),
+                                claims=[claim for claim, _ in claims],
                             )
                         finally:  # a refusal's counters too: a full disk survives a restart
                             await save()
@@ -872,6 +879,7 @@ class SmokeTestingStep:
         args: RunSmoke,
         *,
         splits: Mapping[str, Sequence[str]],
+        claims: Sequence[Claim] = (),
     ) -> str:
         script = args.script.removeprefix("workspace/")
         extra = check_user_args(args.args)
@@ -904,6 +912,7 @@ class SmokeTestingStep:
             )
         if state.refused is not None and state.refused[0] == sha:  # the checks below, again
             raise ToolError(state.refused[1])
+        await self._check_results(ctx, ws, state, claims)  # never in state.refused: it may ask once
         try:
             await self._check_workspace(ctx, ws, bool(splits))
         except ToolError as err:
@@ -1104,6 +1113,44 @@ class SmokeTestingStep:
             f"the changes since then did not solve it. {_ANOTHER_WAY}"
         ]
 
+    async def _check_results(
+        self, ctx: RunContext, ws: Workspace, state: _State, claims: Sequence[Claim]
+    ) -> None:
+        """The results of the paper written in the script (A-100): refused when there are two of
+        them, asked about once when there is one, which may be a setting. The message cites the
+        Coder's own lines, never the claims."""
+        found = None
+        with contextlib.suppress(Exception):  # a check, never a reason to fail the run
+            found = await ctx.run_cpu(results_in_code, ws.files, list(claims), timeout_s=10)
+        if found is None:
+            return
+        where = ", ".join(f"workspace/{place}" for place in found.places[:4])
+        if found.several:
+            if where not in state.results_flagged:
+                state.results_flagged.add(where)
+                await ctx.emit(
+                    EventType.WARNING,
+                    {
+                        "code": "PAPER_RESULTS_IN_SCRIPT",
+                        "message": f"the Coder's script held the paper's own results at {where}; "
+                        "it was not run",
+                    },
+                )
+            raise ToolError(
+                f"{where}: these numbers are the results the claims report. A script measures "
+                "them and never holds them, not even to print or compare: the verdict code does "
+                "the comparison. Remove them, and write in metrics.json only what the models you "
+                "train give (no smoke run was spent)"
+            )
+        if not state.results_warned:
+            state.results_warned = True
+            raise ToolError(
+                f"{where}: this number is a result the claims report. If it stands for the "
+                "paper's result, remove it: a script measures results and never holds them. If "
+                "it is a setting that happens to have the same value, call run_smoke again "
+                "unchanged (no smoke run was spent)"
+            )
+
     async def _check_workspace(self, ctx: RunContext, ws: Workspace, datasets: bool) -> None:
         """Mistakes refused before the sandbox: no smoke run is spent on them."""
         launched = await ctx.run_cpu(launches_processes, ws.files)
@@ -1269,6 +1316,21 @@ class SmokeTestingStep:
                 "written as an explicit constant"
             )
         unused = await self._unused_numbers(ctx, ws, setup, declared, files)
+        rates: dict[str, str] = {}
+        with contextlib.suppress(Exception):  # as for a rate that cannot be followed
+            rates = await ctx.run_cpu(
+                other_rates,
+                list(setup),
+                declared,
+                _python_sources(ws),
+                list(args.args),
+                timeout_s=10,
+            )
+        given = {d.id: clean(d.value) for d in declared}
+        unused |= {  # A-95: Mixup declared 0.1 and trained with 0.01
+            ident: f"{given[ident]} is not a learning rate the optimizer is given ({shown})"
+            for ident, shown in rates.items()
+        }
         new = {i: why for i, why in unused.items() if i not in {*impossible, *state.unused_warned}}
         if new:
             state.unused_warned.update(new)
@@ -1301,6 +1363,7 @@ class SmokeTestingStep:
         values = {d.id: d.value for d in declared}
         doubts = {ident: held_out_doubt(values[ident]) for ident in held_out}
         doubts |= {ident: unused_doubt(values[ident]) for ident in unused}
+        doubts |= {ident: rate_doubt(values[ident], shown) for ident, shown in rates.items()}
         if rows is not None:
             doubts |= {ident: rows_doubt(values[ident], rows) for ident in impossible}
         records = setup_records(setup, declared, doubts)
@@ -2344,3 +2407,12 @@ def _check_measures(
                 )
         if wrong := unit_mismatch(measure.unit, {k: metrics[k] for k in keys}):
             raise ToolError(f"{measure.claim_id}: {wrong}")
+        small = measure.unit == "percent" and at_most_one([metrics[k] for k in keys])
+        hint = f"{measure.claim_id}:percent:{measure.key}"
+        if small and hint not in warned:  # A-94: Mixup declared percent for an error of 0.83
+            warned.add(hint)
+            raise ToolError(
+                f"{measure.claim_id}: you declared percent, and {', '.join(keys)} is at most 1 in "
+                "the last smoke run. If metrics.json holds fractions (0.83 for 83%), declare "
+                "`fraction`. If the value really is below 1%, call finish again unchanged"
+            )

@@ -17,7 +17,7 @@ import multiprocessing
 import os
 import stat
 from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Executor, ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -76,6 +76,7 @@ from app.models.pricing import Pricing, load_cloud_prices
 from app.models.router import RouterError, fetch_models, resolve_roles
 from app.orchestrator.budget import Budget, BudgetLimits, load_budget_limits
 from app.orchestrator.cost_estimate import EXEC_PLATFORM, EXEC_PRESET
+from app.orchestrator.cpu_pool import CpuPool
 from app.orchestrator.fsm import Orchestrator, Step
 from app.orchestrator.reaper import Reaper, reaper_rates
 from app.orchestrator.steps.analyzing import AnalyzingStep
@@ -556,7 +557,7 @@ class Runtime:
     orchestrator: Orchestrator
     state: AppState
     http: httpx.AsyncClient
-    cpu_pool: ProcessPoolExecutor | None
+    cpu_pool: Executor | None
     late: _LateModels
     reaper: Reaper | None = None
     pinned_key: bytes | None = None  # the published signing key (docs/bundle-public-key.pem)
@@ -667,7 +668,7 @@ def build_runtime(
     *,
     adapters: Callable[[Settings], Adapters] | None = None,
     models: ModelClient | None = None,
-    cpu_pool: ProcessPoolExecutor | None = None,
+    cpu_pool: Executor | None = None,
 ) -> Runtime:
     prod = settings.p2p_env == "prod"
     if not prod and settings.p2p_execution == "hybrid":
@@ -754,6 +755,7 @@ def build_runtime(
             package_check=package_check,
             dataset_check=HfDatasets(store, http).check,
             dataset_search=HfSearch(store, http).find,
+            one_dataset=True,  # until the images put several in a smoke run (A-101)
         ),
         StepName.AWAITING_APPROVAL: AwaitingApprovalStep(
             timeout=timedelta(minutes=limits.approval.approval_timeout_min)
@@ -851,11 +853,14 @@ def _app() -> FastAPI:  # pragma: no cover - the uvicorn entrypoint (start.sh)
     settings = get_settings()
     observability.configure(settings, known_secrets(settings))
     drop_secret_env()
-    pool = ProcessPoolExecutor(
-        max_workers=2,
-        mp_context=multiprocessing.get_context(pool_start_method()),
-        initializer=observability.worker_logging,
-    )
+    context = multiprocessing.get_context(pool_start_method())
+
+    def workers(count: int) -> ProcessPoolExecutor:
+        return ProcessPoolExecutor(
+            max_workers=count, mp_context=context, initializer=observability.worker_logging
+        )
+
+    pool = CpuPool(workers, size=2)
     return create(build_runtime(settings, cpu_pool=pool))
 
 

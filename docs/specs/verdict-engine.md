@@ -361,6 +361,13 @@ VERDICT calls `align_to_claim(claim, measurements, unit)` before `decide()`:
   better, and the one-sided ABSOLUTE comparison would turn a failure into REPRODUCED.
 - The decided values (both arms) are checked against the declared unit again, since the smoke
   run was only a sample. If they don't fit, the factor is ×1 and the `Scale:` line says so.
+- Values declared in percent that are all at most 1 are in doubt (A-94) when the paper's own
+  value is above 1 and over twice the largest of them or, without such a value, when the claimed
+  difference is 1 point or more. They are not converted either.
+- A verdict on values that do not fit their unit, or whose unit is in doubt, is
+  INCONCLUSIVE/IMPLAUSIBLE_GAP, unless it was already inconclusive for a reason of its own (too
+  few seeds, a crash, no budget, equal values). `in_its_unit` can only lower a verdict, and the
+  values never choose a conversion.
 
 The conversion is deterministic (invariant 2 holds). It gets its own `Scale:` line in the
 verdict's Limitations, and that line is written by code: one of the `ScaleNote` constants.
