@@ -18,7 +18,7 @@ dependencies = [
     "accelerate",
     "evaluate",
     "pandas",
-    "pyarrow>=14.0.1",
+    "pyarrow>=26.0.1",
 ]
 
 [tool.uv.sources]
