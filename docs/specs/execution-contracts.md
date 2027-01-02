@@ -162,7 +162,7 @@ at 20 GiB, all of them together. Each dataset is one archive, `data/<name>.tar.z
 
 The smoke subset is cut from the first dataset only, so a script that reads two cannot pass a
 smoke run: until the images put every dataset there, PLANNING keeps the dataset that serves most
-claims and leaves the others' claims out (`ONE_DATASET_PER_RUN`, A-101).
+of the selected claims and leaves the others' claims out (`ONE_DATASET_PER_RUN`, A-101).
 
 The smoke subset has the same folders, with a `smoke.parquet` in each, and `rows` is shared
 between them (256 each of 512).
@@ -430,9 +430,10 @@ finish. With that little left, the hint is recorded and not sent back. `smoke_re
 
 **Before the smoke run, the paper's results (A-100).** `paper_numbers.results_in_code` looks for
 the values the claims report (the method's and the baseline's, as a fraction or in percent, with
-two significant digits or more) among the numbers of the workspace's Python. Two of them, not
-counting usual settings (0.99, powers of two), are refused until they are gone; a single one is
-asked about once. No smoke run is spent.
+two significant digits or more) among the numbers of the workspace's Python. Two of them that no
+setting is likely to equal (three significant digits, or 100,000 and more; not 0.99, powers of two
+or the usual means of image datasets) are refused until they are gone; any other match is asked
+about once. No smoke run is spent.
 
 **Before the smoke run, a softmax of probabilities (A-91).** `script_checks.softmax_twice` follows
 the output of a softmax through the names, calls and returns of one file. When it reaches a softmax

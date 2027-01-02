@@ -57,8 +57,8 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   stand-in that nothing in the script admits to is not caught by it, only by the implausibility
   rule above when its numbers are far enough off.
 - **The paper's results in the script.** A script whose code holds two of the values the claims
-  report is never run (`PAPER_RESULTS_IN_SCRIPT`); one value, which may be a setting, is asked
-  about once. In October 2026 a script added noise to the paper's two numbers and wrote them as
+  report is never run (`PAPER_RESULTS_IN_SCRIPT`), when both have at least three significant
+  digits or are 100,000 or more; other matches, which may be settings, are asked about once. In October 2026 a script added noise to the paper's two numbers and wrote them as
   measured. Results computed from other numbers, or written in a text, are not seen by this.
 - **The review of the script is a hint, not a gate.** Before the run another model reads the
   script and says where it may measure the wrong thing. The Coder sees this once, and has three
@@ -145,7 +145,8 @@ what the system cannot do, where it can be wrong, and how each case shows up in 
   - A claim of the paper that was not selected may be tested in place of one without data. The
     plan's notes and a warning name both.
   - For now a run uses **one dataset**: a smoke run has the rows of one only. The claims on the
-    others are left out, each with its reason (`ONE_DATASET_PER_RUN`).
+    others, and those that need two, are left out; a warning names them and the datasets
+    (`ONE_DATASET_PER_RUN`).
   - A plan has **at most two splits of a dataset**, usually the training and the test split,
     each fetched into its own folder. Validation rows come out of the training split. The
     Planner decides which splits to list. When it lists one and the paper evaluates on another,

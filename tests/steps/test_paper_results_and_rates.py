@@ -2,6 +2,8 @@
 declared in percent that look like fractions (A-94) and about a learning rate declared and not
 given to the optimizer (A-95)."""
 
+from collections.abc import Callable
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
@@ -52,16 +54,20 @@ async def test_one_of_them_is_asked_about_once(store: Store, tmp_path: Path) -> 
 
 
 @pytest.mark.usefixtures("results")
-async def test_a_slow_check_never_stops_the_run(
-    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("error", [TimeoutError, MemoryError, BrokenProcessPool])
+async def test_a_check_that_fails_never_stops_the_run(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
-    monkeypatch.setattr(smoke_testing, "results_in_code", _slow)
+    monkeypatch.setattr(smoke_testing, "results_in_code", _raises(error))
     _, calls = await _results(store, tmp_path, [_with("1", "a, b = 0.873, 0.846"), SMOKE, DONE])
     assert calls == 1
 
 
-def _slow(*_: object) -> None:
-    raise TimeoutError
+def _raises(error: type[Exception]) -> Callable[..., None]:
+    def check(*_: object) -> None:
+        raise error
+
+    return check
 
 
 def test_percent_for_values_at_most_one_is_asked_about_once() -> None:
@@ -86,12 +92,12 @@ def test_percent_for_values_at_most_one_is_asked_about_once() -> None:
         _check_measures([(claim, ClaimType.ABSOLUTE)], args, {"error": value}, set())
 
 
-@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("fails", [None, TimeoutError, BrokenProcessPool])
 async def test_a_rate_the_optimizer_is_not_given_is_in_doubt(
-    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: bool
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: type[Exception] | None
 ) -> None:
     if fails:
-        monkeypatch.setattr(smoke_testing, "other_rates", _slow)
+        monkeypatch.setattr(smoke_testing, "other_rates", _raises(fails))
     item = SetupItem(
         id="s1", name="learning rate", kind=SetupKind.NUMBER, paper="0.1", planned="0.1",
         source_ref="Sec 3",
@@ -106,7 +112,7 @@ async def test_a_rate_the_optimizer_is_not_given_is_in_doubt(
     result = await step.run(ctx)
     assert result.next is StepName.EXECUTING and result.output_ref is not None
     [record] = artifacts.get_json(result.output_ref)["setup"]
-    assert record["matches_paper"] is fails
+    assert record["matches_paper"] is bool(fails)
     asked = [str(m[-1].content) for _, m in models.requests if m[-1].role == "tool"]
     told = [a for a in asked if "not a learning rate the optimizer is given (0.01)" in a]
     assert len(told) == (not fails)

@@ -4,8 +4,9 @@ the service was restarted.
 
 Each call the dead worker took down is done once more, alone in a worker of its own: the one that
 kills its worker again fails by itself, the others succeed. A worker that is still busy after
-`limit_s` is ended the same way, because two of them would hold the whole pool; what it was doing
-is not done again. Only pure functions run here, so doing one twice is harmless.
+`limit_s`, or `grace_s` after its caller gave up, is ended the same way, because two of them would
+hold the whole pool; what it was doing is not done again. Only pure functions run here, so doing
+one twice is harmless.
 
 A pool calls back with its own lock held: nothing here calls a pool from a callback, nor with
 this class's lock held."""
@@ -13,6 +14,7 @@ this class's lock held."""
 import contextlib
 import logging
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
@@ -21,6 +23,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 LIMIT_S = 900.0  # the longest wait a caller sets is far below
+GRACE_S = 20.0  # most calls given up are nearly done, and ending a worker costs its neighbour
 
 
 class CpuPool(Executor):
@@ -30,10 +33,12 @@ class CpuPool(Executor):
         *,
         size: int,
         limit_s: float = LIMIT_S,
+        grace_s: float = GRACE_S,
     ) -> None:
         self._workers = workers
         self._size = size
         self._limit_s = limit_s
+        self._grace_s = grace_s
         self._lock = threading.Lock()
         self._pool = workers(size)
         self._closed = False
@@ -77,27 +82,42 @@ class CpuPool(Executor):
         def end() -> None:
             if inner.running():
                 late.set()
-                log.error("cpu_worker_ended: busy for more than %.0f s", self._limit_s)
+                log.error("cpu_worker_ended: busy too long, or nobody waits for it")
                 _kill(pool)
 
-        timer = threading.Timer(self._limit_s, end)
-        timer.daemon = True
+        timers = [threading.Timer(s, end) for s in (self._limit_s, self._grace_s)]
+        for timer in timers:
+            timer.daemon = True
+        limit, grace = timers
 
         def done(finished: Future[T]) -> None:
-            timer.cancel()
+            limit.cancel()
+            grace.cancel()  # one that is started later ends by itself: nothing is running
             if late.is_set():
                 _fail(outer, TimeoutError("the CPU work took too long"))
             elif _broke(finished) and not outer.cancelled():
-                again = threading.Thread(
-                    target=self._once_more, args=(outer, pool, call), daemon=True
-                )
-                again.start()
+                try:
+                    self._start(outer, pool, call)
+                except RuntimeError as err:  # no thread left
+                    _fail(outer, err)
             else:
                 _settle(outer, finished)
 
-        timer.start()
+        def dropped(given_up: Future[T]) -> None:
+            if given_up.cancelled() and not inner.cancel() and not inner.done():
+                grace.start()
+
+        limit.start()
         inner.add_done_callback(done)
-        outer.add_done_callback(lambda given_up: _drop(given_up, inner))
+        outer.add_done_callback(dropped)
+
+    def _start[T](
+        self,
+        outer: Future[T],
+        broken: ProcessPoolExecutor,
+        call: Callable[[ProcessPoolExecutor], Future[T]],
+    ) -> None:
+        threading.Thread(target=self._once_more, args=(outer, broken, call), daemon=True).start()
 
     def _once_more[T](
         self,
@@ -124,7 +144,7 @@ class CpuPool(Executor):
             return
         try:
             inner = call(alone)
-            if wait([inner], self._limit_s).not_done:
+            if not self._finishes(outer, inner):
                 _kill(alone)
                 _fail(outer, TimeoutError("the CPU work took too long"))
             else:
@@ -133,6 +153,16 @@ class CpuPool(Executor):
             _fail(outer, err)
         finally:
             alone.shutdown(wait=False, cancel_futures=True)
+
+    def _finishes(self, outer: Future[Any], inner: Future[Any]) -> bool:
+        """Waits for the call, and only a little longer once its caller gave up."""
+        end, given_up = time.monotonic() + self._limit_s, False
+        while (left := end - time.monotonic()) > 0:
+            if wait([inner], min(left, 1.0)).done:
+                return True
+            if outer.cancelled() and not given_up:
+                given_up, end = True, min(end, time.monotonic() + self._grace_s)
+        return False
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         with self._lock:
@@ -157,12 +187,6 @@ def _settle(outer: Future[Any], finished: Future[Any]) -> None:
 def _fail(outer: Future[Any], error: BaseException) -> None:
     if outer.set_running_or_notify_cancel():
         outer.set_exception(error)
-
-
-def _drop(outer: Future[Any], inner: Future[Any]) -> None:
-    """A caller that gave up: nothing to compute, if it has not started."""
-    if outer.cancelled():
-        inner.cancel()
 
 
 def _notice(pool: ProcessPoolExecutor) -> None:

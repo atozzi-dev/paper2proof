@@ -877,7 +877,12 @@ class PlanningStep:
                 f"provisioning): {', '.join(report.unchecked)}"
             )
         if self._one_dataset:
-            plan = await self._on_one_dataset(ctx, plan, {**said_first, **said}, named, found)
+            first_choice = {c.id for c in inputs.claims}
+            beyond = beyond_one_dataset(
+                plan, {**said_first, **said}, named, found, selected=first_choice
+            )
+            if beyond is not None:
+                plan = await self._on_one_dataset(ctx, plan, *beyond)
         listed = {d.id.lower() for d in inputs.discovery.datasets}
         notes += _copies(plan, found, claims, listed)
         return plan.model_copy(update={"notes": [*plan.notes, *notes]})
@@ -886,26 +891,25 @@ class PlanningStep:
         self,
         ctx: RunContext,
         plan: Plan,
-        said: Mapping[str, str],
-        named: Mapping[str, Sequence[KnownDataset]],
-        found: Found,
+        chosen: str,
+        gone: Sequence[str],
     ) -> Plan:
-        """A plan with several datasets keeps the one that serves most claims, and says which
-        claims are not tested for it. MC Dropout, 2027-01-02: 10 smoke runs on a second dataset
-        that no smoke run has, then the turns ran out."""
-        beyond = beyond_one_dataset(plan, said, named, found)
-        if beyond is None:
-            return plan
-        chosen, gone = beyond
+        """A plan with several datasets keeps the chosen one, and says which datasets and claims
+        it leaves out. MC Dropout, 2027-01-02: 10 smoke runs on a second dataset that no smoke
+        run has, then the turns ran out."""
         left = [c for c in plan.claim_ids if c not in gone]
-        notes = [
-            f"{c} is not tested: its data is in another dataset, and a run can use only one for now"
-            for c in gone
-        ]
-        if notes:
-            await ctx.emit(
-                EventType.WARNING, {"code": "ONE_DATASET_PER_RUN", "message": "; ".join(notes)}
+        if not left:
+            raise P2PError(
+                ErrorCode.NO_CLAIMS,
+                "no claim of the paper can be tested: each of the planned ones needs more than "
+                "one dataset, and a run can use only one for now",
             )
+        others = dict.fromkeys(d.id for d in plan.datasets if d.id.lower() != chosen.lower())
+        notes = [f"{c} is not tested: it needs another dataset than {chosen}" for c in gone]
+        notes += [f"dataset {d} is not used: a run can use only one for now" for d in others]
+        await ctx.emit(
+            EventType.WARNING, {"code": "ONE_DATASET_PER_RUN", "message": "; ".join(notes)}
+        )
         return plan.model_copy(
             update={
                 "claim_ids": left,

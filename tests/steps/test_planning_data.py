@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from app.discovery.hf_datasets import DatasetProblem, DatasetReport, RunCpu
 from app.discovery.hf_search import Candidate
+from app.discovery.known_datasets import named_in
 from app.domain.discovery import Discovery
 from app.domain.errors import P2PError
 from app.domain.events import WarningPayload
@@ -768,7 +769,8 @@ async def test_a_run_uses_one_dataset_until_a_smoke_run_has_them_all(
     assert plan.claim_ids == ["c2"] == list(plan.claim_types)
     assert [d.id for d in plan.datasets] == [CONCRETE.id]
     [told] = [w for w in warnings if w.code == "ONE_DATASET_PER_RUN"]
-    assert told.message in plan.notes and told.message.startswith("c8 is not tested")
+    assert all(note in plan.notes for note in told.message.split("; "))
+    assert "c8 is not tested" in told.message and f"dataset {WINE.id} is not used" in told.message
 
 
 def _planned(claims: list[str], *datasets: tuple[str, str]) -> Plan:
@@ -780,13 +782,42 @@ def _planned(claims: list[str], *datasets: tuple[str, str]) -> Plan:
 def test_the_dataset_that_serves_most_claims_is_kept() -> None:
     plan = _planned(["c2", "c8", "c9"], (CONCRETE.id, "train"), (WINE.id, "red"))
     said = {"c2": CONCRETE.id, "c8": WINE.id, "c9": WINE.id.upper()}
-    assert beyond_one_dataset(plan, said, {}, Found()) == (WINE.id, ["c2"])
+    every = set(plan.claim_ids)
+    assert beyond_one_dataset(plan, said, {}, Found(), every) == (WINE.id, ["c2"])
     found = Found({"c2": [CONCRETE], "c8": [WINE]})
-    assert beyond_one_dataset(plan, {}, {}, found) == (CONCRETE.id, ["c8"])
-    assert beyond_one_dataset(plan, {"c2": "code", "c8": WINE.id}, {}, Found()) == (WINE.id, [])
-    assert beyond_one_dataset(plan, {}, {}, Found()) is None
+    assert beyond_one_dataset(plan, {}, {}, found, every) == (CONCRETE.id, ["c8"])
+    in_code = {"c2": "code", "c8": WINE.id}
+    assert beyond_one_dataset(plan, in_code, {}, Found(), every) == (WINE.id, [])
+    assert beyond_one_dataset(plan, {}, {}, Found(), every) == (CONCRETE.id, [])  # not known
+
+
+def test_a_selected_claim_comes_before_those_offered_in_place_of_others() -> None:
+    plan = _planned(["c2", "c8", "c10"], (CONCRETE.id, "train"), (WINE.id, "red"))
+    said = {"c2": CONCRETE.id, "c8": WINE.id, "c10": WINE.id}
+    assert beyond_one_dataset(plan, said, {}, Found(), {"c1", "c2"}) == (CONCRETE.id, ["c8", "c10"])
+    assert beyond_one_dataset(plan, said, {}, Found(), {"c1"}) == (WINE.id, ["c2"])
+
+
+def test_a_claim_on_two_datasets_is_left_out() -> None:
+    mnist, sst2 = ("ylecun/mnist", "train"), ("stanfordnlp/sst2", "train")
+    plan = _planned(["c1", "c2"], mnist, sst2)
+    both, one = named_in("MNIST to SST-2", ""), named_in("SST-2", "")
+    assert len(both) == 2
+    said = {"c1": mnist[0]}
+    got = beyond_one_dataset(plan, said, {"c1": both, "c2": one}, Found(), {"c1", "c2"})
+    assert got == (sst2[0], ["c1"])
 
 
 def test_two_splits_are_one_dataset() -> None:
     plan = _planned(["c8"], (WINE.id, "red"), (WINE.id, "white"))
-    assert beyond_one_dataset(plan, {"c8": WINE.id}, {}, Found()) is None
+    assert beyond_one_dataset(plan, {"c8": WINE.id}, {}, Found(), {"c8"}) is None
+
+
+async def test_a_claim_that_needs_two_datasets_ends_at_planning_when_alone(
+    store: Store, tmp_path: Path
+) -> None:
+    claims = [_claim("c1", "MNIST to SST-2")]
+    models = _Planner(_answer({"c1": "ylecun/mnist"}, [_hf("ylecun/mnist"), SST2]))
+    with pytest.raises(P2PError) as raised:
+        await _run(store, tmp_path, models, claims, {"c1"}, one_dataset=True)
+    assert raised.value.code is ErrorCode.NO_CLAIMS

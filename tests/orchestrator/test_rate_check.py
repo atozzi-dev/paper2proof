@@ -1,9 +1,13 @@
 """The learning rate an optimizer is given (A-95)."""
 
+import time
+import tracemalloc
+
 import pytest
 
 from app.domain.models import SetupItem, SetupKind
 from app.orchestrator.rate_check import optimizer_rates
+from app.orchestrator.script_checks import parsed
 from app.orchestrator.setup_check import Declared, other_rates
 
 MIXUP = """
@@ -86,3 +90,36 @@ def test_hostile_code_ends_quickly() -> None:
     fan = "\n".join(f"a{i} = a{i + 1}\na{i} = c{i}\nc{i} = a{i + 1}" for i in range(200))
     assert _rates(f"{fan}\nSGD(w, lr=a0)") is None
     assert optimizer_rates({FILE: "SGD(w, lr=0.1)" + "#" * 500_000}) is None
+
+
+def _for_loop(n: int) -> str:
+    names, values = ",".join("a" * n), ",".join("1" * n)
+    return f"for {names} in ({values}):\n    pass"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        _for_loop(20_000),
+        "def f(a, b, c, d):\n    pass\n" * 6_000 + "f(*x)\n" * 6_000,
+        "def f():\n    pass\n" * 8_000 + "f()\n" * 8_000,
+        "def f():\n    pass\n" * 300 + f"f({','.join('1' * 2_000)})\n" * 60,
+        "x = {" + ", ".join(["'lr': 1"] * 30_000) + "}",
+        "a = a\n" * 30_000 + "SGD(w, lr=a)\n" * 5_000,
+        f"SGD(w, lr=x[0x{'f' * 9_000}])",
+    ],
+    ids=["for", "starred", "no-arguments", "arguments", "groups", "itself", "big-key"],
+)
+def test_a_large_script_costs_little_memory_and_time(code: str) -> None:
+    """Security review of A-95: 4 KB of one of these took 9 MB, four times more at each doubling."""
+    code += "\nSGD(w, lr=0.1)"
+    parsed(code)  # the tree costs what it costs: measured apart
+    tracemalloc.start()
+    before = time.process_time()
+    try:
+        _rates(code)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 400 * len(code) + 50_000_000
+    assert time.process_time() - before < 20

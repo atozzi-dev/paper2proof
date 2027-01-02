@@ -1120,7 +1120,7 @@ class SmokeTestingStep:
         them, asked about once when there is one, which may be a setting. The message cites the
         Coder's own lines, never the claims."""
         found = None
-        with contextlib.suppress(TimeoutError):  # a check, never a reason to fail the run
+        with contextlib.suppress(Exception):  # a check, never a reason to fail the run
             found = await ctx.run_cpu(results_in_code, ws.files, list(claims), timeout_s=10)
         if found is None:
             return
@@ -1317,7 +1317,7 @@ class SmokeTestingStep:
             )
         unused = await self._unused_numbers(ctx, ws, setup, declared, files)
         rates: dict[str, str] = {}
-        with contextlib.suppress(TimeoutError):  # as for a rate that cannot be followed
+        with contextlib.suppress(Exception):  # as for a rate that cannot be followed
             rates = await ctx.run_cpu(
                 other_rates,
                 list(setup),

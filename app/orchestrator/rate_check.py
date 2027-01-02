@@ -16,6 +16,7 @@ from app.orchestrator.script_checks import parsed
 MAX_PARSED_CHARS = 500_000
 MAX_DEPTH = 8
 MAX_STEPS = 5_000
+MAX_HELD = 200_000  # what reading the scripts may keep and look at, in all
 _RATE_KEYS = frozenset({"lr", "learning_rate", "learning_rate_init"})
 _OPTIMIZERS = frozenset(
     {"SGD", "Adam", "AdamW", "Adamax", "NAdam", "RAdam", "Adagrad", "Adadelta", "RMSprop", "ASGD"}
@@ -43,7 +44,7 @@ class _Code:
         self.calls: list[ast.Call] = []
         self.sites: list[ast.expr] = []
         self.own: set[str] = set()
-        self.steps = 0
+        self.steps = self.looked = 0
         nodes = [node for tree in trees for node in ast.walk(tree)]
         kinds = ast.FunctionDef | ast.AsyncFunctionDef
         self.own = {n.name for n in nodes if isinstance(n, kinds | ast.ClassDef)}
@@ -63,21 +64,32 @@ class _Code:
                     self._parameters(node, by_name[node.name], method=first in ("self", "cls"))
             elif isinstance(node, ast.Lambda):
                 for arg in [*node.args.args, *node.args.kwonlyargs]:
-                    self.held[arg.arg].append(None)
+                    self._hold(arg.arg, None)
             else:
                 self._bind(node)
         for call in self.calls:
             self._call(call)
 
+    def _look(self, count: int = 1) -> None:
+        """Every loop over two lists of the script pays here: 4 KB could ask for 9 MB."""
+        self.looked += count
+        if self.looked > MAX_HELD:
+            raise _GiveUp
+
+    def _hold(self, name: str, value: ast.expr | None) -> None:
+        self._look()
+        self.held[name].append(value)
+
     def _put(self, target: ast.expr, value: ast.expr | None) -> None:
+        self._look()
         if isinstance(target, ast.Name):
-            self.held[target.id].append(value)
+            self._hold(target.id, value)
         elif isinstance(target, ast.Attribute):
-            self.held[target.attr].append(value)
+            self._hold(target.attr, value)
         elif isinstance(target, ast.Subscript):
             key = target.slice
             if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                self.held[key.value].append(value)
+                self._hold(key.value, value)
                 if key.value in _RATE_KEYS:  # group["lr"] = ...: set during the training
                     self.sites.append(value if value is not None else target)
         elif isinstance(target, ast.Tuple | ast.List):
@@ -105,12 +117,11 @@ class _Code:
         elif isinstance(node, ast.withitem) and node.optional_vars is not None:
             self._put(node.optional_vars, None)
         elif isinstance(node, ast.Dict):
+            group = any(isinstance(k, ast.Constant) and k.value == "params" for k in node.keys)
             for key, value in zip(node.keys, node.values, strict=True):
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                    self.held[key.value].append(value)
-                    if key.value in _RATE_KEYS and any(
-                        isinstance(k, ast.Constant) and k.value == "params" for k in node.keys
-                    ):
+                    self._hold(key.value, value)
+                    if group and key.value in _RATE_KEYS:
                         self.sites.append(value)
 
     def _parameters(
@@ -122,25 +133,26 @@ class _Code:
     ) -> None:
         names = [arg.arg for arg in [*node.args.posonlyargs, *node.args.args]]
         for name, default in zip(reversed(names), reversed(node.args.defaults), strict=False):
-            self.held[name].append(default)
+            self._hold(name, default)
         for arg, value in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
             if value is not None:
-                self.held[arg.arg].append(value)
-        everything = [*names, *(arg.arg for arg in node.args.kwonlyargs)]
+                self._hold(arg.arg, value)
+        everything = dict.fromkeys([*names, *(arg.arg for arg in node.args.kwonlyargs)])
         for name in names[1:] if method else names:
             if not calls:  # called in a way we do not see
-                self.held[name].append(None)
+                self._hold(name, None)
         for call in calls:
+            self._look(1 + len(call.args) + len(call.keywords))
             starred = any(isinstance(a, ast.Starred) for a in call.args)
             if starred or any(k.arg is None for k in call.keywords):
                 for name in everything:
-                    self.held[name].append(None)
+                    self._hold(name, None)
                 continue
             for name, given in zip(names[1:] if method else names, call.args, strict=False):
-                self.held[name].append(given)
+                self._hold(name, given)
             for keyword in call.keywords:
                 if keyword.arg in everything:
-                    self.held[keyword.arg].append(keyword.value)
+                    self._hold(keyword.arg, keyword.value)
 
     def _call(self, call: ast.Call) -> None:
         name = _name(call.func)
@@ -151,11 +163,11 @@ class _Code:
             flags = [a.value for a in call.args if isinstance(a, ast.Constant)]
             for flag in flags:
                 if isinstance(flag, str) and flag.startswith("-"):
-                    self.held[flag.lstrip("-").replace("-", "_")].append(given.get("default"))
+                    self._hold(flag.lstrip("-").replace("-", "_"), given.get("default"))
             return
         if name in self.own or name in ("dict", "Namespace", "SimpleNamespace", "replace"):
             for key, value in given.items():
-                self.held[key].append(value)
+                self._hold(key, value)
             return
         rates = [value for key, value in given.items() if key in _RATE_KEYS]
         if name in _OPTIMIZERS and not rates:
@@ -180,8 +192,12 @@ class _Code:
             key = node.id
         elif isinstance(node, ast.Attribute):
             key = node.attr
-        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
-            key = str(node.slice.value)
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            key = node.slice.value
         else:
             raise _GiveUp
         held = self.held.get(key)
@@ -190,6 +206,7 @@ class _Code:
         found: set[float] = set()
         for value in held:
             if isinstance(value, ast.Name | ast.Attribute) and _last(value) == key:
+                self._look()
                 continue  # lr=lr, self.lr = lr, lr = args.lr: the same name, all of it here
             found |= self.values(value, depth + 1)
         if not found:

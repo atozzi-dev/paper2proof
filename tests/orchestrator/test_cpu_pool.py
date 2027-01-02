@@ -116,6 +116,30 @@ def test_a_call_given_up_does_not_break_the_next(pool: CpuPool, tmp_path: Path) 
     assert pool.submit(double, 1).result(60) == 2
 
 
+def test_work_nobody_waits_for_does_not_hold_the_pool(tmp_path: Path) -> None:
+    made = CpuPool(_workers, size=2, grace_s=1)
+    try:
+        never = str(tmp_path / "never")
+        given_up = [made.submit(slow_double, n, str(tmp_path / f"g{n}"), never) for n in (1, 2)]
+        while not all((tmp_path / f"g{n}").exists() for n in (1, 2)):
+            time.sleep(0.02)
+        assert all(call.cancel() for call in given_up)
+        assert made.submit(double, 4).result(30) == 8  # LIMIT_S, 15 minutes, before
+    finally:
+        made.shutdown(wait=False, cancel_futures=True)
+
+
+def test_no_thread_left_for_the_second_try_is_an_error(
+    pool: CpuPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*_: object) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(CpuPool, "_start", refused)
+    with pytest.raises(RuntimeError, match="new thread"):
+        pool.submit(die).result(30)
+
+
 def test_a_closed_pool_takes_no_work(pool: CpuPool) -> None:
     pool.shutdown(wait=False)
     with pytest.raises(RuntimeError):

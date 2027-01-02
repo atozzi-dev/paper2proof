@@ -46,6 +46,9 @@ def test_the_script_that_invented_naus_results_is_found() -> None:
         ("a, b = 0.873, 0.846", [_claim(0.873), _claim(0.846)], True),
         ("momentum, lr = 0.95, 0.846", [_claim(0.95), _claim(0.846)], False),
         ("batch, width = 128, 256", [_claim(128), _claim(256)], False),
+        ("x = x.view(-1, 28 * 28)\nepochs = 12", [_claim(28.0), _claim(12.0)], False),
+        ("epochs, hidden = 15, 1200", [_claim(15.0), _claim(12.0)], False),
+        ("mean = (0.485, 0.456, 0.406)", [_claim(48.5), _claim(45.6)], False),
     ],
 )
 def test_one_result_or_a_usual_setting_is_only_asked_about(

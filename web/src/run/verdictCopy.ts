@@ -49,7 +49,7 @@ const WARNING_TITLE: Readonly<Record<string, string>> = {
   PACKAGE_SUBSTITUTED: 'CPU build installed',
   DATASET_UNAVAILABLE: 'Dataset unavailable',
   CLAIM_WITHOUT_DATA: 'Claim left out: no data',
-  ONE_DATASET_PER_RUN: 'Claim left out: another dataset',
+  ONE_DATASET_PER_RUN: 'One dataset per run',
   CLAIM_NOT_MEASURED: 'Claim not measured',
   PACKAGES_REQUESTED: 'Packages requested',
   REPO_SNAPSHOT_UNAVAILABLE: 'Repository files unavailable',

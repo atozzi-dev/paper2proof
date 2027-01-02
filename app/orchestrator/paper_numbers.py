@@ -17,12 +17,17 @@ from app.verdict.engine import paper_baseline
 MAX_PARSED_CHARS = 500_000
 MIN_DIGITS = 2  # 0.5, 10 or 2 are everywhere
 # Values that scripts use as settings all the time: alone they say nothing.
-_SETTINGS = frozenset({0.95, 0.99, 0.999, 0.9999, 0.25, 0.75, 1.5, 2.5})
+_SETTINGS = frozenset(
+    {0.95, 0.99, 0.999, 0.9999, 0.25, 0.75, 1.5, 2.5, 784}
+    # the mean and the deviation of ImageNet, CIFAR-10 and MNIST
+    | {0.485, 0.456, 0.406, 0.229, 0.224, 0.225, 0.4914, 0.4822, 0.4465, 0.247, 0.2435, 0.2616}
+    | {0.2023, 0.1994, 0.201, 0.1307, 0.3081}
+)
 
 
 class Found(NamedTuple):
     places: list[str]  # "<path>:<line>", the first place of each result
-    several: bool  # two results of the paper at least, and none of them a usual setting
+    several: bool  # two results of the paper at least that no setting is likely to equal
 
 
 def _digits(value: float) -> int:
@@ -34,6 +39,13 @@ def _usual(value: float) -> bool:
     if value in _SETTINGS:
         return True
     return value >= 1 and value == int(value) and int(value).bit_count() == 1  # 32, 64, 128
+
+
+def _telling(value: float) -> bool:
+    """A value no setting is likely to have: 12 epochs, 0.15 or 1200 units are not."""
+    if _usual(value) or _usual(round(value / 100, 10)):
+        return False
+    return _digits(value) >= 3 or value >= 100_000
 
 
 def _same(written: float, result: float) -> bool:
@@ -74,5 +86,4 @@ def results_in_code(files: dict[str, bytes], claims: Sequence[Claim]) -> Found |
                     found[result] = f"{path}:{node.lineno}"
     if not found:
         return None
-    telling = [value for value in found if not _usual(value) and not _usual(round(value / 100, 10))]
-    return Found(list(dict.fromkeys(found.values())), len(telling) >= 2)
+    return Found(list(dict.fromkeys(found.values())), sum(map(_telling, found)) >= 2)
