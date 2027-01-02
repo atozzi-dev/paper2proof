@@ -46,7 +46,13 @@ from app.orchestrator.budget import (
     load_budget_limits,
 )
 from app.orchestrator.context import RunContext
-from app.orchestrator.steps.executing import EXEC_MARGIN_S, ExecutingStep, exit_info, new_lines
+from app.orchestrator.steps.executing import (
+    EXEC_MARGIN_S,
+    ExecutingStep,
+    exit_info,
+    new_lines,
+    seeds_target,
+)
 from app.orchestrator.steps.jobs import QUEUE_CAP_S
 from app.storage.artifacts import LocalArtifactStore
 from app.storage.store import Store
@@ -320,7 +326,10 @@ async def test_the_manifest_carries_the_time_target(store: Store, tmp_path: Path
     await _step(artifacts, storage, FakeClock()).run(_with(ctx, backend))
     manifest = _manifest_of(backend.specs[0])
     assert manifest.seeds == [0, 1, 2] and manifest.min_seeds == 3
-    assert manifest.target_seconds == ctx.limits.per_run.seed_target_s == 1500
+    # 100 s short of the budget: a last seed that starts just in time is never marked as cut
+    assert ctx.limits.per_run.seed_target_s == 1500
+    assert manifest.target_seconds == manifest.budget_seconds - 100 == 500
+    assert [seeds_target(1500, b) for b in (1500, 3300, 120)] == [1400, 1500, 60]
 
 
 @pytest.mark.parametrize("sandbox", [True, False])

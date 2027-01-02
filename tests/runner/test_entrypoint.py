@@ -1101,3 +1101,21 @@ def test_the_runner_refuses_a_seed_numpy_would_refuse() -> None:
     entrypoint.validate({**_fixture("manifest_valid.json"), "seeds": [0, 2**31 - 1]})
     with pytest.raises(entrypoint.ContractError):
         entrypoint.validate({**_fixture("manifest_valid.json"), "seeds": [0, 2**31]})
+
+
+@pytest.mark.parametrize("budget", [700, 1100, 1500])
+def test_no_ordinary_seed_after_the_minimum_is_marked_as_cut(budget: int) -> None:
+    """Review of A-102: with the target at the whole budget, a seed could start with so little
+    left that its usual time looked like a cut, and the claim went down to REDUCED scale."""
+    from app.orchestrator.steps.executing import seeds_target
+
+    target = seeds_target(1500, budget)
+    for length in range(5, 441):
+        elapsed, done = 40.0 + 3 * length, 3
+        while done < 10 and entrypoint.may_start_next(elapsed, length, target, budget):
+            limit = min(440.0, budget - elapsed)
+            offset = max(limit - entrypoint.DEADLINE_MARGIN_S, limit / 2)
+            # from 285 s a seed has used most of its own 440, whenever it starts
+            always = length >= entrypoint.CUT_FRACTION * (440 - entrypoint.DEADLINE_MARGIN_S)
+            assert always or length < entrypoint.CUT_FRACTION * offset, (length, done)
+            elapsed, done = elapsed + length, done + 1
